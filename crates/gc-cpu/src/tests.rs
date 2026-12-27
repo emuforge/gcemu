@@ -893,3 +893,43 @@ fn forge_state_round_trip_and_pinned_shape_hash() {
     Gekko::new().state(&mut probe);
     assert_eq!(probe.shape_hash(), 0xF8B5_FF24_23E3_1DFB);
 }
+
+#[test]
+fn fp_compares_preserve_fpscr_c_bit() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    cpu.spr[spr::HID2] = hid2_bits::PSE;
+
+    // Pairs covering FL (<), FG (>), FE (=), and FU (unordered NaN).
+    let pairs: [(u64, u64, u32); 4] = [
+        ((-1.5f64).to_bits(), 0.0f64.to_bits(), 0x8),   // FL
+        (2.0f64.to_bits(), 0.0f64.to_bits(), 0x4),      // FG
+        ((-0.0f64).to_bits(), 0.0f64.to_bits(), 0x2),   // FE
+        (0x7FF8_0000_0000_0000, 0.0f64.to_bits(), 0x1), // FU
+    ];
+    let ops = [
+        x_form(63, 0, 1, 2, 32, false), // fcmpo cr0, f1, f2
+        x_form(63, 0, 1, 2, 0, false),  // fcmpu cr0, f1, f2
+        x_form(4, 0, 1, 2, 32, false),  // ps_cmpo0 cr0, f1, f2
+        x_form(4, 0, 1, 2, 0, false),   // ps_cmpu0 cr0, f1, f2
+    ];
+
+    for c_bit in [0u32, 0x10u32] {
+        for &(a_bits, b_bits, exp_fpcc) in &pairs {
+            for &op in &ops {
+                cpu.pc = 0x1000;
+                cpu.npc = 0x1000;
+                cpu.fpscr = c_bit << fpscr_bits::FPRF_SHIFT;
+                cpu.fpr[1].ps0 = a_bits;
+                cpu.fpr[2].ps0 = b_bits;
+                bus.write_code(0x1000, &[op]);
+                cpu.step(&mut bus);
+
+                assert_eq!(cpu.cr_field(0), exp_fpcc);
+                let got_fprf = (cpu.fpscr & fpscr_bits::FPRF_MASK) >> fpscr_bits::FPRF_SHIFT;
+                assert_eq!(got_fprf, c_bit | exp_fpcc);
+            }
+        }
+    }
+}

@@ -834,7 +834,8 @@ impl Gekko {
         } else {
             fpcc::FE
         };
-        self.fpscr = (self.fpscr & !fpscr_bits::FPRF_MASK) | (res << fpscr_bits::FPRF_SHIFT);
+        // PowerPC FP compares write only the 4-bit FPCC field and preserve FPSCR.C (bit 16).
+        self.fpscr = (self.fpscr & !fpscr_bits::FPCC_MASK) | (res << fpscr_bits::FPRF_SHIFT);
         self.set_cr_field(crfd, res);
     }
 
@@ -851,7 +852,8 @@ impl Gekko {
         } else {
             fpcc::FE
         };
-        self.fpscr = (self.fpscr & !fpscr_bits::FPRF_MASK) | (res << fpscr_bits::FPRF_SHIFT);
+        // PowerPC FP compares write only the 4-bit FPCC field and preserve FPSCR.C (bit 16).
+        self.fpscr = (self.fpscr & !fpscr_bits::FPCC_MASK) | (res << fpscr_bits::FPRF_SHIFT);
         self.set_cr_field(crfd, res);
     }
 
