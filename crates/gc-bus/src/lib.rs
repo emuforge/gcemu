@@ -17,6 +17,10 @@ pub mod scheduler;
 pub mod si;
 pub mod vi;
 
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+
+use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
 use forge_state::{StateIo, Stateful};
 use gc_types::map::{
     AI_BASE, ARAM_SIZE, CP_BASE, DI_BASE, DSP_BASE, EXI_BASE, GX_FIFO_PHYSICAL_BASE,
@@ -95,15 +99,137 @@ pub trait GxMmio: Send {
     }
 }
 
+/// Backing storage for 24 MiB MEM1: starts as a plain heap `Vec<u8>` and
+/// promotes seamlessly into a canonical RW [`FastmemRegion`] inside a 4 GiB
+/// hardware fastmem arena when the Gekko JIT requests hardware fastmem.
+pub enum BusMem {
+    /// Standard heap byte buffer.
+    Heap(Vec<u8>),
+    /// Canonical read/write view of a hardware fastmem backing region.
+    Arena(FastmemRegion),
+}
+
+impl Default for BusMem {
+    #[inline]
+    fn default() -> Self {
+        Self::Heap(Vec::new())
+    }
+}
+
+impl BusMem {
+    /// Returns the underlying byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Heap(v) => v.as_slice(),
+            Self::Arena(r) => r,
+        }
+    }
+
+    /// Returns the underlying mutable byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Heap(v) => v.as_mut_slice(),
+            Self::Arena(r) => r,
+        }
+    }
+
+    /// Ensures the buffer has length `len` (no-op when already backed by a
+    /// matching [`FastmemRegion`], preserving the active arena).
+    pub fn resize(&mut self, len: usize, value: u8) {
+        match self {
+            Self::Heap(v) => v.resize(len, value),
+            Self::Arena(r) => {
+                if r.len() != len {
+                    let mut v = r.to_vec();
+                    v.resize(len, value);
+                    *self = Self::Heap(v);
+                }
+            }
+        }
+    }
+}
+
+impl Deref for BusMem {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for BusMem {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl AsRef<[u8]> for BusMem {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for BusMem {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Clone for BusMem {
+    fn clone(&self) -> Self {
+        Self::Heap(self.as_slice().to_vec())
+    }
+}
+
+impl fmt::Debug for BusMem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusMem").field("len", &self.len()).finish()
+    }
+}
+
+impl PartialEq for BusMem {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for BusMem {}
+
 /// Pre-allocated 24 MiB MEM1 and 16 MiB ARAM backing store implementing
 /// [`DmaMemory`] independently from peripheral registers so DMA borrows cleanly
 /// without `unsafe`.
-#[derive(Clone, Debug)]
 pub struct MemoryBacking {
     /// 24 MiB 1T-SRAM main memory (`MEM1`).
-    pub mem1: Vec<u8>,
+    pub mem1: BusMem,
     /// 16 MiB Auxiliary RAM (`ARAM`).
     pub aram: Vec<u8>,
+    /// Shared control handle for the active 4 GiB hardware fastmem arena (non-serialized).
+    fastmem: Option<FastmemControl>,
+}
+
+impl Clone for MemoryBacking {
+    fn clone(&self) -> Self {
+        Self { mem1: self.mem1.clone(), aram: self.aram.clone(), fastmem: None }
+    }
+}
+
+impl fmt::Debug for MemoryBacking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryBacking")
+            .field("mem1_len", &self.mem1.len())
+            .field("aram_len", &self.aram.len())
+            .field("fastmem_active", &self.fastmem.is_some())
+            .finish()
+    }
 }
 
 impl Default for MemoryBacking {
@@ -116,7 +242,49 @@ impl MemoryBacking {
     /// Allocates zeroed 24 MiB MEM1 and 16 MiB ARAM buffers once at power-on.
     #[must_use]
     pub fn new() -> Self {
-        Self { mem1: vec![0; MEM1_SIZE], aram: vec![0; ARAM_SIZE] }
+        Self { mem1: BusMem::Heap(vec![0; MEM1_SIZE]), aram: vec![0; ARAM_SIZE], fastmem: None }
+    }
+
+    /// Promotes 24 MiB `mem1` into a 4 GiB hardware fastmem arena aliasing
+    /// MEM1 at physical `0x0000_0000`, cached `0x8000_0000`, and uncached
+    /// `0xC000_0000`, returning the arena base pointer (or `None` on unsupported hosts).
+    pub fn ensure_fastmem(&mut self) -> Option<*mut u8> {
+        if let Some(ctrl) = &self.fastmem {
+            return Some(ctrl.arena_base());
+        }
+        if self.mem1.len() != MEM1_SIZE {
+            return None;
+        }
+        let aliases = [
+            ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
+            ArenaAlias { guest_offset: MEM1_CACHED_BASE, region_index: 0 },
+            ArenaAlias { guest_offset: MEM1_UNCACHED_BASE, region_index: 0 },
+        ];
+        let arena = FastmemArena::new(&[MEM1_SIZE], &aliases).ok()?;
+        let (ctrl, mut regions) = arena.into_parts();
+        let mut mem1_reg = regions.pop()?;
+        mem1_reg.copy_from_slice(self.mem1.as_slice());
+        let base = ctrl.arena_base();
+        self.mem1 = BusMem::Arena(mem1_reg);
+        self.fastmem = Some(ctrl);
+        Some(base)
+    }
+
+    /// Host virtual memory page size of the active fastmem arena (`4096` if inactive).
+    #[inline]
+    #[must_use]
+    pub fn fastmem_page_size(&self) -> usize {
+        self.fastmem.as_ref().map_or(4096, FastmemControl::page_size)
+    }
+
+    /// Sets write protection on every arena alias overlapping the 4 KiB
+    /// physical MEM1 page `phys_page_4k`.
+    #[inline]
+    pub fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+        if let Some(ctrl) = &self.fastmem {
+            let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
+            let _ = ctrl.protect_region_aliases(0, phys_page_4k.saturating_mul(4096), 4096, prot);
+        }
     }
 
     /// Zeroes both MEM1 and ARAM in place without reallocating.
@@ -901,6 +1069,21 @@ impl Bus for SystemBus {
     fn external_irq_pending(&self) -> bool {
         self.pi.irq_pending()
     }
+
+    #[inline]
+    fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        self.mem.ensure_fastmem()
+    }
+
+    #[inline]
+    fn fastmem_page_size(&self) -> usize {
+        self.mem.fastmem_page_size()
+    }
+
+    #[inline]
+    fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+        self.mem.fastmem_protect_mem1_page(phys_page_4k, read_only);
+    }
 }
 
 impl Stateful for SystemBus {
@@ -1066,5 +1249,43 @@ mod tests {
         bus.write_gather_pipe(&burst, 40);
         assert_eq!(bus.read32(PI_BASE + pi::reg::FIFO_WPTR, 50).0, 0x0010_0020);
         assert_eq!(&bus.mem1()[0x0010_0000..0x0010_0020], &burst);
+    }
+
+    #[test]
+    fn fastmem_promotion_preserves_mem1_data_and_bus0_savestate_shape() {
+        let mut bus = SystemBus::new(PowerOn::default(), VideoStandard::Ntsc);
+        bus.write32(0x8000_2000, 0xDEAD_BEEF, 0);
+        let base = bus.fastmem_arena_base();
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        assert!(base.is_some(), "Linux x86_64/aarch64 must allocate FastmemArena");
+        if base.is_some() {
+            assert_eq!(bus.fastmem_arena_base(), base, "subsequent calls return cached base");
+            assert!(bus.fastmem_page_size().is_power_of_two());
+            assert_eq!(bus.read32(0x0000_2000, 0).0, 0xDEAD_BEEF);
+            assert_eq!(bus.read32(0xC000_2000, 0).0, 0xDEAD_BEEF);
+            // Protect and unprotect a code page without disturbing canonical RW access.
+            bus.fastmem_protect_mem1_page(2, true);
+            bus.write32(0x8000_2004, 0x1234_5678, 0);
+            assert_eq!(bus.read32(0x8000_2004, 0).0, 0x1234_5678);
+            bus.fastmem_protect_mem1_page(2, false);
+        }
+
+        let mut save_io = StateIo::save();
+        bus.state(&mut save_io);
+        let bytes = save_io.into_bytes();
+
+        let mut restored = SystemBus::new(PowerOn::default(), VideoStandard::Ntsc);
+        let _ = restored.fastmem_arena_base();
+        let mut load_io = StateIo::load(bytes);
+        restored.state(&mut load_io);
+        assert_eq!(load_io.failed(), None);
+        assert_eq!(restored.read32(0x8000_2000, 0).0, 0xDEAD_BEEF);
+
+        let mut probe = StateIo::probe();
+        bus.state(&mut probe);
+        assert_eq!(probe.shape_hash(), BUS0_V1_SHAPE_HASH);
     }
 }

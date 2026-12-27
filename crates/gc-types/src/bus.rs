@@ -48,6 +48,25 @@ pub trait Bus {
     /// Returns true when the Processor Interface has an active unmasked
     /// external interrupt line for the Gekko CPU (`MSR.EE`).
     fn external_irq_pending(&self) -> bool;
+
+    /// Promotes MEM1 into a 4 GiB hardware fastmem virtual address arena
+    /// (aliasing 24 MiB MEM1 at `0x0000_0000`, `0x8000_0000`, and `0xC000_0000`)
+    /// and returns its base pointer when supported on the current host.
+    #[inline]
+    fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        None
+    }
+
+    /// Host virtual memory page size of the active fastmem arena (`4096` if inactive).
+    #[inline]
+    fn fastmem_page_size(&self) -> usize {
+        4096
+    }
+
+    /// Sets write protection on every fastmem arena alias overlapping the 4 KiB
+    /// physical MEM1 page `phys_page_4k` (no-op when hardware fastmem is inactive).
+    #[inline]
+    fn fastmem_protect_mem1_page(&self, _phys_page_4k: usize, _read_only: bool) {}
 }
 
 /// Memory DMA interface used by DI, DSP, EXI, SI, and GX to transfer blocks

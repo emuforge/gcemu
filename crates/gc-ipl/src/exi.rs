@@ -35,7 +35,7 @@ pub const EUART_SIZE: u32 = 0x08;
 const IPL_HEADER_REVISION_OFFSET: usize = 0x56;
 
 /// Maximum buffered UART `OSReport` lines retained in memory.
-const MAX_UART_LINES: usize = 64;
+const MAX_UART_LINES: usize = 4096;
 
 /// Maximum bytes retained in an unterminated UART line.
 const MAX_UART_LINE_BYTES: usize = 512;
@@ -271,6 +271,11 @@ impl ExiIplDevice {
     #[must_use]
     pub fn uart_log(&self) -> &[String] {
         &self.uart_log
+    }
+
+    /// Drains all captured UART `OSReport` lines into `out`.
+    pub fn drain_uart_log(&mut self, out: &mut Vec<String>) {
+        out.append(&mut self.uart_log);
     }
 }
 

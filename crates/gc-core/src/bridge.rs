@@ -104,6 +104,25 @@ impl BusState {
         self.si.rumble(port)
     }
 
+    /// Promotes MEM1 into a 4 GiB hardware fastmem arena and returns its base pointer.
+    #[inline]
+    pub fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        self.mem.ensure_fastmem()
+    }
+
+    /// Host virtual memory page size of the active fastmem arena (`4096` if inactive).
+    #[inline]
+    #[must_use]
+    pub fn fastmem_page_size(&self) -> usize {
+        self.mem.fastmem_page_size()
+    }
+
+    /// Sets write protection on every arena alias overlapping the 4 KiB physical MEM1 page.
+    #[inline]
+    pub fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+        self.mem.fastmem_protect_mem1_page(phys_page_4k, read_only);
+    }
+
     /// Clears and returns the pending field-ready flag.
     pub fn take_field_ready(&mut self) -> Option<bool> {
         if self.field_ready {
@@ -554,16 +573,21 @@ impl CoreBus<'_, '_> {
             MI_BASE => self.bus.mi.read16(phys - MI_BASE),
             DSP_BASE => {
                 let t0 = self.profile.as_ref().map(|_| Instant::now());
-                // Step LLE/HLE DSP up to `now` on mailbox/control reads so CPU
-                // polling loops immediately observe DSP replies without stalling.
-                if now > self.dsp.at {
+                let off = (phys - DSP_BASE) as u16;
+                // Step LLE/HLE DSP up to `now` when at least one 81 MHz DSP cycle
+                // (6 Gekko cycles) or a scheduled DSP/AI event has elapsed so tight
+                // CPU mailbox polling loops avoid redundant zero-cycle catch-ups.
+                let did_catch_up =
+                    now >= self.dsp.at.saturating_add(6) || now >= self.dsp.next_event();
+                if did_catch_up {
                     self.dsp.catch_up(now, &mut self.bus.mem);
+                }
+                let val = self.dsp.read_mmio16(off, now);
+                if did_catch_up || (off & 0x0FFF) == gc_dsp::DSP_MAIL_FROM_DSP_LO {
                     self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
                     self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
+                    self.refresh_external_deadline(now);
                 }
-                let val = self.dsp.read_mmio16((phys - DSP_BASE) as u16, now);
-                self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
-                self.refresh_external_deadline(now);
                 if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
                     prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     prof.dsp_mmio_ops = prof.dsp_mmio_ops.saturating_add(1);
@@ -1001,5 +1025,20 @@ impl Bus for CoreBus<'_, '_> {
     #[inline]
     fn mem1_mut(&mut self) -> &mut [u8] {
         &mut self.bus.mem.mem1
+    }
+
+    #[inline]
+    fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+        self.bus.fastmem_arena_base()
+    }
+
+    #[inline]
+    fn fastmem_page_size(&self) -> usize {
+        self.bus.fastmem_page_size()
+    }
+
+    #[inline]
+    fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+        self.bus.fastmem_protect_mem1_page(phys_page_4k, read_only);
     }
 }

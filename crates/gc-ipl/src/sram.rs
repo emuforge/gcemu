@@ -80,10 +80,11 @@ impl Sram {
         sram.set_vi_horizontal_offset(0);
         sram.set_language(power_on.language);
 
-        let mut flags = 0x20 | SRAM_FLAGS_OOBE_DONE | SRAM_FLAGS_STEREO;
-        if power_on.progressive_scan {
-            flags |= SRAM_FLAGS_PROGRESSIVE_SCAN;
-        }
+        // Match Dolphin `Sram.cpp`: initial SRAM sets `0x20 | OOBE_DONE | STEREO`
+        // with `SRAM_FLAGS_PROGRESSIVE_SCAN` (bit 7) cleared so Nintendo SDK titles
+        // do not pop up the Progressive Scan prompt on every launch. Holding B at
+        // boot still works whenever `VI_DTV_STATUS` reports a component cable.
+        let flags = 0x20 | SRAM_FLAGS_OOBE_DONE | SRAM_FLAGS_STEREO;
         sram.raw[off::FLAGS] = flags;
 
         let eurgb60 = power_on.pal60 && matches!(video, VideoStandard::Pal60);
@@ -173,6 +174,16 @@ impl Sram {
     #[must_use]
     pub const fn progressive_scan(&self) -> bool {
         (self.raw[off::FLAGS] & SRAM_FLAGS_PROGRESSIVE_SCAN) != 0
+    }
+
+    /// Sets or clears the progressive scan flag (`SRAM_FLAGS_PROGRESSIVE_SCAN`).
+    /// Call [`Self::fix_checksums`] after editing settings fields.
+    pub fn set_progressive_scan(&mut self, enabled: bool) {
+        if enabled {
+            self.raw[off::FLAGS] |= SRAM_FLAGS_PROGRESSIVE_SCAN;
+        } else {
+            self.raw[off::FLAGS] &= !SRAM_FLAGS_PROGRESSIVE_SCAN;
+        }
     }
 
     /// Returns whether stereo output (`SRAM_FLAGS_STEREO`) is set.
@@ -288,13 +299,21 @@ mod tests {
             rtc_gc_secs: 0x0789_ABCD,
             ram_seed: 0,
         };
-        let sram = Sram::from_power_on(power, VideoStandard::Pal60);
+        let mut sram = Sram::from_power_on(power, VideoStandard::Pal60);
         assert!(sram.checksums_valid());
         assert_eq!(sram.rtc(), 0x0789_ABCD);
         assert_eq!(sram.language_byte(), Language::German.to_sram_byte());
-        assert!(sram.progressive_scan());
+        assert!(
+            !sram.progressive_scan(),
+            "initial SRAM leaves bit 7 cleared to avoid boot progressive-scan prompts"
+        );
         assert!(sram.stereo());
         assert!(sram.eurgb60());
+
+        sram.set_progressive_scan(true);
+        sram.fix_checksums();
+        assert!(sram.progressive_scan());
+        assert!(sram.checksums_valid());
     }
 
     #[test]

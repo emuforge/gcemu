@@ -398,6 +398,12 @@ impl Machine {
         lines
     }
 
+    /// Drains all captured `OSReport` lines from both the Apploader and EXI UART into `out`.
+    pub fn drain_osreport_lines(&mut self, out: &mut Vec<String>) {
+        out.append(&mut self.apploader_reports);
+        self.ipl.drain_uart_log(out);
+    }
+
     /// Immutable access to Slot A (`0`) or Slot B (`1`) 16 MiB GameCube Memory Card.
     #[must_use]
     pub fn memcard(&self, slot: usize) -> &MemoryCard {
@@ -421,6 +427,19 @@ impl Machine {
         {
             self.ipl.sram.set_card_flash_id(idx, &hdr);
         }
+    }
+
+    /// Formats a fresh 16 MiB GameCube Memory Card image for `power_on` without
+    /// allocating a full console [`Machine`].
+    #[must_use]
+    pub fn format_memcard_bytes(power_on: PowerOn) -> Vec<u8> {
+        let shift_jis = power_on.region == gc_types::Region::NtscJ;
+        let lang = u32::from(power_on.language.to_sram_byte());
+        let card =
+            MemoryCard::new_formatted_16mb(shift_jis, 0, lang, u64::from(power_on.rtc_gc_secs));
+        card.data()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| vec![0xFF; gc_types::map::MEMCARD_16MB_BYTES])
     }
 
     /// Inserts a freshly formatted 16 MiB GameCube Memory Card into Slot A (`0`) or Slot B (`1`).
@@ -703,7 +722,18 @@ impl Machine {
     /// CPU (`GekkoJit` or `Gekko`) and GX (`VulkanGxBackend` or `SoftwareGx`)
     /// backends, populating [`Self::framebuffer`] and [`Self::last_audio_samples`].
     pub fn step_frame(&mut self, pads: &[PadInput; 4]) -> FrameResult {
-        self.step_frame_inner(pads, None)
+        self.step_frame_inner(pads, None, false)
+    }
+
+    /// Advances the console by one complete video field/frame, optionally
+    /// skipping CPU XFB scanout and synchronous GPU readback when the caller
+    /// presents directly through zero-copy Vulkan external memory or DMA-BUF.
+    pub fn step_frame_for_present(
+        &mut self,
+        pads: &[PadInput; 4],
+        skip_cpu_scanout: bool,
+    ) -> FrameResult {
+        self.step_frame_inner(pads, None, skip_cpu_scanout)
     }
 
     /// Advances the console by one complete video field/frame while routing GX
@@ -713,13 +743,37 @@ impl Machine {
         pads: &[PadInput; 4],
         sink: &'s mut (dyn GxEventSink + 's),
     ) -> FrameResult {
-        self.step_frame_inner(pads, Some(sink))
+        self.step_frame_inner(pads, Some(sink), false)
+    }
+
+    /// Computes active display dimensions directly from VI registers without
+    /// touching MEM1 or stalling the GPU queue.
+    #[must_use]
+    fn vi_active_dims(&self) -> (u32, u32) {
+        if self.bus.vi.xfb_top == 0 {
+            return (0, 0);
+        }
+        let wpl = u32::from((self.bus.vi.picture_config >> 8) & 0x7F);
+        let width = (wpl * 16).min(640);
+        let field_height = u32::from((self.bus.vi.vertical_timing >> 4) & 0x3FF);
+        let height = if self.bus.vi.is_non_interlaced() {
+            field_height
+        } else {
+            field_height.saturating_mul(2)
+        }
+        .min(528);
+        if width == 0 || height == 0 {
+            return (0, 0);
+        }
+        let scale = if self.gx.is_vulkan() { self.gx.config().render_scale.max(1) } else { 1 };
+        (width * scale, height * scale)
     }
 
     fn step_frame_inner<'s>(
         &mut self,
         pads: &[PadInput; 4],
         gx_sink: Option<&'s mut (dyn GxEventSink + 's)>,
+        skip_cpu_scanout: bool,
     ) -> FrameResult {
         self.bus.pads = *pads;
         let _ = self.bus.take_field_ready();
@@ -800,25 +854,18 @@ impl Machine {
         };
         self.last_field_even = last_field_even;
 
-        // Produce the RGBA8 framebuffer:
+        // Produce the RGBA8 framebuffer unless zero-copy GPU presentation is active:
+        // - When `skip_cpu_scanout` is true, compute active dimensions in O(1) from VI
+        //   without blocking the Vulkan worker thread or running CPU YUV422 scanout.
         // - When Vulkan is active with internal scaling (>1x) or FXAA and VI has an XFB,
         //   read out the upscaled / post-processed GPU RGBA framebuffer directly.
         // - Otherwise scan out the VI XFB from MEM1 (which Vulkan's `on_efb_copy` also
         //   mirrors at 1x, giving exact 1x parity and supporting CPU-written XFBs).
         let scan_t0 = if prof_on { Some(Instant::now()) } else { None };
-        let cfg = self.gx.config();
-        let (w, h) = if self.gx.is_vulkan()
-            && self.bus.vi.xfb_top != 0
-            && (cfg.render_scale > 1 || cfg.fxaa)
-        {
-            self.gx.readout_rgba(&mut self.framebuffer_rgba)
+        let (w, h) = if skip_cpu_scanout {
+            self.vi_active_dims()
         } else {
-            self.bus.vi.scanout_xfb_rgba(
-                &self.bus.mem.mem1,
-                self.last_field_even,
-                self.deinterlace,
-                &mut self.framebuffer_rgba,
-            )
+            self.refresh_active_framebuffer()
         };
         if let Some(t0) = scan_t0 {
             frame_prof.scanout_ns = t0.elapsed().as_nanos() as u64;
@@ -844,6 +891,28 @@ impl Machine {
             cycles: self.cpu.cycles.saturating_sub(start_cycles),
             field_completed,
         }
+    }
+
+    /// Populates [`Self::framebuffer`] from the active backend (Vulkan GPU readback
+    /// when `render_scale > 1 || fxaa`, or VI MEM1 YUV422 scanout otherwise).
+    pub fn refresh_active_framebuffer(&mut self) -> (u32, u32) {
+        let cfg = self.gx.config();
+        let (w, h) = if self.gx.is_vulkan()
+            && self.bus.vi.xfb_top != 0
+            && (cfg.render_scale > 1 || cfg.fxaa)
+        {
+            self.gx.readout_rgba(&mut self.framebuffer_rgba)
+        } else {
+            self.bus.vi.scanout_xfb_rgba(
+                &self.bus.mem.mem1,
+                self.last_field_even,
+                self.deinterlace,
+                &mut self.framebuffer_rgba,
+            )
+        };
+        self.fb_width = w;
+        self.fb_height = h;
+        (w, h)
     }
 
     /// Re-scans the current framebuffer synchronously without advancing emulation

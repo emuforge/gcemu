@@ -825,6 +825,7 @@ dependencies = [
 name = "gc-bus"
 version = "0.1.0"
 dependencies = [
+ "forge-jit-memory",
  "forge-state",
  "gc-types",
 ]

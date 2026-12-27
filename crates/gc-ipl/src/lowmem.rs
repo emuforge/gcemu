@@ -183,7 +183,9 @@ pub fn populate_lowmem(mem1: &mut [u8], cfg: &LowMemConfig) {
 
     let boot_tb = u64::from(cfg.power_on.rtc_gc_secs).wrapping_mul(TIMEBASE_HZ);
     write_be64(mem1, offsets::BOOT_TIMEBASE, boot_tb);
-    write_be32(mem1, offsets::PROGRESSIVE_FLAG, u32::from(cfg.power_on.progressive_scan));
+    // Match Dolphin `Boot_BS2Emu.cpp`: leave progressive flag zeroed at boot so
+    // Nintendo SDK titles do not force the Progressive Scan prompt on launch.
+    write_be32(mem1, offsets::PROGRESSIVE_FLAG, 0);
 
     write_default_exception_handlers(mem1);
 }
@@ -239,7 +241,7 @@ mod tests {
         assert_eq!(read_be32(&mem1, offsets::BI2_ADDR), DEFAULT_BI2_ADDR);
         assert_eq!(mem1[(DEFAULT_BI2_ADDR & 0x3FFF_FFFF) as usize], 0xA5);
         assert_eq!(read_be64(&mem1, offsets::BOOT_TIMEBASE), 100 * TIMEBASE_HZ);
-        assert_eq!(read_be32(&mem1, offsets::PROGRESSIVE_FLAG), 1);
+        assert_eq!(read_be32(&mem1, offsets::PROGRESSIVE_FLAG), 0);
 
         for vec_addr in EXCEPTION_VECTORS {
             assert_eq!(read_be32(&mem1, vec_addr), PPC_RFI);

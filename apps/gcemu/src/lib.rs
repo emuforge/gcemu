@@ -459,6 +459,59 @@ pub fn input_to_gc_pad(input: &Input, connected: bool) -> PadInput {
     }
 }
 
+/// Continuous exact 2:3 linear resampler from `32 kHz` to `48 kHz` stereo PCM
+/// that preserves fractional sample phase across arbitrary (including odd) frame
+/// lengths so audio output stays drift-free and click-free.
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioResampler32To48 {
+    prev: [i16; 2],
+    has_prev: bool,
+    /// Fixed-point phase in thirds (`0`, `1`, or `2` representing `0`, `1/3`, `2/3`
+    /// along the segment from `prev` to the next input sample; each 48 kHz output
+    /// sample advances input position by `2/3`).
+    phase_thirds: u8,
+}
+
+impl AudioResampler32To48 {
+    fn reset(&mut self) {
+        self.prev = [0, 0];
+        self.has_prev = false;
+        self.phase_thirds = 0;
+    }
+
+    fn process(&mut self, src: &[i16], dst: &mut Vec<i16>) {
+        dst.clear();
+        let pairs = src.as_chunks::<2>().0;
+        if pairs.is_empty() {
+            return;
+        }
+        dst.reserve((pairs.len() * 3 / 2 + 2) * 2);
+        for &cur in pairs {
+            let prev = if self.has_prev { self.prev } else { cur };
+            self.has_prev = true;
+            // Emit all output samples falling in `[prev, cur)` as phase steps by `2/3`.
+            let mut p = self.phase_thirds;
+            while p < 3 {
+                let (l, r) = match p {
+                    0 => (prev[0], prev[1]),
+                    1 => (
+                        ((2 * i32::from(prev[0]) + i32::from(cur[0])) / 3) as i16,
+                        ((2 * i32::from(prev[1]) + i32::from(cur[1])) / 3) as i16,
+                    ),
+                    _ => (
+                        ((i32::from(prev[0]) + 2 * i32::from(cur[0])) / 3) as i16,
+                        ((i32::from(prev[1]) + 2 * i32::from(cur[1])) / 3) as i16,
+                    ),
+                };
+                dst.extend_from_slice(&[l, r]);
+                p += 2;
+            }
+            self.phase_thirds = p - 3;
+            self.prev = cur;
+        }
+    }
+}
+
 /// Resamples interleaved stereo `i16` PCM from `32 kHz` to `48 kHz` (exact 2:3
 /// ratio with linear interpolation) into `dst`, keeping a 1-frame tail history
 /// in `prev_lr` so frame boundaries stay click-free.
@@ -779,16 +832,16 @@ impl GcConsole {
                     }
                     existing
                 }
-                None => gc_core::Machine::new(power_on, VideoStandard::Ntsc, DspMode::Lle)
-                    .memcard_formatted_bytes(power_on),
+                None => Machine::format_memcard_bytes(power_on),
             };
             card_snapshots[slot] = Some(image);
         }
 
+        let cache_dir = start.folder("shaders").ok();
         let mut machine = Machine::new(power_on, VideoStandard::Ntsc, dsp_mode);
         machine.set_cpu_mode(cpu_mode);
         machine.set_disc_speed(disc_speed);
-        machine.init_gpu(gpu_mode, render_config, None)?;
+        machine.init_gpu(gpu_mode, render_config, cache_dir)?;
 
         #[cfg(unix)]
         let (vk_sharing_ids, dmabuf_supported) = if let Some(vk) = machine.gx.as_vulkan() {
@@ -1065,7 +1118,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     let mut local_rgba: Vec<u8> =
         Vec::with_capacity((DEFAULT_WIDTH * DEFAULT_HEIGHT_NTSC * 4) as usize);
     let mut resampled_pcm: Vec<i16> = Vec::with_capacity(4096);
-    let mut resample_tail = [0i16; 2];
+    let mut resampler = AudioResampler32To48::default();
     let mut cached_feed: Option<SoundFeed> = None;
     let started = Instant::now();
     let mut prev_motors = [[0.0f32; 2]; 4];
@@ -1094,6 +1147,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 let at = started.elapsed().as_micros() as u64;
                 shared.audio_drained_at.store(at, Ordering::Release);
                 clock = FrameClock::new(next_deadline);
+                resampler.reset();
             }
             gate.worker_in_frame = true;
         }
@@ -1138,15 +1192,22 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
 
             let mc_before = [machine.card_generation(0), machine.card_generation(1)];
 
-            let res = machine.step_frame(&pads);
+            #[cfg(unix)]
+            let skip_cpu_scanout = machine.using_vulkan()
+                && (shared.dmabuf_enabled.load(Ordering::Acquire)
+                    || shared.sharing_enabled.load(Ordering::Acquire));
+            #[cfg(not(unix))]
+            let skip_cpu_scanout = false;
 
-            // Push stereo PCM (resampling 32 kHz -> 48 kHz when needed) immediately
-            // after `step_frame` before any GPU present wait.
+            let res = machine.step_frame_for_present(&pads, skip_cpu_scanout);
+
+            // Push stereo PCM (continuous exact 2:3 32 kHz -> 48 kHz resampling when needed)
+            // immediately after `step_frame` before any GPU present wait.
             let mut pushed_stereo_frames = 0usize;
             let raw_audio = machine.last_audio_samples();
             if !raw_audio.is_empty() {
                 if res.sample_rate == 32_000 {
-                    resample_32k_to_48k(raw_audio, &mut resample_tail, &mut resampled_pcm);
+                    resampler.process(raw_audio, &mut resampled_pcm);
                     if let Some(ref feed) = cached_feed {
                         feed.push(&resampled_pcm);
                     }
@@ -1193,7 +1254,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                     };
                     match machine.present_dmabuf_vulkan(released) {
                         Ok(present) => {
-                            used_shared = present.is_some();
+                            used_shared = true;
                             dmabuf_present = present;
                         }
                         Err(e) => {
@@ -1208,7 +1269,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                     };
                     match machine.present_shared_vulkan(released) {
                         Ok(present) => {
-                            used_shared = present.is_some();
+                            used_shared = true;
                             shared_present = present;
                         }
                         Err(e) => {
@@ -1226,6 +1287,9 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             let (w, h, has_cpu) = if used_shared {
                 (0, 0, false)
             } else {
+                if skip_cpu_scanout {
+                    let _ = machine.refresh_active_framebuffer();
+                }
                 let (fb, fw, fh) = machine.framebuffer();
                 if fw > 0 && fh > 0 && !fb.is_empty() {
                     local_rgba.resize(fb.len(), 0);
@@ -1283,11 +1347,16 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             (has_cpu, (used_shared, shared_present, dmabuf_present), w, h, pushed_stereo_frames)
         };
 
-        let (used_shared, shared_present, dmabuf_present) = published_shared;
+        let (_used_shared, shared_present, dmabuf_present) = published_shared;
+        #[cfg(unix)]
+        let mut produced_shared = false;
+        #[cfg(not(unix))]
+        let produced_shared = false;
         #[cfg(unix)]
         if let Some(present) = dmabuf_present {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             frame.pending_dmabuf.push_back(present);
+            produced_shared = true;
         }
         #[cfg(not(unix))]
         let _ = dmabuf_present;
@@ -1300,6 +1369,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 frame.released_ids.clear();
             }
             frame.pending_shared.push_back(present.frame);
+            produced_shared = true;
         }
         #[cfg(not(unix))]
         let _ = shared_present;
@@ -1320,7 +1390,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
         }
 
-        if used_shared || published_cpu {
+        if produced_shared || published_cpu {
             if cached_feed.is_some() {
                 let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
                 wait_until(&shared, show);
@@ -1373,19 +1443,18 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     }
 }
 
-/// Extension trait on [`Machine`] used to allocate a formatted 16 MiB card buffer.
-trait MemcardFormatExt {
-    fn memcard_formatted_bytes(&mut self, power_on: PowerOn) -> Vec<u8>;
-}
-
-impl MemcardFormatExt for Machine {
-    fn memcard_formatted_bytes(&mut self, _power_on: PowerOn) -> Vec<u8> {
-        self.insert_formatted_memcard(0);
-        self.memcard(0)
-            .data()
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| vec![0xFF; MEMCARD_16MB_BYTES])
+fn clear_pending_shared_frames(frame: &mut SharedFrame) {
+    #[cfg(unix)]
+    {
+        for pic in frame.pending_shared.drain(..) {
+            frame.released_ids.push(pic.id);
+        }
+        for pic in frame.pending_dmabuf.drain(..) {
+            frame.dmabuf_released_ids.push(pic.id);
+        }
     }
+    #[cfg(not(unix))]
+    let _ = frame;
 }
 
 impl Console for GcConsole {
@@ -1507,6 +1576,7 @@ impl Console for GcConsole {
                 if w > 0 && h > 0 && !fb.is_empty() {
                     let mut frame =
                         self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    clear_pending_shared_frames(&mut frame);
                     frame.rgba.resize(fb.len(), 0);
                     frame.rgba.copy_from_slice(fb);
                     frame.width = w;
@@ -1787,6 +1857,7 @@ impl Console for GcConsole {
             let (fb, _, _) = machine.framebuffer();
             if w > 0 && h > 0 && !fb.is_empty() {
                 let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                clear_pending_shared_frames(&mut frame);
                 frame.rgba.resize(fb.len(), 0);
                 frame.rgba.copy_from_slice(fb);
                 frame.width = w;
@@ -1920,6 +1991,44 @@ mod tests {
         resample_32k_to_48k(&src, &mut tail, &mut dst);
         // 100 stereo frames at 32 kHz -> 150 stereo frames (300 i16 samples) at 48 kHz.
         assert_eq!(dst.len(), 300);
+
+        // Stateful resampler stays exact across repeated odd-length chunks (no drift).
+        let mut resampler = AudioResampler32To48::default();
+        let mut total_out_frames = 0usize;
+        let odd_chunk: Vec<i16> = (0..533).flat_map(|i| [i * 10, -i * 10]).collect();
+        for _ in 0..60 {
+            resampler.process(&odd_chunk, &mut dst);
+            total_out_frames += dst.len() / 2;
+        }
+        // 60 * 533 = 31_980 input frames at 32 kHz -> exact 47_970 output frames at 48 kHz.
+        assert_eq!(total_out_frames, 60 * 533 * 3 / 2);
+    }
+
+    #[test]
+    fn frame_clock_sleeps_when_ahead_and_caps_overrun_debt() {
+        let t0 = Instant::now();
+        let frame = Duration::from_micros(16_683);
+        let target = audio_pace_target(512, 8192, 801);
+        assert!(target >= AUDIO_PACE_MIN_TARGET);
+
+        let mut clock = FrameClock::new(t0);
+        // Once audio buffer reaches target, FrameClock schedules the next frame ahead of `now`.
+        let next = clock.after_frame(
+            t0 + Duration::from_millis(4),
+            frame,
+            target + 400,
+            Duration::from_millis(2),
+            [512, target, 801],
+        );
+        assert!(next > t0 + Duration::from_millis(15));
+
+        // Wall-clock fallback sleeps when ahead and resets debt after a long stall.
+        let mut deadline = t0;
+        let rem = advance_frame_deadline(&mut deadline, t0 + Duration::from_millis(5), frame);
+        assert!(rem.is_some_and(|d| d >= Duration::from_millis(10)));
+        let stall = t0 + Duration::from_millis(200);
+        assert!(advance_frame_deadline(&mut deadline, stall, frame).is_none());
+        assert_eq!(deadline, stall);
     }
 
     #[test]

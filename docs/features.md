@@ -61,7 +61,7 @@ when disabled.
 | `render_scale` (Internal resolution) | Core / Base | Yes | Yes | N/A | `1x` (`1x`, `2x`, `3x`, `4x`, `6x`, `8x`). Live. |
 | `fxaa` (FXAA anti-aliasing) | Core / Base | Yes | Yes | N/A | `Off`. Live. |
 | `anisotropy` (Anisotropic filtering) | Core / Base | Yes | Yes | N/A | `Off` (`2x`, `4x`, `8x`, `16x`). Live. |
-| `progressive_scan` (Progressive scan 480p) | Core / Base | Yes | Yes | N/A | `On` (GC Digital AV + SRAM flag). At reset. |
+| `progressive_scan` (Progressive scan 480p) | Core / Base | Yes | Yes | N/A | `On` (`VI_DTV_STATUS` component cable flag; SRAM progressive bit stays clear at boot so games do not nag on launch, while holding `B` enters 480p). At reset. |
 | `pal60` (PAL60 60 Hz) | Core / Base | Yes | Yes | N/A | `On` (PAL EuRGB60 SRAM flag). At reset. |
 | `region` (Console region) | Core / Base | Yes | Yes | N/A | `Auto` (`NTSC-U`, `NTSC-J`, `PAL`). At reset. |
 | `language` (System language) | Core / Base | Yes | Yes | N/A | `English` (SRAM language byte). At reset. |
