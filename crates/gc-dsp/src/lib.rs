@@ -540,6 +540,15 @@ impl Dsp {
     }
 
     fn catch_up_inner(&mut self, to: Cycle, dma: &mut dyn DmaMemory) {
+        self.catch_up_with_lle(to, dma, |lle, cycles, dma| lle.run_cycles(cycles, dma));
+    }
+
+    /// Advances the DSP lazily up to Gekko cycle `to`, executing any LLE cycles
+    /// through `run_lle` (for example `gc_dsp_jit::DspJit::run_cycles`).
+    pub fn catch_up_with_lle<F>(&mut self, to: Cycle, dma: &mut dyn DmaMemory, mut run_lle: F)
+    where
+        F: FnMut(&mut DspLle, u64, &mut dyn DmaMemory),
+    {
         if to <= self.at {
             return;
         }
@@ -553,7 +562,7 @@ impl Dsp {
                 let new_dsp = Domain::DSP.own_at(step_to);
                 let dsp_cycles = new_dsp.saturating_sub(old_dsp);
                 if dsp_cycles > 0 {
-                    self.lle.run_cycles(dsp_cycles, dma);
+                    run_lle(&mut self.lle, dsp_cycles, dma);
                     self.sync_backend_irqs(step_to);
                 }
             }

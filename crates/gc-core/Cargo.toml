@@ -17,6 +17,7 @@ forge-state.workspace = true
 gc-bus.workspace = true
 gc-cpu.workspace = true
 gc-dsp.workspace = true
+gc-dsp-jit.workspace = true
 gc-dvd.workspace = true
 gc-gx.workspace = true
 gc-gx-vk.workspace = true

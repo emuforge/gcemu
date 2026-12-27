@@ -838,6 +838,7 @@ dependencies = [
  "gc-bus",
  "gc-cpu",
  "gc-dsp",
+ "gc-dsp-jit",
  "gc-dvd",
  "gc-gx",
  "gc-gx-vk",

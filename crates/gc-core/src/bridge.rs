@@ -9,6 +9,7 @@ use gc_bus::{
     MemoryInterface, PiAction, ProcessorInterface, SerialInterface, VideoInterface,
 };
 use gc_dsp::Dsp;
+use gc_dsp_jit::DspJit;
 use gc_dvd::{DiCatchUpResult, DiscImage, DvdInterface};
 use gc_gx::cp::{ctrl_bits as cp_ctrl, reg as cp_reg};
 use gc_gx::{BpState, CpState, DrawPacket, EfbCopyRequest, GxEventSink, PeState, XfState};
@@ -233,6 +234,8 @@ pub struct CoreBus<'a, 's> {
     pub disc: &'a mut Option<DiscImage>,
     /// Macronix DSP + ARAM/Audio DMA + Audio Interface (`0x0C00_5000` / `0x0C00_6C00`).
     pub dsp: &'a mut Dsp,
+    /// Optional native `x86_64` Macronix DSP JIT used for `DspMode::Lle` when active.
+    pub dsp_jit: Option<&'a mut DspJit>,
     /// Flipper GX frontend (CP/XF/BP/PE/TEV) + active renderer (Software or Vulkan).
     pub gx: &'a mut ActiveGx,
     /// EXI Channel 0 Device 1 (HLE IPL MaskROM, SRAM, RTC, UART `OSReport`).
@@ -479,6 +482,19 @@ impl CoreBus<'_, '_> {
         }
     }
 
+    /// Advances the Macronix DSP lazily up to `to`, routing LLE cycles through
+    /// [`DspJit`] when attached or falling back to `DspLle::run_cycles`.
+    #[inline]
+    fn catch_up_dsp(&mut self, to: Cycle) {
+        if let Some(dsp_jit) = self.dsp_jit.as_deref_mut() {
+            self.dsp.catch_up_with_lle(to, &mut self.bus.mem, |lle, cycles, dma| {
+                dsp_jit.run_cycles(lle, cycles, dma);
+            });
+        } else {
+            self.dsp.catch_up(to, &mut self.bus.mem);
+        }
+    }
+
     /// Advances all Flipper peripherals lazily up to Gekko cycle `to`.
     pub fn catch_up(&mut self, to: Cycle) {
         if to <= self.bus.cycle {
@@ -539,7 +555,7 @@ impl CoreBus<'_, '_> {
                         prof.di_ns = prof.di_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     }
                     let t_dsp = self.profile.as_ref().map(|_| Instant::now());
-                    self.dsp.catch_up(at, &mut self.bus.mem);
+                    self.catch_up_dsp(at);
                     if let (Some(t0), Some(prof)) = (t_dsp, self.profile.as_deref_mut()) {
                         prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     }
@@ -580,7 +596,7 @@ impl CoreBus<'_, '_> {
                     now >= self.dsp.at.saturating_add(6) || now >= self.dsp.next_event();
                 if did_catch_up {
                     let t0 = self.profile.as_ref().map(|_| Instant::now());
-                    self.dsp.catch_up(now, &mut self.bus.mem);
+                    self.catch_up_dsp(now);
                     if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
                         prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
                     }
@@ -746,6 +762,7 @@ impl CoreBus<'_, '_> {
                 } else {
                     0
                 };
+                self.catch_up_dsp(now);
                 self.dsp.write_mmio16(off, value, now, &mut self.bus.mem);
                 if dma_len > 0 {
                     self.dma_dirty.push((pre_mm_addr, dma_len));

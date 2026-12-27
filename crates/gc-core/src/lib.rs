@@ -27,6 +27,7 @@ use forge_state::{StateIo, Stateful};
 use gc_bus::MemoryCard;
 use gc_cpu::Gekko;
 use gc_dsp::Dsp;
+use gc_dsp_jit::{DspJit, DspJitStats};
 use gc_dvd::{DiscIdentity, DiscImage, DvdInterface};
 use gc_gx::GxEventSink;
 use gc_ipl::ExiIplDevice;
@@ -79,6 +80,8 @@ pub struct Machine {
     pub identity: Option<DiscIdentity>,
     /// Macronix DSP + ARAM/Audio DMA + Audio Interface (`0x0C00_5000` / `0x0C00_6C00`).
     pub dsp: Dsp,
+    /// Native `x86_64` Macronix DSP JIT accelerating `DspMode::Lle` (non-serialized).
+    pub dsp_jit: DspJit,
     /// Active Flipper GX backend (`SoftwareGx` 1x or `VulkanGxBackend`).
     pub gx: ActiveGx,
     /// EXI Channel 0 Device 1 (HLE IPL MaskROM, SRAM, RTC, UART `OSReport`).
@@ -134,6 +137,7 @@ impl Machine {
         let bus = BusState::new(power_on, video);
         let di = DvdInterface::new(DiscSpeed::Console);
         let dsp = Dsp::new(dsp_mode);
+        let dsp_jit = DspJit::new();
         let gx = ActiveGx::software(GxRenderConfig::default());
         let ipl = ExiIplDevice::new(power_on, video);
         let mut machine = Self {
@@ -145,6 +149,7 @@ impl Machine {
             disc: None,
             identity: None,
             dsp,
+            dsp_jit,
             gx,
             ipl,
             cpu_mode: CpuMode::Automatic,
@@ -181,6 +186,7 @@ impl Machine {
             di: &mut self.di,
             disc: &mut self.disc,
             dsp: &mut self.dsp,
+            dsp_jit: None,
             gx: &mut self.gx,
             ipl: &mut self.ipl,
             gx_sink: None,
@@ -264,6 +270,12 @@ impl Machine {
     #[must_use]
     pub const fn jit_stats(&self) -> JitStats {
         self.jit.stats()
+    }
+
+    /// Returns current [`DspJitStats`] telemetry from [`Self::dsp_jit`].
+    #[must_use]
+    pub fn dsp_jit_stats(&self) -> DspJitStats {
+        self.dsp_jit.stats()
     }
 
     /// Selects the active GPU execution mode tag (use [`Self::init_gpu`] to
@@ -616,6 +628,7 @@ impl Machine {
         self.bus.reset(power_on);
         self.di.reset();
         self.dsp.reset();
+        self.dsp_jit.clear();
         self.gx.reset();
         self.ipl.reset(power_on, self.video);
         self.sync_memcard_flash_id(0);
@@ -650,6 +663,7 @@ impl Machine {
                     di: &mut self.di,
                     disc: &mut self.disc,
                     dsp: &mut self.dsp,
+                    dsp_jit: None,
                     gx: &mut self.gx,
                     ipl: &mut self.ipl,
                     gx_sink: None,
@@ -672,6 +686,7 @@ impl Machine {
                     di: &mut self.di,
                     disc: &mut self.disc,
                     dsp: &mut self.dsp,
+                    dsp_jit: None,
                     gx: &mut self.gx,
                     ipl: &mut self.ipl,
                     gx_sink: None,
@@ -695,6 +710,7 @@ impl Machine {
                     di: &mut self.di,
                     disc: &mut self.disc,
                     dsp: &mut self.dsp,
+                    dsp_jit: None,
                     gx: &mut self.gx,
                     ipl: &mut self.ipl,
                     gx_sink: None,
@@ -794,6 +810,7 @@ impl Machine {
                 di: &mut self.di,
                 disc: &mut self.disc,
                 dsp: &mut self.dsp,
+                dsp_jit: use_jit.then_some(&mut self.dsp_jit),
                 gx: &mut self.gx,
                 ipl: &mut self.ipl,
                 gx_sink,
@@ -1034,6 +1051,7 @@ impl Stateful for Machine {
             self.ipl.state(io);
             if io.loading() {
                 self.jit.clear();
+                self.dsp_jit.clear();
                 self.dma_dirty.clear();
                 self.pe_token_ready_at = 0;
                 self.pe_finish_ready_at = 0;
@@ -1181,6 +1199,7 @@ mod tests {
                 di: &mut machine.di,
                 disc: &mut machine.disc,
                 dsp: &mut machine.dsp,
+                dsp_jit: None,
                 gx: &mut machine.gx,
                 ipl: &mut machine.ipl,
                 gx_sink: Some(&mut sink),
@@ -1276,6 +1295,7 @@ mod tests {
                 di: &mut machine.di,
                 disc: &mut machine.disc,
                 dsp: &mut machine.dsp,
+                dsp_jit: None,
                 gx: &mut machine.gx,
                 ipl: &mut machine.ipl,
                 gx_sink: None,
@@ -1355,6 +1375,7 @@ mod tests {
                 di: &mut machine.di,
                 disc: &mut machine.disc,
                 dsp: &mut machine.dsp,
+                dsp_jit: None,
                 gx: &mut machine.gx,
                 ipl: &mut machine.ipl,
                 gx_sink: Some(&mut sink),
@@ -1400,5 +1421,48 @@ mod tests {
         assert_eq!(machine.bus.pi.fifo_wptr, 0x2010_0020);
         assert_eq!(sink.draws.len(), 1);
         assert_eq!(sink.draws[0].vertices[0].position, [4.0, 5.0, 6.0]);
+    }
+
+    #[test]
+    fn machine_dsp_jit_matches_lle_interpreter_and_preserves_gcem_shape() {
+        let dol = build_mini_dol();
+        let pads = [PadInput::connected(); 4];
+
+        let mut jit_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Lle);
+        jit_m.set_cpu_mode(CpuMode::Jit);
+        let _ = jit_m.load_bytes(dol.clone()).expect("DOL boot (JIT + DSP JIT)");
+
+        let mut ref_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Lle);
+        ref_m.set_cpu_mode(CpuMode::Interpreter);
+        let _ = ref_m.load_bytes(dol).expect("DOL boot (Interp + DSP LLE)");
+
+        // Unhalt DSP LLE via DSP_CONTROL write (clear halt bit 2, keep reset clear) on both.
+        jit_m.with_bridge(|b| {
+            use gc_types::Bus;
+            b.write16(0xCC00_500A, 0x0000, 0);
+        });
+        ref_m.with_bridge(|b| {
+            use gc_types::Bus;
+            b.write16(0xCC00_500A, 0x0000, 0);
+        });
+
+        let _ = jit_m.step_frame(&pads);
+        let _ = ref_m.step_frame(&pads);
+
+        if jit_m.dsp_jit.is_native() {
+            assert!(
+                jit_m.dsp_jit_stats().compiled_blocks > 0,
+                "DSP JIT should compile free_dsp_rom blocks on x86_64"
+            );
+        }
+        assert_eq!(jit_m.dsp.lle.pc, ref_m.dsp.lle.pc);
+        assert_eq!(jit_m.dsp.lle.step_counter, ref_m.dsp.lle.step_counter);
+        assert_eq!(jit_m.dsp.lle.ac, ref_m.dsp.lle.ac);
+        assert_eq!(jit_m.dsp.lle.sr, ref_m.dsp.lle.sr);
+        jit_m.compare_against(&ref_m).expect("JIT + DSP JIT must match interpreter bit-for-bit");
+
+        let mut probe = StateIo::probe();
+        jit_m.state(&mut probe);
+        assert_eq!(probe.shape_hash(), GCEM_V1_SHAPE_HASH);
     }
 }
