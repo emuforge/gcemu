@@ -13,8 +13,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-gc-dsp.workspace = true
-gc-dvd.workspace = true
-gc-gx.workspace = true
-gc-ipl.workspace = true
+forge-state.workspace = true
 gc-types.workspace = true
