@@ -12,11 +12,12 @@ use crate::backend_a64::{compile_block_a64, emit_a64_trampolines};
 struct JitTestBus {
     mem: Vec<u8>,
     mmio_writes: Vec<(u32, u32)>,
+    wgp_bursts: Vec<[u8; 32]>,
 }
 
 impl JitTestBus {
     fn new(size: usize) -> Self {
-        Self { mem: vec![0; size], mmio_writes: Vec::new() }
+        Self { mem: vec![0; size], mmio_writes: Vec::new(), wgp_bursts: Vec::new() }
     }
 
     fn write_code(&mut self, phys: u32, code: &[u32]) {
@@ -106,7 +107,9 @@ impl Bus for JitTestBus {
         0
     }
 
-    fn write_gather_pipe(&mut self, _burst: &[u8; 32], _now: Cycle) {}
+    fn write_gather_pipe(&mut self, burst: &[u8; 32], _now: Cycle) {
+        self.wgp_bursts.push(*burst);
+    }
 
     fn mem1(&self) -> &[u8] {
         &self.mem
@@ -710,4 +713,180 @@ fn clear_reuses_code_memory_and_crosses_high_water_mark_cleanly() {
     jit.run_checked(&mut cpu2, &mut bus, 100)
         .expect("phase 2 after jit.clear() must write at target and match interpreter");
     assert_eq!(cpu2.gpr[4], 24 * 3);
+}
+
+#[test]
+fn differential_quantized_psq_all_types_indexed_and_scaled_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE;
+
+    // Configure GQR0..4 with all 5 valid types + positive & negative 6-bit scales:
+    // GQR[31:16] = (ld_scale << 8) | ld_type; GQR[15:0] = (st_scale << 8) | st_type.
+    let gqr = |ld_scale: u32, ld_type: u32, st_scale: u32, st_type: u32| -> u32 {
+        ((ld_scale & 63) << 24) | ((ld_type & 7) << 16) | ((st_scale & 63) << 8) | (st_type & 7)
+    };
+    cpu.spr[spr::GQR0] = gqr(0, 0, 0, 0); // f32
+    cpu.spr[spr::GQR0 + 1] = gqr(2, 4, 2, 4); // u8, scale = +2 (ld * 0.25, st * 4.0)
+    cpu.spr[spr::GQR0 + 2] = gqr(62, 5, 62, 5); // u16, scale = -2 (ld * 4.0, st * 0.25)
+    cpu.spr[spr::GQR0 + 3] = gqr(3, 6, 3, 6); // i8, scale = +3 (ld * 0.125, st * 8.0)
+    cpu.spr[spr::GQR0 + 4] = gqr(4, 7, 4, 7); // i16, scale = +4 (ld * 1/16, st * 16.0)
+
+    cpu.gpr[1] = 0x4000;
+    cpu.gpr[2] = 0x0040; // index offset for psq_lx / psq_stx
+    cpu.fpr[1].set_both_f32(12.75, 500.0); // u8 clamp test (500*4 -> 255)
+    cpu.fpr[2].set_both_f32(1000.0, -5.0); // u16 clamp test (-5 -> 0)
+    cpu.fpr[3].set_both_f32(-10.5, 40.0); // i8 clamp test (40*8 -> 127)
+    cpu.fpr[4].set_both_f32(-3000.0, 123.5); // i16 clamp test (-3000*16 -> -32768)
+
+    let psq_d = |op: u32, fr: u32, ra: u32, w: u32, i: u32, d: i16| -> u32 {
+        (op << 26) | (fr << 21) | (ra << 16) | (w << 15) | (i << 12) | ((d as u32) & 0xFFF)
+    };
+    let psq_x = |fr: u32, ra: u32, rb: u32, w: u32, i: u32, sub6: u32| -> u32 {
+        (4 << 26) | (fr << 21) | (ra << 16) | (rb << 11) | (w << 10) | (i << 7) | (sub6 << 1)
+    };
+
+    let code = [
+        // Paired quantized stores & loads (u8, u16, i8, i16)
+        psq_d(60, 1, 1, 0, 1, 0x00), // psq_st  f1, 0x00(r1), 0, gqr1 (u8 paired)
+        psq_d(56, 10, 1, 0, 1, 0x00), // psq_l   f10, 0x00(r1), 0, gqr1
+        psq_d(60, 2, 1, 0, 2, 0x08), // psq_st  f2, 0x08(r1), 0, gqr2 (u16 paired)
+        psq_d(56, 11, 1, 0, 2, 0x08), // psq_l   f11, 0x08(r1), 0, gqr2
+        psq_d(60, 3, 1, 0, 3, 0x10), // psq_st  f3, 0x10(r1), 0, gqr3 (i8 paired)
+        psq_d(56, 12, 1, 0, 3, 0x10), // psq_l   f12, 0x10(r1), 0, gqr3
+        psq_d(61, 4, 1, 0, 4, 0x18), // psq_stu f4, 0x18(r1), 0, gqr4 (i16 paired + update)
+        psq_d(56, 13, 1, 0, 4, 0x00), // psq_l   f13, 0x00(r1), 0, gqr4
+        // Scalar (W=1) quantized stores & loads + indexed forms (`psq_stx`, `psq_lx`, `psq_stux`, `psq_lux`)
+        psq_d(60, 1, 1, 1, 1, 0x08), // psq_st  f1, 0x08(r1), 1, gqr1 (u8 scalar)
+        psq_d(56, 14, 1, 1, 1, 0x08), // psq_l   f14, 0x08(r1), 1, gqr1 (ps1 = 1.0)
+        psq_x(3, 1, 2, 0, 3, 7),     // psq_stx f3, r1, r2, 0, gqr3
+        psq_x(15, 1, 2, 0, 3, 6),    // psq_lx  f15, r1, r2, 0, gqr3
+        psq_x(4, 1, 2, 1, 4, 39),    // psq_stux f4, r1, r2, 1, gqr4
+        psq_x(16, 1, 0, 1, 4, 6),    // psq_lx  f16, r1, r0, 1, gqr4
+        i_form(0, false, false),     // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    jit.run_checked(&mut cpu, &mut bus, 200)
+        .expect("all quantized psq_l*/psq_st* types and scales must match bit-for-bit");
+    assert_eq!(jit.stats().interp_steps, 0, "all quantized psq ops must execute natively");
+    assert_eq!(cpu.fpr[14].ps1_f64(), 1.0);
+    assert_eq!(cpu.fpr[16].ps1_f64(), 1.0);
+}
+
+#[test]
+fn differential_inline_wgp_32_byte_burst_staging_matches_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x8000_1000);
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE | hid2_bits::WPE;
+    cpu.spr[spr::WPAR] = 0x0C00_8000;
+    cpu.spr[spr::IBAT0U] = 0x8000_1FFF;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_1FFF;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_1FFF; // covers 0xC000_0000..0xCFFF_FFFF (incl. 0xCC00_8000!)
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.rebuild_bats();
+
+    cpu.gpr[5] = 0xCC00_8000;
+    cpu.gpr[1] = 0x1122_3344;
+    cpu.gpr[2] = 0x5566;
+    cpu.gpr[3] = 0x77;
+    cpu.fpr[1].fill_f32(1.5);
+    cpu.fpr[2].set_ps0_f64(42.25);
+    cpu.fpr[3].set_both_f32(-3.5, 8.25);
+
+    let psq_d = |op: u32, fr: u32, ra: u32, w: u32, i: u32, d: i16| -> u32 {
+        (op << 26) | (fr << 21) | (ra << 16) | (w << 15) | (i << 12) | ((d as u32) & 0xFFF)
+    };
+
+    // Total bytes written to WGP:
+    // 1 + 1 + 2 + 4 + 4 + 8 + 8 + 8 + 4 + 8 + 4 + 4 + 8 + 4 = 68 bytes (2 bursts + 4 byte tail).
+    let code = [
+        d_form(38, 3, 5, 0),      // stb r3, 0(r5)        (1)
+        d_form(38, 3, 5, 0),      // stb r3, 0(r5)        (2)
+        d_form(44, 2, 5, 0),      // sth r2, 0(r5)        (4)
+        d_form(36, 1, 5, 0),      // stw r1, 0(r5)        (8)
+        d_form(52, 1, 5, 0),      // stfs f1, 0(r5)       (12)
+        d_form(54, 2, 5, 0),      // stfd f2, 0(r5)       (20)
+        psq_d(60, 3, 5, 0, 0, 0), // psq_st f3, 0(r5),0,0 (28)
+        psq_d(60, 3, 5, 0, 0, 0), // psq_st f3, 0(r5),0,0 (36 -> flush burst 1, 4 rem!)
+        d_form(36, 1, 5, 0),      // stw r1, 0(r5)        (8)
+        d_form(54, 2, 5, 0),      // stfd f2, 0(r5)       (16)
+        d_form(52, 1, 5, 0),      // stfs f1, 0(r5)       (20)
+        d_form(36, 1, 5, 0),      // stw r1, 0(r5)        (24)
+        psq_d(60, 3, 5, 0, 0, 0), // psq_st f3, 0(r5),0,0 (32 -> flush burst 2, 0 rem!)
+        psq_d(60, 3, 5, 1, 0, 0), // psq_st f3, 0(r5),1,0 (4 -> tail in cpu.wgp_buf)
+        i_form(0, false, false),  // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    jit.run_checked(&mut cpu, &mut bus, 100)
+        .expect("inline WGP 32-byte staging must match interpreter bit-for-bit");
+    ref_cpu.run_slice(&mut ref_bus, 100);
+
+    assert_eq!(bus.wgp_bursts, ref_bus.wgp_bursts);
+    assert_eq!(bus.wgp_bursts.len(), 2);
+    assert_eq!(cpu.wgp_buffered_bytes(), 4);
+    assert_eq!(cpu.wgp_buffered_bytes(), ref_cpu.wgp_buffered_bytes());
+    assert_eq!(jit.stats().interp_steps, 0, "all WGP vertex stores must execute natively");
+}
+
+#[test]
+fn differential_ps_sum_div_cmp_res_rsqrte_fres_frsqrte_frsp_fctiwz_zero_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    cpu.fpscr = gc_cpu::regs::fpscr_bits::NI;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE;
+
+    cpu.fpr[1].set_both_f32(3.75, 0.5);
+    cpu.fpr[2].set_both_f32(2.0, 0.25);
+    cpu.fpr[3].set_both_f32(100.5, 1.0);
+    // Double with non-zero low mantissa bits so `frsp` actually rounds (both up and down!).
+    cpu.fpr[4].set_ps0_f64(1.000_000_06); // rounds up (FR=1, FI=1)
+    cpu.fpr[5].set_ps0_f64(1.000_000_01); // rounds down (FR=0, FI=1)
+    cpu.fpr[6].set_ps0_f64(0.0);
+    cpu.fpr[7].set_ps0_f64(-0.0);
+    cpu.fpr[8].set_ps0_f64(-0.5); // fctiwz -> 0 with negative sign bit (0xFFF8_0001_0000_0000)
+    cpu.fpr[9].set_ps0_f64(0.5); // fctiwz -> 0 with positive sign bit (0xFFF8_0000_0000_0000)
+
+    let code = [
+        a_form(4, 10, 1, 2, 3, 10, false),  // ps_sum0
+        a_form(4, 11, 1, 2, 3, 11, false),  // ps_sum1
+        a_form(4, 12, 1, 2, 0, 18, false),  // ps_div
+        a_form(4, 13, 0, 1, 0, 24, false),  // ps_res
+        a_form(4, 14, 0, 1, 0, 26, false),  // ps_rsqrte (odd & even exponents!)
+        a_form(4, 15, 0, 2, 0, 26, false),  // ps_rsqrte
+        a_form(59, 16, 0, 3, 0, 24, false), // fres
+        a_form(63, 17, 0, 3, 0, 26, false), // frsqrte
+        a_form(63, 18, 0, 2, 0, 26, false), // frsqrte (exp 0x400)
+        x_form(4, 0, 1, 2, 0, false),       // ps_cmpu0 cr0, f1, f2
+        x_form(4, 4, 1, 2, 32, false),      // ps_cmpo0 cr1, f1, f2
+        x_form(4, 8, 1, 2, 64, false),      // ps_cmpu1 cr2, f1, f2
+        x_form(4, 12, 1, 2, 96, false),     // ps_cmpo1 cr3, f1, f2
+        x_form(63, 19, 0, 4, 12, false),    // frsp f19, f4 (rounding up -> FR=1)
+        x_form(63, 20, 0, 5, 12, false),    // frsp f20, f5 (rounding down -> FR=0)
+        x_form(63, 21, 0, 6, 15, false),    // fctiwz f21, +0.0
+        x_form(63, 22, 0, 7, 15, false),    // fctiwz f22, -0.0
+        x_form(63, 23, 0, 8, 15, false),    // fctiwz f23, -0.5
+        x_form(63, 24, 0, 9, 15, false),    // fctiwz f24, +0.5
+        i_form(0, false, false),            // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    jit.run_checked(&mut cpu, &mut bus, 200)
+        .expect("ps_sum/div/cmp/res/rsqrte, fres/frsqrte, rounding frsp, and fctiwz 0 must match");
+    assert_eq!(jit.stats().interp_steps, 0, "all ops in test must execute natively");
+    assert_eq!(cpu.fpr[21].ps0, 0xFFF8_0000_0000_0000);
+    assert_eq!(cpu.fpr[22].ps0, 0xFFF8_0001_0000_0000);
+    assert_eq!(cpu.fpr[23].ps0, 0xFFF8_0001_0000_0000);
+    assert_eq!(cpu.fpr[24].ps0, 0xFFF8_0000_0000_0000);
 }

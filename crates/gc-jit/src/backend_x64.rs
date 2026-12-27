@@ -177,6 +177,53 @@ struct SmcL2Check {
     size: u32,
 }
 
+/// Deferred out-of-line Write Gather Pipe (`0xCC00_8000`) inline store stub.
+struct WgpStoreStub {
+    wgp_label: Label,
+    resume_label: Label,
+    slow_label: Label,
+    pc: u32,
+    prior_cycles: u32,
+    cost: u32,
+    update: bool,
+    ra: usize,
+    kind: WgpStoreKind,
+}
+
+/// Payload type written to the inline Write Gather Pipe staging buffer.
+#[derive(Clone, Copy)]
+enum WgpStoreKind {
+    Int { size: u32, rs: usize },
+    Stfs { fs: usize },
+    Stfd { fs: usize },
+    PsqF32 { fs: usize, scalar: bool },
+}
+
+/// Emits `convert_to_single_ftz(rax)` -> big-endian `u32` in `eax` (clobbers `rdx`).
+fn emit_ftz_conv_be(a: &mut Asm) {
+    a.mov64_rr(Reg::Rdx, Reg::Rax);
+    a.shr64_ri(Reg::Rdx, 52);
+    a.and32_ri(Reg::Rdx, 0x7FF);
+    a.cmp32_ri(Reg::Rdx, 896);
+    let normal_lbl = a.label();
+    let done_lbl = a.label();
+    a.jcc(Cc::A, normal_lbl);
+    // exp <= 896 -> signed zero (bit-exact FTZ, including +/-0.0).
+    a.shr64_ri(Reg::Rax, 32);
+    a.and32_ri(Reg::Rax, 0x8000_0000);
+    a.jmp(done_lbl);
+
+    a.bind(normal_lbl);
+    a.mov64_rr(Reg::Rdx, Reg::Rax);
+    a.shr64_ri(Reg::Rdx, 32);
+    a.and32_ri(Reg::Rdx, 0xC000_0000);
+    a.shr64_ri(Reg::Rax, 29);
+    a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+    a.or32_rr(Reg::Rax, Reg::Rdx);
+    a.bind(done_lbl);
+    a.bswap32(Reg::Rax);
+}
+
 /// Deferred out-of-line uncompiled branch target stub.
 struct UncompiledExit {
     label: Label,
@@ -280,6 +327,7 @@ pub fn compile_block_x64(
         entry_label,
         slow_exits: Vec::new(),
         smc_l2_checks: Vec::new(),
+        wgp_stubs: Vec::new(),
         uncompiled_exits: Vec::new(),
         branch_patches: Vec::new(),
         limit_exits: Vec::new(),
@@ -399,6 +447,7 @@ struct BlockCompiler {
     entry_label: Label,
     slow_exits: Vec<SlowExit>,
     smc_l2_checks: Vec<SmcL2Check>,
+    wgp_stubs: Vec<WgpStoreStub>,
     uncompiled_exits: Vec<UncompiledExit>,
     limit_exits: Vec<(Label, u32)>,
     branch_patches: Vec<JmpPatch>,
@@ -655,12 +704,14 @@ impl BlockCompiler {
         LowerOutcome::Continue
     }
 
-    /// Lowers a fast inline big-endian MEM1 store with two-level L1/L2 SMC check.
+    /// Lowers a fast inline big-endian MEM1 store with two-level L1/L2 SMC check
+    /// and out-of-line 32-byte Write Gather Pipe staging (`0xCC00_8000`).
     #[allow(clippy::too_many_arguments)]
     fn lower_mem1_store(
         &mut self,
         pc: u32,
         prior_cycles: u32,
+        cost: u32,
         inst: u32,
         size: u32,
         byte_reversed: bool,
@@ -671,7 +722,25 @@ impl BlockCompiler {
             return LowerOutcome::Fallback;
         }
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
-        self.emit_mem1_addr(inst, indexed, update, size, slow_lbl);
+        let resume_lbl = self.a.label();
+        let addr_fail_lbl = if !byte_reversed {
+            let wgp_lbl = self.a.label();
+            self.wgp_stubs.push(WgpStoreStub {
+                wgp_label: wgp_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                pc,
+                prior_cycles,
+                cost,
+                update,
+                ra: decode::ra(inst),
+                kind: WgpStoreKind::Int { size, rs: decode::rs(inst) },
+            });
+            wgp_lbl
+        } else {
+            slow_lbl
+        };
+        self.emit_mem1_addr(inst, indexed, update, size, addr_fail_lbl);
 
         // Multi-byte stores straddling a 4 KiB boundary fall back cleanly.
         if size > 1 {
@@ -703,6 +772,7 @@ impl BlockCompiler {
         if update {
             self.store_gpr(decode::ra(inst), Reg::Rsi);
         }
+        self.a.bind(resume_lbl);
         LowerOutcome::Continue
     }
 
@@ -760,12 +830,14 @@ impl BlockCompiler {
         LowerOutcome::Continue
     }
 
-    /// Lowers fast inline MEM1 floating-point stores (`stfs*`, `stfd*`, `stfiwx`).
+    /// Lowers fast inline MEM1 floating-point stores (`stfs*`, `stfd*`, `stfiwx`)
+    /// with out-of-line 32-byte Write Gather Pipe staging (`0xCC00_8000`).
     #[allow(clippy::too_many_arguments)]
     fn lower_fp_store(
         &mut self,
         pc: u32,
         prior_cycles: u32,
+        cost: u32,
         inst: u32,
         double: bool,
         raw_word: bool,
@@ -777,7 +849,30 @@ impl BlockCompiler {
         }
         let size = if double { 8 } else { 4 };
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
-        self.emit_mem1_addr(inst, indexed, update, size, slow_lbl);
+        let resume_lbl = self.a.label();
+        let fs_idx = decode::rs(inst);
+        let addr_fail_lbl = if !raw_word {
+            let wgp_lbl = self.a.label();
+            self.wgp_stubs.push(WgpStoreStub {
+                wgp_label: wgp_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                pc,
+                prior_cycles,
+                cost,
+                update,
+                ra: decode::ra(inst),
+                kind: if double {
+                    WgpStoreKind::Stfd { fs: fs_idx }
+                } else {
+                    WgpStoreKind::Stfs { fs: fs_idx }
+                },
+            });
+            wgp_lbl
+        } else {
+            slow_lbl
+        };
+        self.emit_mem1_addr(inst, indexed, update, size, addr_fail_lbl);
 
         // PowerPC FP stores require 4-byte alignment; also check 4 KiB page straddle for size=8.
         self.a.test32_ri(Reg::Rcx, 3);
@@ -791,7 +886,7 @@ impl BlockCompiler {
 
         let fpr_stride = core::mem::size_of::<Fpr>() as i32;
         let ps0_off = offset_of!(Fpr, ps0) as i32;
-        let fs = decode::rs(inst) as i32;
+        let fs = fs_idx as i32;
 
         if !double && !raw_word {
             // Check `convert_to_single` fast case BEFORE touching SMC/memory:
@@ -837,6 +932,7 @@ impl BlockCompiler {
         if update {
             self.store_gpr(decode::ra(inst), Reg::Rsi);
         }
+        self.a.bind(resume_lbl);
         LowerOutcome::Continue
     }
 
@@ -899,38 +995,42 @@ impl BlockCompiler {
         LowerOutcome::Continue
     }
 
-    /// Lowers `psq_l` / `psq_lu` (opcodes 56, 57) fast path for GQR load type 0 (raw float32).
+    /// Lowers `psq_l`, `psq_lu`, `psq_lx`, and `psq_lux` for ALL valid GQR load types
+    /// (`0` = f32, `4` = u8, `5` = u16, `6` = i8, `7` = i16) and 6-bit signed scales.
     fn lower_psq_load(
         &mut self,
         pc: u32,
         prior_cycles: u32,
         inst: u32,
+        indexed: bool,
         update: bool,
     ) -> LowerOutcome {
-        if !self.cfg.psq_enabled || self.cfg.fast_mem1_mode == 0 || self.cfg.mem1_len < 4096 {
+        let enabled = if indexed { self.cfg.ps_enabled } else { self.cfg.psq_enabled };
+        if !enabled || self.cfg.fast_mem1_mode == 0 || self.cfg.mem1_len < 4096 {
             return LowerOutcome::Fallback;
         }
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
-        let gqr_idx = decode::psq_i(inst);
-        let scalar = decode::psq_w(inst);
-        let size = if scalar { 4 } else { 8 };
-
-        // Check `GQR[gqr_idx].ld_type == 0` (`(gqr >> 16) & 7 == 0`).
-        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
-        self.a.mov32_rm(Reg::Rax, Reg::R8, ((spr::GQR0 + gqr_idx) * 4) as i32);
-        self.a.test32_ri(Reg::Rax, 0x0007_0000);
-        self.a.jcc(Cc::Ne, slow_lbl);
-
-        // Compute EA = (ra|0) + simm12.
+        let gqr_idx = if indexed { decode::psq_ix(inst) } else { decode::psq_i(inst) };
+        let scalar = if indexed { decode::psq_wx(inst) } else { decode::psq_w(inst) };
         let ra = decode::ra(inst);
-        let disp = decode::simm12(inst);
-        if update || ra != 0 {
-            self.load_gpr(Reg::Rax, ra);
-            if disp != 0 {
-                self.a.add32_ri(Reg::Rax, disp);
+
+        // Compute EA = (ra|0) + (rb or simm12).
+        if indexed {
+            self.load_gpr(Reg::Rax, decode::rb(inst));
+            if update || ra != 0 {
+                self.load_gpr(Reg::Rdx, ra);
+                self.a.add32_rr(Reg::Rax, Reg::Rdx);
             }
         } else {
-            self.a.mov32_ri(Reg::Rax, disp as u32);
+            let disp = decode::simm12(inst);
+            if update || ra != 0 {
+                self.load_gpr(Reg::Rax, ra);
+                if disp != 0 {
+                    self.a.add32_ri(Reg::Rax, disp);
+                }
+            } else {
+                self.a.mov32_ri(Reg::Rax, disp as u32);
+            }
         }
         if update {
             self.a.mov32_rr(Reg::Rsi, Reg::Rax);
@@ -940,16 +1040,30 @@ impl BlockCompiler {
             self.a.and32_ri(Reg::Rcx, 0xBFFF_FFFF);
             self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
         }
-        let max_start = self.cfg.mem1_len.saturating_sub(size - 1);
+        // Conservative 8-byte MEM1 bounds check covers all GQR load types safely.
+        let max_start = self.cfg.mem1_len.saturating_sub(7);
         self.a.cmp32_ri(Reg::Rcx, max_start as i32);
         self.a.jcc(Cc::Ae, slow_lbl);
+
+        // Load GQR[gqr_idx] into `r9d` and dispatch on `ld_type = (gqr >> 16) & 7`.
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
+        self.a.mov32_rm(Reg::R9, Reg::R8, ((spr::GQR0 + gqr_idx) * 4) as i32);
+        self.a.mov32_rr(Reg::Rdx, Reg::R9);
+        self.a.shr32_ri(Reg::Rdx, 16);
+        self.a.and32_ri(Reg::Rdx, 7);
 
         let fpr_stride = core::mem::size_of::<Fpr>() as i32;
         let ps0_off = offset_of!(Fpr, ps0) as i32;
         let ps1_off = offset_of!(Fpr, ps1) as i32;
         let fd = decode::rd(inst) as i32;
 
-        // Load lane 0 f32 (fall back if exp == 0xFF so sNaN payload stays bit-exact).
+        let type_int = self.a.label();
+        let done_lbl = self.a.label();
+
+        self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+        self.a.jcc(Cc::Ne, type_int);
+
+        // --- Type 0: IEEE-754 float32 (ignores scale) ---
         self.a.mov32_rm_sib(Reg::Rax, Reg::R13, Reg::Rcx);
         self.a.bswap32(Reg::Rax);
         self.a.mov32_rr(Reg::Rdx, Reg::Rax);
@@ -965,7 +1079,6 @@ impl BlockCompiler {
             self.a.mov64_ri(Reg::Rax, 1.0_f64.to_bits());
             self.a.mov64_mr(Reg::R8, fd * fpr_stride + ps1_off, Reg::Rax);
         } else {
-            // Load lane 1 f32 before mutating FPR so fallback stays atomic!
             self.a.mov32_rm_sib_disp(Reg::R8, Reg::R13, Reg::Rcx, 4);
             self.a.bswap32(Reg::R8);
             self.a.mov32_rr(Reg::Rdx, Reg::R8);
@@ -981,44 +1094,129 @@ impl BlockCompiler {
             self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps0_off, Xmm::Xmm0);
             self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps1_off, Xmm::Xmm1);
         }
+        self.a.jmp(done_lbl);
+
+        // --- Types 4..=7: u8 (4), u16 (5), i8 (6), i16 (7) with 6-bit scale ---
+        self.a.bind(type_int);
+        self.a.cmp32_ri(Reg::Rdx, 4);
+        self.a.jcc(Cc::B, slow_lbl); // reserved types 1..3
+
+        let lbl_u16 = self.a.label();
+        let lbl_i8 = self.a.label();
+        let lbl_i16 = self.a.label();
+        let scale_conv = self.a.label();
+
+        self.a.cmp32_ri(Reg::Rdx, 5);
+        self.a.jcc(Cc::E, lbl_u16);
+        self.a.cmp32_ri(Reg::Rdx, 6);
+        self.a.jcc(Cc::E, lbl_i8);
+        self.a.cmp32_ri(Reg::Rdx, 7);
+        self.a.jcc(Cc::E, lbl_i16);
+
+        // Type 4: u8
+        self.a.movzx8_rm_sib(Reg::Rax, Reg::R13, Reg::Rcx);
+        if !scalar {
+            self.a.movzx8_rm_sib_disp(Reg::R10, Reg::R13, Reg::Rcx, 1);
+        }
+        self.a.jmp(scale_conv);
+
+        // Type 5: u16 (big-endian)
+        self.a.bind(lbl_u16);
+        self.a.movzx16_rm_sib(Reg::Rax, Reg::R13, Reg::Rcx);
+        self.a.rol16_8(Reg::Rax);
+        if !scalar {
+            self.a.movzx16_rm_sib_disp(Reg::R10, Reg::R13, Reg::Rcx, 2);
+            self.a.rol16_8(Reg::R10);
+        }
+        self.a.jmp(scale_conv);
+
+        // Type 6: i8
+        self.a.bind(lbl_i8);
+        self.a.movsx8_rm_sib_disp(Reg::Rax, Reg::R13, Reg::Rcx, 0);
+        if !scalar {
+            self.a.movsx8_rm_sib_disp(Reg::R10, Reg::R13, Reg::Rcx, 1);
+        }
+        self.a.jmp(scale_conv);
+
+        // Type 7: i16 (big-endian)
+        self.a.bind(lbl_i16);
+        self.a.movzx16_rm_sib(Reg::Rax, Reg::R13, Reg::Rcx);
+        self.a.rol16_8(Reg::Rax);
+        self.a.movsx16_rr(Reg::Rax, Reg::Rax);
+        if !scalar {
+            self.a.movzx16_rm_sib_disp(Reg::R10, Reg::R13, Reg::Rcx, 2);
+            self.a.rol16_8(Reg::R10);
+            self.a.movsx16_rr(Reg::R10, Reg::R10);
+        }
+
+        // Convert integer lane(s) in `eax` (and `r10d`), multiply by `DEQUANTIZE_TABLE[ld_scale]`.
+        self.a.bind(scale_conv);
+        self.a.shr32_ri(Reg::R9, 24);
+        self.a.and32_ri(Reg::R9, 63);
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, dequant_table_ptr) as i32);
+        self.a.movss_xm_sib_scale4(Xmm::Xmm2, Reg::R8, Reg::R9);
+        self.a.cvtsi2ss32(Xmm::Xmm0, Reg::Rax);
+        self.a.mulss(Xmm::Xmm0, Xmm::Xmm2);
+        self.a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+        self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps0_off, Xmm::Xmm0);
+        if scalar {
+            self.a.mov64_ri(Reg::Rax, 1.0_f64.to_bits());
+            self.a.mov64_mr(Reg::R8, fd * fpr_stride + ps1_off, Reg::Rax);
+        } else {
+            self.a.cvtsi2ss32(Xmm::Xmm1, Reg::R10);
+            self.a.mulss(Xmm::Xmm1, Xmm::Xmm2);
+            self.a.cvtss2sd(Xmm::Xmm1, Xmm::Xmm1);
+            self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps1_off, Xmm::Xmm1);
+        }
+
+        self.a.bind(done_lbl);
         if update {
             self.store_gpr(ra, Reg::Rsi);
         }
         LowerOutcome::Continue
     }
 
-    /// Lowers `psq_st` / `psq_stu` (opcodes 60, 61) fast path for GQR store type 0 (raw float32 FTZ).
+    /// Lowers `psq_st`, `psq_stu`, `psq_stx`, and `psq_stux` for ALL valid GQR store types
+    /// (`0` = f32 FTZ with inline WGP staging, `4` = u8, `5` = u16, `6` = i8, `7` = i16).
+    #[allow(clippy::too_many_arguments)]
     fn lower_psq_store(
         &mut self,
         pc: u32,
         prior_cycles: u32,
+        cost: u32,
         inst: u32,
+        indexed: bool,
         update: bool,
     ) -> LowerOutcome {
-        if !self.cfg.psq_enabled || self.cfg.fast_mem1_mode == 0 || self.cfg.mem1_len < 4096 {
+        let enabled = if indexed { self.cfg.ps_enabled } else { self.cfg.psq_enabled };
+        if !enabled || self.cfg.fast_mem1_mode == 0 || self.cfg.mem1_len < 4096 {
             return LowerOutcome::Fallback;
         }
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
-        let gqr_idx = decode::psq_i(inst);
-        let scalar = decode::psq_w(inst);
-        let size = if scalar { 4 } else { 8 };
-
-        // Check `GQR[gqr_idx].st_type == 0` (`gqr & 7 == 0`).
-        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
-        self.a.mov32_rm(Reg::Rax, Reg::R8, ((spr::GQR0 + gqr_idx) * 4) as i32);
-        self.a.test32_ri(Reg::Rax, 0x7);
-        self.a.jcc(Cc::Ne, slow_lbl);
-
-        // Compute EA = (ra|0) + simm12.
+        let resume_lbl = self.a.label();
+        let gqr_idx = if indexed { decode::psq_ix(inst) } else { decode::psq_i(inst) };
+        let scalar = if indexed { decode::psq_wx(inst) } else { decode::psq_w(inst) };
         let ra = decode::ra(inst);
-        let disp = decode::simm12(inst);
-        if update || ra != 0 {
-            self.load_gpr(Reg::Rax, ra);
-            if disp != 0 {
-                self.a.add32_ri(Reg::Rax, disp);
+        let fs_idx = decode::rs(inst);
+
+        // Compute EA = (ra|0) + (rb or simm12), keeping raw EA in `eax` (and `esi` if update).
+        if indexed {
+            self.load_gpr(Reg::Rax, decode::rb(inst));
+            if update || ra != 0 {
+                self.load_gpr(Reg::Rdx, ra);
+                self.a.add32_rr(Reg::Rax, Reg::Rdx);
             }
         } else {
-            self.a.mov32_ri(Reg::Rax, disp as u32);
+            let disp = decode::simm12(inst);
+            if update || ra != 0 {
+                self.load_gpr(Reg::Rax, ra);
+                if disp != 0 {
+                    self.a.add32_ri(Reg::Rax, disp);
+                }
+            } else {
+                self.a.mov32_ri(Reg::Rax, disp as u32);
+            }
         }
         if update {
             self.a.mov32_rr(Reg::Rsi, Reg::Rax);
@@ -1028,60 +1226,170 @@ impl BlockCompiler {
             self.a.and32_ri(Reg::Rcx, 0xBFFF_FFFF);
             self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
         }
-        let max_start = self.cfg.mem1_len.saturating_sub(size - 1);
-        self.a.cmp32_ri(Reg::Rcx, max_start as i32);
-        self.a.jcc(Cc::Ae, slow_lbl);
 
-        // Check 4 KiB page straddle and two-level SMC guard.
-        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
-        self.a.and32_ri(Reg::Rdx, 0xFFF);
-        self.a.cmp32_ri(Reg::Rdx, (4096 - size) as i32);
-        self.a.jcc(Cc::A, slow_lbl);
-        self.emit_smc_guard(pc, prior_cycles, size);
+        // Load GQR[gqr_idx] into `r9d` and inspect `st_type = gqr & 7`.
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
+        self.a.mov32_rm(Reg::R9, Reg::R8, ((spr::GQR0 + gqr_idx) * 4) as i32);
+        self.a.mov32_rr(Reg::Rdx, Reg::R9);
+        self.a.and32_ri(Reg::Rdx, 7);
 
         let fpr_stride = core::mem::size_of::<Fpr>() as i32;
         let ps0_off = offset_of!(Fpr, ps0) as i32;
         let ps1_off = offset_of!(Fpr, ps1) as i32;
-        let fs = decode::rs(inst) as i32;
+        let fs = fs_idx as i32;
 
-        // Helper: `convert_to_single_ftz(rax)` -> big-endian u32 in `eax` (clobbers `rdx`).
-        let emit_ftz_conv = |a: &mut Asm| {
-            a.mov64_rr(Reg::Rdx, Reg::Rax);
-            a.shr64_ri(Reg::Rdx, 52);
-            a.and32_ri(Reg::Rdx, 0x7FF);
-            a.cmp32_ri(Reg::Rdx, 896);
-            let normal_lbl = a.label();
-            let done_lbl = a.label();
-            a.jcc(Cc::A, normal_lbl);
-            // exp <= 896 -> signed zero (bit-exact FTZ, including +/-0.0).
-            a.shr64_ri(Reg::Rax, 32);
-            a.and32_ri(Reg::Rax, 0x8000_0000);
-            a.jmp(done_lbl);
+        let type_int = self.a.label();
+        let wgp_f32_lbl = self.a.label();
+        self.wgp_stubs.push(WgpStoreStub {
+            wgp_label: wgp_f32_lbl,
+            resume_label: resume_lbl,
+            slow_label: slow_lbl,
+            pc,
+            prior_cycles,
+            cost,
+            update,
+            ra,
+            kind: WgpStoreKind::PsqF32 { fs: fs_idx, scalar },
+        });
 
-            a.bind(normal_lbl);
-            a.mov64_rr(Reg::Rdx, Reg::Rax);
-            a.shr64_ri(Reg::Rdx, 32);
-            a.and32_ri(Reg::Rdx, 0xC000_0000);
-            a.shr64_ri(Reg::Rax, 29);
-            a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
-            a.or32_rr(Reg::Rax, Reg::Rdx);
-            a.bind(done_lbl);
-            a.bswap32(Reg::Rax);
-        };
+        self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+        self.a.jcc(Cc::Ne, type_int);
+
+        // --- Type 0: float32 FTZ (MEM1 fast path + inline WGP staging!) ---
+        let size_f32 = if scalar { 4 } else { 8 };
+        let max_start_f32 = self.cfg.mem1_len.saturating_sub(size_f32 - 1);
+        self.a.cmp32_ri(Reg::Rcx, max_start_f32 as i32);
+        self.a.jcc(Cc::Ae, wgp_f32_lbl);
+
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.and32_ri(Reg::Rdx, 0xFFF);
+        self.a.cmp32_ri(Reg::Rdx, (4096 - size_f32) as i32);
+        self.a.jcc(Cc::A, slow_lbl);
+        self.emit_smc_guard(pc, prior_cycles, size_f32);
 
         self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
         self.a.mov64_rm(Reg::Rax, Reg::R8, fs * fpr_stride + ps0_off);
-        emit_ftz_conv(&mut self.a);
+        emit_ftz_conv_be(&mut self.a);
         self.a.mov32_mr_sib(Reg::R13, Reg::Rcx, Reg::Rax);
 
         if !scalar {
             self.a.mov64_rm(Reg::Rax, Reg::R8, fs * fpr_stride + ps1_off);
-            emit_ftz_conv(&mut self.a);
+            emit_ftz_conv_be(&mut self.a);
             self.a.mov32_mr_sib_disp(Reg::R13, Reg::Rcx, 4, Reg::Rax);
         }
         if update {
             self.store_gpr(ra, Reg::Rsi);
         }
+        self.a.jmp(resume_lbl);
+
+        // --- Types 4..=7: quantized u8 (4), u16 (5), i8 (6), i16 (7) ---
+        self.a.bind(type_int);
+        self.a.cmp32_ri(Reg::Rdx, 4);
+        self.a.jcc(Cc::B, slow_lbl);
+
+        // MEM1 bounds + 4 KiB page straddle (max 4 bytes for paired u16/i16).
+        let max_start_q = self.cfg.mem1_len.saturating_sub(3);
+        self.a.cmp32_ri(Reg::Rcx, max_start_q as i32);
+        self.a.jcc(Cc::Ae, slow_lbl);
+        self.a.mov32_rr(Reg::Rax, Reg::Rcx);
+        self.a.and32_ri(Reg::Rax, 0xFFF);
+        self.a.cmp32_ri(Reg::Rax, 4092);
+        self.a.jcc(Cc::A, slow_lbl);
+
+        // Scale FPR lane(s) BEFORE SMC guard so NaN fallback is 100% atomic.
+        self.a.mov32_rr(Reg::R10, Reg::R9);
+        self.a.shr32_ri(Reg::R10, 8);
+        self.a.and32_ri(Reg::R10, 63);
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, quant_table_ptr) as i32);
+        self.a.movss_xm_sib_scale4(Xmm::Xmm2, Reg::R8, Reg::R10);
+
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+        self.a.movsd_xm(Xmm::Xmm0, Reg::R8, fs * fpr_stride + ps0_off);
+        self.a.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0);
+        self.a.mulss(Xmm::Xmm0, Xmm::Xmm2);
+        self.a.ucomiss(Xmm::Xmm0, Xmm::Xmm0);
+        self.a.jcc(Cc::P, slow_lbl); // NaN -> interpreter
+        if !scalar {
+            self.a.movsd_xm(Xmm::Xmm1, Reg::R8, fs * fpr_stride + ps1_off);
+            self.a.cvtsd2ss(Xmm::Xmm1, Xmm::Xmm1);
+            self.a.mulss(Xmm::Xmm1, Xmm::Xmm2);
+            self.a.ucomiss(Xmm::Xmm1, Xmm::Xmm1);
+            self.a.jcc(Cc::P, slow_lbl);
+        }
+
+        // Preserve `st_type` in `r9d` across SMC guard (`emit_smc_guard` preserves `r9`, `rcx`, `rsi`, `xmm*`).
+        self.a.and32_ri(Reg::R9, 7);
+        self.emit_smc_guard(pc, prior_cycles, 4);
+
+        let clamp_to_i32 = |a: &mut Asm, src: Xmm, dst: Reg, lo: f32, hi: f32| {
+            a.mov32_ri(Reg::Rdx, lo.to_bits());
+            a.movd_xr(Xmm::Xmm3, Reg::Rdx);
+            a.maxss(src, Xmm::Xmm3);
+            a.mov32_ri(Reg::Rdx, hi.to_bits());
+            a.movd_xr(Xmm::Xmm3, Reg::Rdx);
+            a.minss(src, Xmm::Xmm3);
+            a.cvttss2si32(dst, src);
+        };
+
+        let lbl_u16 = self.a.label();
+        let lbl_i8 = self.a.label();
+        let lbl_i16 = self.a.label();
+        let done_int = self.a.label();
+
+        self.a.cmp32_ri(Reg::R9, 5);
+        self.a.jcc(Cc::E, lbl_u16);
+        self.a.cmp32_ri(Reg::R9, 6);
+        self.a.jcc(Cc::E, lbl_i8);
+        self.a.cmp32_ri(Reg::R9, 7);
+        self.a.jcc(Cc::E, lbl_i16);
+
+        // Type 4: u8 (`0.0..255.0`)
+        clamp_to_i32(&mut self.a, Xmm::Xmm0, Reg::Rax, 0.0, 255.0);
+        self.a.mov8_mr_sib(Reg::R13, Reg::Rcx, Reg::Rax);
+        if !scalar {
+            clamp_to_i32(&mut self.a, Xmm::Xmm1, Reg::Rax, 0.0, 255.0);
+            self.a.mov8_mr_sib_disp(Reg::R13, Reg::Rcx, 1, Reg::Rax);
+        }
+        self.a.jmp(done_int);
+
+        // Type 5: u16 (`0.0..65535.0`, big-endian)
+        self.a.bind(lbl_u16);
+        clamp_to_i32(&mut self.a, Xmm::Xmm0, Reg::Rax, 0.0, 65535.0);
+        self.a.rol16_8(Reg::Rax);
+        self.a.mov16_mr_sib(Reg::R13, Reg::Rcx, Reg::Rax);
+        if !scalar {
+            clamp_to_i32(&mut self.a, Xmm::Xmm1, Reg::Rax, 0.0, 65535.0);
+            self.a.rol16_8(Reg::Rax);
+            self.a.mov16_mr_sib_disp(Reg::R13, Reg::Rcx, 2, Reg::Rax);
+        }
+        self.a.jmp(done_int);
+
+        // Type 6: i8 (`-128.0..127.0`)
+        self.a.bind(lbl_i8);
+        clamp_to_i32(&mut self.a, Xmm::Xmm0, Reg::Rax, -128.0, 127.0);
+        self.a.mov8_mr_sib(Reg::R13, Reg::Rcx, Reg::Rax);
+        if !scalar {
+            clamp_to_i32(&mut self.a, Xmm::Xmm1, Reg::Rax, -128.0, 127.0);
+            self.a.mov8_mr_sib_disp(Reg::R13, Reg::Rcx, 1, Reg::Rax);
+        }
+        self.a.jmp(done_int);
+
+        // Type 7: i16 (`-32768.0..32767.0`, big-endian)
+        self.a.bind(lbl_i16);
+        clamp_to_i32(&mut self.a, Xmm::Xmm0, Reg::Rax, -32768.0, 32767.0);
+        self.a.rol16_8(Reg::Rax);
+        self.a.mov16_mr_sib(Reg::R13, Reg::Rcx, Reg::Rax);
+        if !scalar {
+            clamp_to_i32(&mut self.a, Xmm::Xmm1, Reg::Rax, -32768.0, 32767.0);
+            self.a.rol16_8(Reg::Rax);
+            self.a.mov16_mr_sib_disp(Reg::R13, Reg::Rcx, 2, Reg::Rax);
+        }
+
+        self.a.bind(done_int);
+        if update {
+            self.store_gpr(ra, Reg::Rsi);
+        }
+        self.a.bind(resume_lbl);
         LowerOutcome::Continue
     }
 
@@ -1375,16 +1683,16 @@ impl BlockCompiler {
             33 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, false, false, true),
             34 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, false, false),
             35 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, false, true),
-            36 => self.lower_mem1_store(pc, prior_cycles, inst, 4, false, false, false),
-            37 => self.lower_mem1_store(pc, prior_cycles, inst, 4, false, false, true),
-            38 => self.lower_mem1_store(pc, prior_cycles, inst, 1, false, false, false),
-            39 => self.lower_mem1_store(pc, prior_cycles, inst, 1, false, false, true),
+            36 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, false, false),
+            37 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, false, true),
+            38 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, false, false),
+            39 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, false, true),
             40 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, false, false),
             41 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, false, true),
             42 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, false, false),
             43 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, false, true),
-            44 => self.lower_mem1_store(pc, prior_cycles, inst, 2, false, false, false),
-            45 => self.lower_mem1_store(pc, prior_cycles, inst, 2, false, false, true),
+            44 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, false, false),
+            45 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, false, true),
 
             // --- Load/Store Multiple ---
             46 => self.lower_lmw(pc, prior_cycles, inst),
@@ -1395,25 +1703,25 @@ impl BlockCompiler {
             49 => self.lower_fp_load(pc, prior_cycles, inst, false, false, true),
             50 => self.lower_fp_load(pc, prior_cycles, inst, true, false, false),
             51 => self.lower_fp_load(pc, prior_cycles, inst, true, false, true),
-            52 => self.lower_fp_store(pc, prior_cycles, inst, false, false, false, false),
-            53 => self.lower_fp_store(pc, prior_cycles, inst, false, false, false, true),
-            54 => self.lower_fp_store(pc, prior_cycles, inst, true, false, false, false),
-            55 => self.lower_fp_store(pc, prior_cycles, inst, true, false, false, true),
+            52 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, false, false, false),
+            53 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, false, false, true),
+            54 => self.lower_fp_store(pc, prior_cycles, cost, inst, true, false, false, false),
+            55 => self.lower_fp_store(pc, prior_cycles, cost, inst, true, false, false, true),
 
-            // --- Paired Single Quantized Loads & Stores (GQR float type 0 fast path) ---
-            56 => self.lower_psq_load(pc, prior_cycles, inst, false),
-            57 => self.lower_psq_load(pc, prior_cycles, inst, true),
-            60 => self.lower_psq_store(pc, prior_cycles, inst, false),
-            61 => self.lower_psq_store(pc, prior_cycles, inst, true),
+            // --- Paired Single Quantized Loads & Stores (all GQR types 0, 4..7) ---
+            56 => self.lower_psq_load(pc, prior_cycles, inst, false, false),
+            57 => self.lower_psq_load(pc, prior_cycles, inst, false, true),
+            60 => self.lower_psq_store(pc, prior_cycles, cost, inst, false, false),
+            61 => self.lower_psq_store(pc, prior_cycles, cost, inst, false, true),
 
             // --- Table 19 (bclr, bcctr, CR ops, isync) ---
             19 => self.lower_table19(pc, inst, prior_cycles, cost),
 
             // --- Table 31 (Integer ALU, shifts, indexed loads/stores, fast SPR/CR/MSR/cache) ---
-            31 => self.lower_table31(pc, inst, prior_cycles),
+            31 => self.lower_table31(pc, inst, prior_cycles, cost),
 
-            // --- Table 4 (Paired Singles SSE2 fast paths) ---
-            4 => self.lower_table4(pc, inst, prior_cycles),
+            // --- Table 4 (Paired Singles SSE2/FMA3 + indexed psq_lx/psq_stx fast paths) ---
+            4 => self.lower_table4(pc, inst, prior_cycles, cost),
 
             // --- Table 59 (Scalar Single FPU SSE2 fast paths) ---
             59 => self.lower_table59(pc, inst, prior_cycles),
@@ -1530,7 +1838,7 @@ impl BlockCompiler {
         }
     }
 
-    fn lower_table31(&mut self, pc: u32, inst: u32, prior_cycles: u32) -> LowerOutcome {
+    fn lower_table31(&mut self, pc: u32, inst: u32, prior_cycles: u32, cost: u32) -> LowerOutcome {
         let sub = decode::subop10(inst);
         match sub {
             0 | 32 => {
@@ -1989,29 +2297,29 @@ impl BlockCompiler {
             55 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, false, true, true),
             87 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, true, false),
             119 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, true, true),
-            151 => self.lower_mem1_store(pc, prior_cycles, inst, 4, false, true, false),
-            183 => self.lower_mem1_store(pc, prior_cycles, inst, 4, false, true, true),
-            215 => self.lower_mem1_store(pc, prior_cycles, inst, 1, false, true, false),
-            247 => self.lower_mem1_store(pc, prior_cycles, inst, 1, false, true, true),
+            151 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, true, false),
+            183 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, true, true),
+            215 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, true, false),
+            247 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, true, true),
             279 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, true, false),
             311 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, true, true),
             343 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, true, false),
             375 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, true, true),
-            407 => self.lower_mem1_store(pc, prior_cycles, inst, 2, false, true, false),
-            439 => self.lower_mem1_store(pc, prior_cycles, inst, 2, false, true, true),
+            407 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, true, false),
+            439 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, true, true),
             534 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, true, true, false),
             535 => self.lower_fp_load(pc, prior_cycles, inst, false, true, false),
             567 => self.lower_fp_load(pc, prior_cycles, inst, false, true, true),
             599 => self.lower_fp_load(pc, prior_cycles, inst, true, true, false),
             631 => self.lower_fp_load(pc, prior_cycles, inst, true, true, true),
-            662 => self.lower_mem1_store(pc, prior_cycles, inst, 4, true, true, false),
-            663 => self.lower_fp_store(pc, prior_cycles, inst, false, false, true, false),
-            695 => self.lower_fp_store(pc, prior_cycles, inst, false, false, true, true),
-            727 => self.lower_fp_store(pc, prior_cycles, inst, true, false, true, false),
-            759 => self.lower_fp_store(pc, prior_cycles, inst, true, false, true, true),
+            662 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, true, true, false),
+            663 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, false, true, false),
+            695 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, false, true, true),
+            727 => self.lower_fp_store(pc, prior_cycles, cost, inst, true, false, true, false),
+            759 => self.lower_fp_store(pc, prior_cycles, cost, inst, true, false, true, true),
             790 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, true, true, false),
-            918 => self.lower_mem1_store(pc, prior_cycles, inst, 2, true, true, false),
-            983 => self.lower_fp_store(pc, prior_cycles, inst, false, true, true, false),
+            918 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, true, true, false),
+            983 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, true, true, false),
             // Cache & sync no-ops (`dcbst`, `dcbf`, `dcbtst`, `dcbt`, `sync`, `eieio`; `dcbi` when supervisor).
             54 | 86 | 246 | 278 | 598 | 854 => LowerOutcome::Continue,
             470 if self.cfg.supervisor => LowerOutcome::Continue,
@@ -2042,8 +2350,97 @@ impl BlockCompiler {
         }
     }
 
-    fn lower_table4(&mut self, pc: u32, inst: u32, prior_cycles: u32) -> LowerOutcome {
-        if !self.cfg.ps_enabled || decode::rc(inst) {
+    /// Computes exact Gekko hardware `approximate_reciprocal` (`fres` / `ps_res`) on the
+    /// `f64` bit pattern in `rax`, returning the 64-bit `f64` bits in `rax` (clobbers `rcx`,
+    /// `rdx`, `r9`, `r10`). Falls back to `slow_lbl` if `exp < 895 || exp >= 1149`.
+    fn emit_approx_recip_normal(&mut self, slow_lbl: Label) {
+        // exp = (rax >> 52) & 0x7FF; require 895 <= exp < 1149 (normal single-range).
+        self.a.mov64_rr(Reg::Rcx, Reg::Rax);
+        self.a.shr64_ri(Reg::Rcx, 52);
+        self.a.and32_ri(Reg::Rcx, 0x7FF);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.add32_ri(Reg::Rdx, -895);
+        self.a.cmp32_ri(Reg::Rdx, 253); // 895..=1148
+        self.a.jcc(Cc::A, slow_lbl);
+
+        // sign | ((0x7FD - exp) << 52) -> r9
+        self.a.mov64_ri(Reg::R9, 0x8000_0000_0000_0000);
+        self.a.and64_rr(Reg::R9, Reg::Rax);
+        self.a.mov32_ri(Reg::Rdx, 0x7FD);
+        self.a.sub32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.shl64_ri(Reg::Rdx, 52);
+        self.a.or64_rr(Reg::R9, Reg::Rdx);
+
+        // idx = (mantissa >> 37) & 0x7FFF; table_idx = idx >> 10; sub = idx & 0x3FF.
+        self.a.shr64_ri(Reg::Rax, 37);
+        self.a.and32_ri(Reg::Rax, 0x7FFF);
+        self.a.mov32_rr(Reg::Rcx, Reg::Rax);
+        self.a.shr32_ri(Reg::Rcx, 10);
+        self.a.and32_ri(Reg::Rax, 0x3FF);
+        self.a.mov64_rm(Reg::R10, Reg::Rbp, offset_of!(JitContext, fres_table_ptr) as i32);
+        // dec * sub -> eax; (dec * sub + 1) >> 1 -> eax; base - eax -> edx.
+        self.a.mov32_rm_sib_scale8_disp(Reg::Rdx, Reg::R10, Reg::Rcx, 4); // dec
+        self.a.imul32_rr(Reg::Rax, Reg::Rdx);
+        self.a.add32_ri(Reg::Rax, 1);
+        self.a.sar32_ri(Reg::Rax, 1);
+        self.a.mov32_rm_sib_scale8_disp(Reg::Rdx, Reg::R10, Reg::Rcx, 0); // base
+        self.a.sub32_rr(Reg::Rdx, Reg::Rax);
+        self.a.shl64_ri(Reg::Rdx, 29);
+        self.a.mov64_rr(Reg::Rax, Reg::R9);
+        self.a.or64_rr(Reg::Rax, Reg::Rdx);
+    }
+
+    /// Computes exact Gekko hardware `approximate_reciprocal_sqrt` (`frsqrte` / `ps_rsqrte`)
+    /// on the positive normal `f64` bit pattern in `rax`, returning 64-bit `f64` bits in `rax`
+    /// (clobbers `rcx`, `rdx`, `r9`, `r10`). Falls back to `slow_lbl` on negative, zero,
+    /// subnormal, Inf, or NaN.
+    fn emit_approx_rsqrt_normal(&mut self, slow_lbl: Label) {
+        // Require sign == 0 and exp in 1..=0x7FE (positive normal).
+        self.a.mov64_rr(Reg::Rcx, Reg::Rax);
+        self.a.shr64_ri(Reg::Rcx, 52);
+        self.a.test32_ri(Reg::Rcx, 0x800);
+        self.a.jcc(Cc::Ne, slow_lbl);
+        self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
+        self.a.add32_ri(Reg::Rdx, -1);
+        self.a.cmp32_ri(Reg::Rdx, 0x7FD);
+        self.a.jcc(Cc::A, slow_lbl);
+
+        // res_exp = (3068 - exp) >> 1; r9 = res_exp << 52.
+        self.a.mov32_ri(Reg::R9, 3068);
+        self.a.sub32_rr(Reg::R9, Reg::Rcx);
+        self.a.shr32_ri(Reg::R9, 1);
+        self.a.shl64_ri(Reg::R9, 52);
+
+        // idx = (rax >> 37) & 0xFFFF; table_idx = idx >> 11; sub = idx & 0x7FF.
+        self.a.shr64_ri(Reg::Rax, 37);
+        self.a.and32_ri(Reg::Rax, 0xFFFF);
+        self.a.mov32_rr(Reg::Rcx, Reg::Rax);
+        self.a.shr32_ri(Reg::Rcx, 11);
+        self.a.and32_ri(Reg::Rax, 0x7FF);
+        self.a.mov64_rm(Reg::R10, Reg::Rbp, offset_of!(JitContext, frsqrte_table_ptr) as i32);
+        // entry = base + dec * sub; result = r9 | (entry << 26).
+        self.a.mov32_rm_sib_scale8_disp(Reg::Rdx, Reg::R10, Reg::Rcx, 4); // dec
+        self.a.imul32_rr(Reg::Rax, Reg::Rdx);
+        self.a.mov32_rm_sib_scale8_disp(Reg::Rdx, Reg::R10, Reg::Rcx, 0); // base
+        self.a.add32_rr(Reg::Rax, Reg::Rdx);
+        self.a.shl64_ri(Reg::Rax, 26);
+        self.a.or64_rr(Reg::Rax, Reg::R9);
+    }
+
+    fn lower_table4(&mut self, pc: u32, inst: u32, prior_cycles: u32, cost: u32) -> LowerOutcome {
+        if !self.cfg.ps_enabled {
+            return LowerOutcome::Fallback;
+        }
+        // Check 6-bit indexed quantized loads/stores (`psq_lx`, `psq_stx`, `psq_lux`, `psq_stux`)
+        // before the `rc` gate because bit 0 is not `Rc` on these opcodes.
+        match decode::subop6(inst) {
+            6 => return self.lower_psq_load(pc, prior_cycles, inst, true, false),
+            38 => return self.lower_psq_load(pc, prior_cycles, inst, true, true),
+            7 => return self.lower_psq_store(pc, prior_cycles, cost, inst, true, false),
+            39 => return self.lower_psq_store(pc, prior_cycles, cost, inst, true, true),
+            _ => {}
+        }
+        if decode::rc(inst) {
             return LowerOutcome::Fallback;
         }
         let fpr_stride = core::mem::size_of::<Fpr>() as i32;
@@ -2055,8 +2452,151 @@ impl BlockCompiler {
         let fa = decode::ra(inst) as i32;
         let fb = decode::rb(inst) as i32;
 
-        // 5-bit A-form arithmetic Paired Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_muls0`, `ps_muls1`, `ps_sel`).
+        // 5-bit A-form arithmetic Paired Singles (`ps_sum0/1`, `ps_muls0/1`, `ps_madds0/1`,
+        // `ps_div`, `ps_sub`, `ps_add`, `ps_sel`, `ps_res`, `ps_mul`, `ps_rsqrte`, `ps_*madd/sub`).
         match decode::subop5(inst) {
+            10 | 11 if self.cfg.fp_arith_fast && packed_layout => {
+                // ps_sum0 (10): [a.ps0 + b.ps1, c.ps1], FPRF from ps0
+                // ps_sum1 (11): [c.ps0, a.ps0 + b.ps1], FPRF from ps1
+                let is_sum1 = decode::subop5(inst) == 11;
+                let fc = decode::fc(inst) as i32;
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                self.a.movsd_xm(Xmm::Xmm0, Reg::R8, fa * 16 + ps0_off);
+                self.a.movsd_xm(Xmm::Xmm1, Reg::R8, fb * 16 + ps1_off);
+                self.a.addsd(Xmm::Xmm0, Xmm::Xmm1); // sum in Xmm0
+                self.a.movsd_xm(
+                    Xmm::Xmm1,
+                    Reg::R8,
+                    fc * 16 + if is_sum1 { ps0_off } else { ps1_off },
+                );
+
+                // Guard both pre-rounding f64 values (exact +/-0.0 or exp in 897..=1149).
+                for xmm in [Xmm::Xmm0, Xmm::Xmm1] {
+                    self.a.movq_rx(Reg::Rcx, xmm);
+                    self.a.add64_rr(Reg::Rcx, Reg::Rcx);
+                    let ok = self.a.label();
+                    self.a.jcc(Cc::E, ok);
+                    self.a.shr64_ri(Reg::Rcx, 53);
+                    self.a.add32_ri(Reg::Rcx, -897);
+                    self.a.cmp32_ri(Reg::Rcx, 252);
+                    self.a.jcc(Cc::A, slow_lbl);
+                    self.a.bind(ok);
+                }
+
+                self.a.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0);
+                self.a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+                self.a.cvtsd2ss(Xmm::Xmm1, Xmm::Xmm1);
+                self.a.cvtss2sd(Xmm::Xmm1, Xmm::Xmm1);
+                if is_sum1 {
+                    self.a.movsd_mx(Reg::R8, fd * 16 + ps0_off, Xmm::Xmm1);
+                    self.a.movsd_mx(Reg::R8, fd * 16 + ps1_off, Xmm::Xmm0);
+                } else {
+                    self.a.movsd_mx(Reg::R8, fd * 16 + ps0_off, Xmm::Xmm0);
+                    self.a.movsd_mx(Reg::R8, fd * 16 + ps1_off, Xmm::Xmm1);
+                }
+                self.a.movq_rx(Reg::Rax, Xmm::Xmm0); // sum lane drives FPRF in both sum0 and sum1!
+                self.emit_update_fprf_normal_or_zero();
+                return LowerOutcome::Continue;
+            }
+            18 if self.cfg.fp_arith_fast && packed_layout => {
+                // ps_div
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                self.a.movupd_xm(Xmm::Xmm0, Reg::R8, fa * 16);
+                self.a.movupd_xm(Xmm::Xmm1, Reg::R8, fb * 16);
+                // Reject zero or Inf/NaN in either divisor lane.
+                self.a.movq_rx(Reg::Rcx, Xmm::Xmm1);
+                self.a.add64_rr(Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::E, slow_lbl);
+                self.a.shr64_ri(Reg::Rcx, 53);
+                self.a.cmp32_ri(Reg::Rcx, 0x7FF);
+                self.a.jcc(Cc::E, slow_lbl);
+                self.a.movupd_xm(Xmm::Xmm2, Reg::R8, fb * 16);
+                self.a.shufpd(Xmm::Xmm2, Xmm::Xmm2, 0b01);
+                self.a.movq_rx(Reg::Rcx, Xmm::Xmm2);
+                self.a.add64_rr(Reg::Rcx, Reg::Rcx);
+                self.a.jcc(Cc::E, slow_lbl);
+                self.a.shr64_ri(Reg::Rcx, 53);
+                self.a.cmp32_ri(Reg::Rcx, 0x7FF);
+                self.a.jcc(Cc::E, slow_lbl);
+
+                self.a.divpd(Xmm::Xmm0, Xmm::Xmm1);
+
+                self.a.movq_rx(Reg::Rcx, Xmm::Xmm0);
+                self.a.add64_rr(Reg::Rcx, Reg::Rcx);
+                let raw0_ok = self.a.label();
+                self.a.jcc(Cc::E, raw0_ok);
+                self.a.shr64_ri(Reg::Rcx, 53);
+                self.a.add32_ri(Reg::Rcx, -897);
+                self.a.cmp32_ri(Reg::Rcx, 252);
+                self.a.jcc(Cc::A, slow_lbl);
+                self.a.bind(raw0_ok);
+
+                self.a.cvtpd2ps(Xmm::Xmm2, Xmm::Xmm0);
+                self.a.cvtps2pd(Xmm::Xmm2, Xmm::Xmm2);
+
+                self.a.shufpd(Xmm::Xmm0, Xmm::Xmm0, 0b01);
+                self.a.movq_rx(Reg::Rcx, Xmm::Xmm0);
+                self.a.add64_rr(Reg::Rcx, Reg::Rcx);
+                let raw1_ok = self.a.label();
+                self.a.jcc(Cc::E, raw1_ok);
+                self.a.shr64_ri(Reg::Rcx, 53);
+                self.a.add32_ri(Reg::Rcx, -897);
+                self.a.cmp32_ri(Reg::Rcx, 252);
+                self.a.jcc(Cc::A, slow_lbl);
+                self.a.bind(raw1_ok);
+
+                self.a.movq_rx(Reg::Rax, Xmm::Xmm2);
+                self.a.movupd_mx(Reg::R8, fd * 16, Xmm::Xmm2);
+                self.emit_update_fprf_normal_or_zero();
+                return LowerOutcome::Continue;
+            }
+            24 | 26 if self.cfg.fp_arith_fast => {
+                // ps_res (24) / ps_rsqrte (26): exact Gekko hardware lookup tables on both lanes.
+                let is_rsqrte = decode::subop5(inst) == 26;
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                // Compute lane 1 first into `xmm1`, then lane 0 into `xmm0`, so fallback is atomic!
+                self.a.mov64_rm(Reg::Rax, Reg::R8, fb * fpr_stride + ps1_off);
+                if is_rsqrte {
+                    self.emit_approx_rsqrt_normal(slow_lbl);
+                    // ps_rsqrte applies force_single; guard result exp in 897..=1149.
+                    self.a.mov64_rr(Reg::Rcx, Reg::Rax);
+                    self.a.shr64_ri(Reg::Rcx, 52);
+                    self.a.add32_ri(Reg::Rcx, -897);
+                    self.a.cmp32_ri(Reg::Rcx, 252);
+                    self.a.jcc(Cc::A, slow_lbl);
+                    self.a.movq_xr(Xmm::Xmm1, Reg::Rax);
+                    self.a.cvtsd2ss(Xmm::Xmm1, Xmm::Xmm1);
+                    self.a.cvtss2sd(Xmm::Xmm1, Xmm::Xmm1);
+                } else {
+                    self.emit_approx_recip_normal(slow_lbl);
+                    self.a.movq_xr(Xmm::Xmm1, Reg::Rax);
+                }
+
+                self.a.mov64_rm(Reg::Rax, Reg::R8, fb * fpr_stride + ps0_off);
+                if is_rsqrte {
+                    self.emit_approx_rsqrt_normal(slow_lbl);
+                    self.a.mov64_rr(Reg::Rcx, Reg::Rax);
+                    self.a.shr64_ri(Reg::Rcx, 52);
+                    self.a.add32_ri(Reg::Rcx, -897);
+                    self.a.cmp32_ri(Reg::Rcx, 252);
+                    self.a.jcc(Cc::A, slow_lbl);
+                    self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
+                    self.a.cvtsd2ss(Xmm::Xmm0, Xmm::Xmm0);
+                    self.a.cvtss2sd(Xmm::Xmm0, Xmm::Xmm0);
+                    self.a.movq_rx(Reg::Rax, Xmm::Xmm0);
+                } else {
+                    self.emit_approx_recip_normal(slow_lbl);
+                    self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
+                }
+
+                self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps0_off, Xmm::Xmm0);
+                self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps1_off, Xmm::Xmm1);
+                self.emit_update_fprf_normal_or_zero();
+                return LowerOutcome::Continue;
+            }
             20 | 21 | 25 | 12 | 13 if self.cfg.fp_arith_fast && packed_layout => {
                 let op5 = decode::subop5(inst);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
@@ -2235,8 +2775,40 @@ impl BlockCompiler {
             _ => {}
         }
 
-        // 10-bit X-form Paired Singles (bit-exact, zero FPSCR changes!).
+        // 10-bit X-form Paired Singles (compares + bit-exact moves/sign/merges).
         match decode::subop10(inst) {
+            0 | 32 | 64 | 96 => {
+                // ps_cmpu0 (0), ps_cmpo0 (32), ps_cmpu1 (64), ps_cmpo1 (96): ordered fast path.
+                let lane_off =
+                    if matches!(decode::subop10(inst), 64 | 96) { ps1_off } else { ps0_off };
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                self.a.movsd_xm(Xmm::Xmm0, Reg::R8, fa * fpr_stride + lane_off);
+                self.a.movsd_xm(Xmm::Xmm1, Reg::R8, fb * fpr_stride + lane_off);
+                self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                self.a.jcc(Cc::P, slow_lbl);
+                self.a.mov32_ri(Reg::Rdx, 4); // FG
+                self.a.mov32_ri(Reg::Rcx, 8); // FL
+                self.a.cmov32(Cc::B, Reg::Rdx, Reg::Rcx);
+                self.a.mov32_ri(Reg::Rcx, 2); // FE
+                self.a.cmov32(Cc::E, Reg::Rdx, Reg::Rcx);
+
+                self.a.mov32_rr(Reg::Rax, Reg::Rdx);
+                self.a.shl32_ri(Reg::Rax, fpscr_bits::FPRF_SHIFT as u8);
+                self.a.mov32_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.and32_ri(Reg::R8, !fpscr_bits::FPRF_MASK);
+                self.a.or32_rr(Reg::R8, Reg::Rax);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::R8);
+
+                let shift = (28 - 4 * decode::crfd(inst)) as u8;
+                let mask = !(0xFu32 << shift);
+                self.a.shl32_ri(Reg::Rdx, shift);
+                self.a.mov32_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, cr) as i32);
+                self.a.and32_ri(Reg::R8, mask);
+                self.a.or32_rr(Reg::R8, Reg::Rdx);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, cr) as i32, Reg::R8);
+                LowerOutcome::Continue
+            }
             72 if packed_layout => {
                 // ps_mr
                 self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
@@ -2285,6 +2857,22 @@ impl BlockCompiler {
             return LowerOutcome::Fallback;
         }
         let op5 = decode::subop5(inst);
+        if op5 == 24 {
+            // fres: exact 32-entry Gekko hardware reciprocal estimate (`fill_f64` + FPRF).
+            let fpr_stride = core::mem::size_of::<Fpr>() as i32;
+            let ps0_off = offset_of!(Fpr, ps0) as i32;
+            let ps1_off = offset_of!(Fpr, ps1) as i32;
+            let fd = decode::rd(inst) as i32;
+            let fb = decode::rb(inst) as i32;
+            let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+            self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+            self.a.mov64_rm(Reg::Rax, Reg::R8, fb * fpr_stride + ps0_off);
+            self.emit_approx_recip_normal(slow_lbl);
+            self.a.mov64_mr(Reg::R8, fd * fpr_stride + ps0_off, Reg::Rax);
+            self.a.mov64_mr(Reg::R8, fd * fpr_stride + ps1_off, Reg::Rax);
+            self.emit_update_fprf_normal_or_zero();
+            return LowerOutcome::Continue;
+        }
         let is_fma = matches!(op5, 28..=31) && self.cfg.has_fma;
         if !matches!(op5, 18 | 20 | 21 | 25) && !is_fma {
             return LowerOutcome::Fallback;
@@ -2499,6 +3087,16 @@ impl BlockCompiler {
                 self.emit_update_fprf_normal_or_zero();
                 return LowerOutcome::Continue;
             }
+            26 if self.cfg.fp_arith_fast => {
+                // frsqrte: exact 32-entry Gekko hardware reciprocal square-root estimate.
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                self.a.mov64_rm(Reg::Rax, Reg::R8, fb * fpr_stride + ps0_off);
+                self.emit_approx_rsqrt_normal(slow_lbl);
+                self.a.mov64_mr(Reg::R8, fd * fpr_stride + ps0_off, Reg::Rax);
+                self.emit_update_fprf_normal_or_zero();
+                return LowerOutcome::Continue;
+            }
             23 => {
                 // fsel: fd.ps0 = (fa.ps0 >= -0.0) ? fc.ps0 : fb.ps0 (NaN -> fb.ps0).
                 self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
@@ -2520,7 +3118,7 @@ impl BlockCompiler {
         // 10-bit X-form compares (`fcmpu`, `fcmpo`), `frsp`, `fctiwz`, & bit-exact moves/sign ops.
         match decode::subop10(inst) {
             12 if self.cfg.fp_arith_fast => {
-                // frsp: fast path when `b` is already an exact normal f32 or +/-0.0.
+                // frsp: fast path for both exact AND rounding `f64 -> f32` (finite normal or +/-0.0).
                 let ps1_off = offset_of!(Fpr, ps1) as i32;
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
                 self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
@@ -2537,26 +3135,50 @@ impl BlockCompiler {
 
                 self.a.cvtsd2ss(Xmm::Xmm1, Xmm::Xmm0);
                 self.a.cvtss2sd(Xmm::Xmm1, Xmm::Xmm1);
-                self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
-                self.a.jcc(Cc::Ne, slow_lbl);
 
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.ucomisd(Xmm::Xmm0, Xmm::Xmm1);
+                let exact_lbl = self.a.label();
+                let write_lbl = self.a.label();
+                self.a.jcc(Cc::E, exact_lbl);
+
+                // Inexact rounding: fall back if XE trap is enabled; otherwise set FI|XX|FX
+                // and set FR iff |rounded| > |b|.
+                self.a.test32_ri(Reg::Rdx, fpscr_bits::XE);
+                self.a.jcc(Cc::Ne, slow_lbl);
+                self.a.and32_ri(Reg::Rdx, !fpscr_bits::FR);
+                self.a.or32_ri(Reg::Rdx, fpscr_bits::FI | fpscr_bits::XX | fpscr_bits::FX);
+                self.a.mov64_ri(Reg::Rax, 0x7FFF_FFFF_FFFF_FFFF);
+                self.a.movq_xr(Xmm::Xmm3, Reg::Rax);
+                self.a.andpd(Xmm::Xmm0, Xmm::Xmm3); // |b|
                 self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps0_off, Xmm::Xmm1);
                 self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps1_off, Xmm::Xmm1);
-                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.movq_rx(Reg::Rax, Xmm::Xmm1); // preserve signed rounded bits for FPRF
+                self.a.andpd(Xmm::Xmm1, Xmm::Xmm3); // |rounded|
+                self.a.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                let no_fr = self.a.label();
+                self.a.jcc(Cc::Be, no_fr);
+                self.a.or32_ri(Reg::Rdx, fpscr_bits::FR);
+                self.a.bind(no_fr);
+                self.a.jmp(write_lbl);
+
+                self.a.bind(exact_lbl);
                 self.a.and32_ri(Reg::Rdx, !(fpscr_bits::FI | fpscr_bits::FR));
-                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rdx);
+                self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps0_off, Xmm::Xmm1);
+                self.a.movsd_mx(Reg::R8, fd * fpr_stride + ps1_off, Xmm::Xmm1);
                 self.a.movq_rx(Reg::Rax, Xmm::Xmm1);
+
+                self.a.bind(write_lbl);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rdx);
                 self.emit_update_fprf_normal_or_zero();
                 LowerOutcome::Continue
             }
             15 if self.cfg.fp_arith_fast => {
-                // fctiwz: truncate f64 -> i32 (fast path for non-zero in-range finite values).
+                // fctiwz: truncate f64 -> i32 (handles +0.0, -0.0, and all in-range finite values).
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
                 self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
                 self.a.movsd_xm(Xmm::Xmm0, Reg::R8, fb * fpr_stride + ps0_off);
                 self.a.cvttsd2si32(Reg::Rax, Xmm::Xmm0);
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::E, slow_lbl); // avoid -0.0 bit-32 edge case
                 self.a.cmp32_ri(Reg::Rax, i32::MIN);
                 self.a.jcc(Cc::E, slow_lbl); // overflow / NaN / INT_MIN
 
@@ -2579,9 +3201,17 @@ impl BlockCompiler {
 
                 self.a.bind(write_lbl);
                 self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rdx);
-                // Store 0xFFF8_0000_0000_0000 | (eax as u32) into fpr[fd].ps0.
+                // Store 0xFFF8_0000_0000_0000 | (eax as u32), plus bit 32 if `eax == 0 && b < -0.0`.
                 self.a.mov32_mr(Reg::R8, fd * fpr_stride + ps0_off, Reg::Rax);
-                self.a.mov32_mi(Reg::R8, fd * fpr_stride + ps0_off + 4, 0xFFF8_0000);
+                self.a.mov32_ri(Reg::Rdx, 0xFFF8_0000);
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                let hi_done = self.a.label();
+                self.a.jcc(Cc::Ne, hi_done);
+                self.a.movq_rx(Reg::Rcx, Xmm::Xmm0);
+                self.a.shr64_ri(Reg::Rcx, 63);
+                self.a.or32_rr(Reg::Rdx, Reg::Rcx);
+                self.a.bind(hi_done);
+                self.a.mov32_mr(Reg::R8, fd * fpr_stride + ps0_off + 4, Reg::Rdx);
                 LowerOutcome::Continue
             }
             0 | 32 => {
@@ -2644,6 +3274,121 @@ impl BlockCompiler {
     }
 
     fn emit_out_of_line_stubs(&mut self) {
+        // Out-of-line Write Gather Pipe (`0xCC00_8000`) inline 32-byte staging stubs.
+        // Expects raw effective address in `eax` (and `esi` if update).
+        let wgp_buf_off = offset_of!(JitContext, wgp_buf) as i32;
+        let fpr_stride = core::mem::size_of::<Fpr>() as i32;
+        let ps0_off = offset_of!(Fpr, ps0) as i32;
+        let ps1_off = offset_of!(Fpr, ps1) as i32;
+        for stub in core::mem::take(&mut self.wgp_stubs) {
+            self.a.bind(stub.wgp_label);
+            let size = match stub.kind {
+                WgpStoreKind::Int { size, .. } => size,
+                WgpStoreKind::Stfs { .. } => 4,
+                WgpStoreKind::Stfd { .. } => 8,
+                WgpStoreKind::PsqF32 { scalar, .. } => {
+                    if scalar {
+                        4
+                    } else {
+                        8
+                    }
+                }
+            };
+
+            // Verify `(ea & 0xFFFF_F000) == ctx.wgp_fast_ea` (`1` sentinel disables fast WGP).
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.and32_ri(Reg::Rdx, 0xFFFF_F000);
+            self.a.cmp32_mr(Reg::Rbp, offset_of!(JitContext, wgp_fast_ea) as i32, Reg::Rdx);
+            self.a.jcc(Cc::Ne, stub.slow_label);
+
+            // PowerPC FP stores require 4-byte alignment; check 4 KiB page straddle for size > 1.
+            if matches!(stub.kind, WgpStoreKind::Stfs { .. } | WgpStoreKind::Stfd { .. }) {
+                self.a.test32_ri(Reg::Rax, 3);
+                self.a.jcc(Cc::Ne, stub.slow_label);
+            }
+            if size > 1 {
+                self.a.and32_ri(Reg::Rax, 0xFFF);
+                self.a.cmp32_ri(Reg::Rax, (4096 - size) as i32);
+                self.a.jcc(Cc::A, stub.slow_label);
+            }
+
+            // Load current `wgp_len` into `ecx` and append big-endian bytes into `ctx.wgp_buf`.
+            self.a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, wgp_len) as i32);
+            match stub.kind {
+                WgpStoreKind::Int { size: 1, rs } => {
+                    self.load_gpr(Reg::Rax, rs);
+                    self.a.mov8_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off, Reg::Rax);
+                }
+                WgpStoreKind::Int { size: 2, rs } => {
+                    self.load_gpr(Reg::Rax, rs);
+                    self.a.rol16_8(Reg::Rax);
+                    self.a.mov16_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off, Reg::Rax);
+                }
+                WgpStoreKind::Int { size: 4, rs } => {
+                    self.load_gpr(Reg::Rax, rs);
+                    self.a.bswap32(Reg::Rax);
+                    self.a.mov32_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off, Reg::Rax);
+                }
+                WgpStoreKind::Int { .. } => unreachable!(),
+                WgpStoreKind::Stfs { fs } => {
+                    self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                    self.a.mov64_rm(Reg::Rax, Reg::R8, (fs as i32) * fpr_stride + ps0_off);
+                    self.a.mov64_rr(Reg::Rdx, Reg::Rax);
+                    self.a.add64_rr(Reg::Rdx, Reg::Rdx);
+                    let ok = self.a.label();
+                    self.a.jcc(Cc::E, ok);
+                    self.a.shr64_ri(Reg::Rdx, 53);
+                    self.a.cmp32_ri(Reg::Rdx, 896);
+                    self.a.jcc(Cc::Be, stub.slow_label);
+                    self.a.bind(ok);
+                    self.a.mov64_rr(Reg::Rdx, Reg::Rax);
+                    self.a.shr64_ri(Reg::Rdx, 32);
+                    self.a.and32_ri(Reg::Rdx, 0xC000_0000);
+                    self.a.shr64_ri(Reg::Rax, 29);
+                    self.a.and32_ri(Reg::Rax, 0x3FFF_FFFF);
+                    self.a.or32_rr(Reg::Rax, Reg::Rdx);
+                    self.a.bswap32(Reg::Rax);
+                    self.a.mov32_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off, Reg::Rax);
+                }
+                WgpStoreKind::Stfd { fs } => {
+                    self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                    self.a.mov64_rm(Reg::Rax, Reg::R8, (fs as i32) * fpr_stride + ps0_off);
+                    self.a.bswap64(Reg::Rax);
+                    self.a.mov64_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off, Reg::Rax);
+                }
+                WgpStoreKind::PsqF32 { fs, scalar } => {
+                    self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, fpr_ptr) as i32);
+                    self.a.mov64_rm(Reg::Rax, Reg::R8, (fs as i32) * fpr_stride + ps0_off);
+                    emit_ftz_conv_be(&mut self.a);
+                    self.a.mov32_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off, Reg::Rax);
+                    if !scalar {
+                        self.a.mov64_rm(Reg::Rax, Reg::R8, (fs as i32) * fpr_stride + ps1_off);
+                        emit_ftz_conv_be(&mut self.a);
+                        self.a.mov32_mr_sib_disp(Reg::Rbp, Reg::Rcx, wgp_buf_off + 4, Reg::Rax);
+                    }
+                }
+            }
+
+            if stub.update {
+                self.store_gpr(stub.ra, Reg::Rsi);
+            }
+            self.a.add32_ri(Reg::Rcx, size as i32);
+            self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, wgp_len) as i32, Reg::Rcx);
+            self.a.cmp32_mr(Reg::Rbp, offset_of!(JitContext, wgp_limit) as i32, Reg::Rcx);
+            // If `wgp_limit > wgp_len` (i.e. `wgp_len < wgp_limit`): stay inside native block!
+            self.a.jcc(Cc::A, stub.resume_label);
+
+            // Reached 32-byte burst threshold: commit cycles and flush via `Gekko::wgp_write`.
+            self.a.add64_ri(Reg::R14, (stub.prior_cycles + stub.cost) as i32);
+            self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, pc) as i32, stub.pc.wrapping_add(4));
+            self.a.mov32_mi(
+                Reg::Rbp,
+                offset_of!(JitContext, exit_reason) as i32,
+                exit_reason::WGP_FLUSH,
+            );
+            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+        }
+
         // Out-of-line Level-2 `word_bitmap` checks for mixed code+data 4 KiB pages.
         // Expects physical MEM1 offset in `ecx`; preserves `ecx` and `esi`.
         for chk in core::mem::take(&mut self.smc_l2_checks) {

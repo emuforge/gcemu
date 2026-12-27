@@ -173,6 +173,8 @@ pub struct GekkoJit {
     dbat_cache_key: ([u32; 17], u32),
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     dbat_cache_ok: bool,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    dbat_wgp_ok: bool,
     #[cfg(target_arch = "x86_64")]
     has_fma: bool,
     stats: JitStats,
@@ -230,6 +232,7 @@ impl GekkoJit {
                 scratch_insts: Vec::with_capacity(max_insns),
                 dbat_cache_key: ([0; 17], 0),
                 dbat_cache_ok: false,
+                dbat_wgp_ok: false,
                 #[cfg(target_arch = "x86_64")]
                 has_fma: std::is_x86_feature_detected!("fma"),
                 stats: JitStats::default(),
@@ -508,6 +511,7 @@ impl GekkoJit {
         }
 
         let chunks = ((mem1_len as usize) + 0x1_FFFF) >> 17;
+        let mut wgp_ok = false;
         let ok = if chunks == 0 || chunks > 192 {
             false
         } else {
@@ -527,6 +531,11 @@ impl GekkoJit {
                 let brpn = (batl >> 17) & 0x7FFF;
                 let pp = batl & 3;
                 let rw_sup = vs && pp == 2;
+                // Check whether 0xCC00_0000 (slot 0x6600) maps R/W to physical 0x0C00_0000 (0x0600).
+                if (0x6600u32 & !bl) == bepi {
+                    let phys = brpn | (0x6600u32 & bl);
+                    wgp_ok = rw_sup && phys == 0x0600;
+                }
                 for slot in 0..chunks {
                     let s = slot as u32;
                     let vc = 0x4000 + s;
@@ -546,6 +555,7 @@ impl GekkoJit {
 
         self.dbat_cache_key = (key, mem1_len);
         self.dbat_cache_ok = ok;
+        self.dbat_wgp_ok = wgp_ok;
         ok
     }
 
@@ -694,6 +704,21 @@ impl GekkoJit {
                 }
             };
 
+            // Configure inline Write Gather Pipe 32-byte staging if HID2.WPE == 1 and WPAR == 0x0C00_8000.
+            let wpe = (cpu.spr[spr::HID2] & hid2_bits::WPE) != 0;
+            let wpar_std = (cpu.spr[spr::WPAR] & 0xFFFF_F000) == 0x0C00_8000;
+            let wgp_fast_ea = if wpe && wpar_std {
+                if flags.fast_mem1_mode == 1 {
+                    0x0C00_8000
+                } else if flags.fast_mem1_mode == 2 && self.dbat_wgp_ok {
+                    0xCC00_8000
+                } else {
+                    1
+                }
+            } else {
+                1
+            };
+
             // Sync only dynamic scalar fields into pinned JitContext before native entry.
             self.ctx.fast_mem1_mode = flags.fast_mem1_mode;
             self.ctx.cr = cpu.cr;
@@ -708,6 +733,9 @@ impl GekkoJit {
             self.ctx.smc_phys = 0;
             self.ctx.cycles = cpu.cycles;
             self.ctx.limit = limit;
+            self.ctx.wgp_fast_ea = wgp_fast_ea;
+            self.ctx.wgp_len = 0;
+            self.ctx.wgp_limit = 32u32.saturating_sub(cpu.wgp_buffered_bytes() as u32).max(1);
 
             self.stats.entries += 1;
 
@@ -731,8 +759,18 @@ impl GekkoJit {
             cpu.cycles = self.ctx.cycles;
             self.stats.wait_skips += u64::from(self.ctx.wait_skips);
 
+            // Drain any inline Write Gather Pipe bytes staged in `self.ctx.wgp_buf`
+            // directly into `Gekko::wgp_write` so CPU WGP state stays 100% bit-exact.
+            if self.ctx.wgp_len > 0 {
+                let len = (self.ctx.wgp_len as usize).min(self.ctx.wgp_buf.len());
+                let mut tmp = [0u8; 64];
+                tmp[..len].copy_from_slice(&self.ctx.wgp_buf[..len]);
+                self.ctx.wgp_len = 0;
+                cpu.wgp_write(bus, &tmp[..len]);
+            }
+
             match self.ctx.exit_reason {
-                exit_reason::LIMIT | exit_reason::UNCOMPILED => {}
+                exit_reason::LIMIT | exit_reason::UNCOMPILED | exit_reason::WGP_FLUSH => {}
                 exit_reason::INTERP_STEP => {
                     if cpu.cycles < deadline {
                         let _ = cpu.step(bus);

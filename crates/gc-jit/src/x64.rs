@@ -389,12 +389,43 @@ impl Asm {
         self.modrm_sib(dst.lo(), base, idx, 0, 0);
     }
 
+    /// `movzx r32, byte ptr [base + idx + disp]`
+    pub fn movzx8_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0xB6);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
+    /// `movsx r32, byte ptr [base + idx + disp]`
+    pub fn movsx8_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0xBE);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
     /// `movzx r32, word ptr [base + idx]`
     pub fn movzx16_rm_sib(&mut self, dst: Reg, base: Reg, idx: Reg) {
         self.rex(0, dst.hi(), idx.hi(), base.hi());
         self.push(0x0F);
         self.push(0xB7);
         self.modrm_sib(dst.lo(), base, idx, 0, 0);
+    }
+
+    /// `movzx r32, word ptr [base + idx + disp]`
+    pub fn movzx16_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0xB7);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
+    /// `mov r32, dword ptr [base + idx * 8 + disp]`
+    pub fn mov32_rm_sib_scale8_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 3, disp);
     }
 
     /// `mov r32, dword ptr [base + idx]`
@@ -432,11 +463,35 @@ impl Asm {
         self.modrm_sib(src.lo(), base, idx, 0, disp);
     }
 
+    /// `mov byte ptr [base + idx + disp], r8`
+    pub fn mov8_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        if (src as u8) >= 4 || base.hi() != 0 || idx.hi() != 0 {
+            self.rex_force(0, src.hi(), idx.hi(), base.hi());
+        }
+        self.push(0x88);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
+    }
+
+    /// `mov word ptr [base + idx + disp], r16`
+    pub fn mov16_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.push(0x66);
+        self.rex(0, src.hi(), idx.hi(), base.hi());
+        self.push(0x89);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
+    }
+
     /// `mov qword ptr [base + idx], r64`
     pub fn mov64_mr_sib(&mut self, base: Reg, idx: Reg, src: Reg) {
         self.rex(1, src.hi(), idx.hi(), base.hi());
         self.push(0x89);
         self.modrm_sib(src.lo(), base, idx, 0, 0);
+    }
+
+    /// `mov qword ptr [base + idx + disp], r64`
+    pub fn mov64_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.rex(1, src.hi(), idx.hi(), base.hi());
+        self.push(0x89);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
     }
 
     /// `mov byte ptr [base + idx], r8`
@@ -537,6 +592,18 @@ impl Asm {
     pub fn add64_rr(&mut self, dst: Reg, src: Reg) {
         self.rex(1, src.hi(), 0, dst.hi());
         self.push(0x01);
+        self.modrm_rr(src.lo(), dst.lo());
+    }
+
+    pub fn or64_rr(&mut self, dst: Reg, src: Reg) {
+        self.rex(1, src.hi(), 0, dst.hi());
+        self.push(0x09);
+        self.modrm_rr(src.lo(), dst.lo());
+    }
+
+    pub fn and64_rr(&mut self, dst: Reg, src: Reg) {
+        self.rex(1, src.hi(), 0, dst.hi());
+        self.push(0x21);
         self.modrm_rr(src.lo(), dst.lo());
     }
 
@@ -1013,6 +1080,76 @@ impl Asm {
         self.push(0x66);
         self.push(0x0F);
         self.push(0x59);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    pub fn divpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.push(0x0F);
+        self.push(0x5E);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    /// `movss xmm, dword ptr [base + idx * 4]`
+    pub fn movss_xm_sib_scale4(&mut self, dst: Xmm, base: Reg, idx: Reg) {
+        self.push(0xF3);
+        self.rex(0, 0, idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x10);
+        self.modrm_sib(dst as u8, base, idx, 2, 0);
+    }
+
+    pub fn mulss(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0xF3);
+        self.push(0x0F);
+        self.push(0x59);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    pub fn minss(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0xF3);
+        self.push(0x0F);
+        self.push(0x5D);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    pub fn maxss(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0xF3);
+        self.push(0x0F);
+        self.push(0x5F);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    /// `cvtsi2ss xmm, r32` (convert signed i32 -> f32).
+    pub fn cvtsi2ss32(&mut self, dst: Xmm, src: Reg) {
+        self.push(0xF3);
+        self.rex(0, 0, 0, src.hi());
+        self.push(0x0F);
+        self.push(0x2A);
+        self.modrm_rr(dst as u8, src.lo());
+    }
+
+    /// `cvttss2si r32, xmm` (truncate f32 -> i32).
+    pub fn cvttss2si32(&mut self, dst: Reg, src: Xmm) {
+        self.push(0xF3);
+        self.rex(0, dst.hi(), 0, 0);
+        self.push(0x0F);
+        self.push(0x2C);
+        self.modrm_rr(dst.lo(), src as u8);
+    }
+
+    /// `ucomiss a, b` (sets PF=1 on NaN).
+    pub fn ucomiss(&mut self, a: Xmm, b: Xmm) {
+        self.push(0x0F);
+        self.push(0x2E);
+        self.modrm_rr(a as u8, b as u8);
+    }
+
+    /// `andpd dst, src` (bitwise AND of 2x64-bit lanes).
+    pub fn andpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.push(0x0F);
+        self.push(0x54);
         self.modrm_rr(dst as u8, src as u8);
     }
 

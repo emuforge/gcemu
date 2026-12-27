@@ -58,18 +58,23 @@ two-level SMC bitmap covering MEM1:
     `dcbst`/`dcbf`/`dcbi` no-ops, and inline `dcbz` MEM1 32-byte zeroing).
   - Inline big-endian MEM1 loads and stores (`lbz*`, `lhz*`, `lha*`, `lwz*`, `stb*`, `sth*`,
     `stw*`, `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*`, `stfd*`,
-    `stfiwx`, and `psq_l*`/`psq_st*` GQR float type 0) supporting real mode (`MSR.DR == 0`) and
-    arbitrary supervisor BAT splits covering 24 MiB MEM1 at `0x8000_0000` / `0xC000_0000`
-    (including retail GameCube OS's 16 MiB + 8 MiB `DBAT0..3` layout), with out-of-line
-    interpreter fallback for MMIO, EFB, Locked L1, WGP, and page-table misses.
+    `stfiwx`, and full quantized `psq_l*`/`psq_lx*`/`psq_st*`/`psq_stx*` across all valid GQR
+    types `f32`/`u8`/`u16`/`i8`/`i16` and 6-bit signed scales) supporting real mode
+    (`MSR.DR == 0`) and arbitrary supervisor BAT splits covering 24 MiB MEM1 at `0x8000_0000` /
+    `0xC000_0000` (including retail GameCube OS's 16 MiB + 8 MiB `DBAT0..3` layout), with
+    out-of-line **inline 32-byte Write Gather Pipe (`0xCC00_8000`) staging** in `JitContext` for
+    `stb`/`sth`/`stw`/`stfs`/`stfd`/`psq_st` vertex bursts and clean interpreter fallback for
+    MMIO, EFB, Locked L1, and page-table misses.
   - Inline SSE2 + runtime-detected VEX-128 FMA3 scalar FPU (`fadd`, `fsub`, `fmul`, `fdiv`,
     `fadds`, `fsubs`, `fmuls`, `fdivs`, `fmadd`, `fmsub`, `fnmadd`, `fnmsub`, `fmadds`, `fmsubs`,
-    `fnmadds`, `fnmsubs`, `frsp`, `fctiwz`, `fcmpu`, `fcmpo`, `fsel`, `fmr`, `fabs`, `fnabs`,
-    `fneg`) and Paired Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_muls0`, `ps_muls1`, `ps_madd`,
-    `ps_msub`, `ps_nmadd`, `ps_nmsub`, `ps_madds0`, `ps_madds1`, `ps_sel`, `ps_mr`, `ps_neg`,
-    `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) with full `FPSCR.NI` support, exact `FPSCR.FPRF`
-    updates, and automatic fallback on NaN, Inf, subnormals, 2Sum halfway ties, or non-25-bit
-    `frC` operands.
+    `fnmadds`, `fnmsubs`, exact 32-entry table `fres`/`frsqrte`, full rounding `frsp`, `fctiwz`
+    including `+/-0.0`, `fcmpu`, `fcmpo`, `fsel`, `fmr`, `fabs`, `fnabs`, `fneg`) and Paired
+    Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_div`, `ps_sum0`, `ps_sum1`, `ps_muls0`, `ps_muls1`,
+    `ps_madd`, `ps_msub`, `ps_nmadd`, `ps_nmsub`, `ps_madds0`, `ps_madds1`, exact 32-entry table
+    `ps_res`/`ps_rsqrte`, `ps_cmpu0/1`, `ps_cmpo0/1`, `ps_sel`, `ps_mr`, `ps_neg`, `ps_abs`,
+    `ps_nabs`, `ps_merge00/01/10/11`) with full `FPSCR.NI` support, exact `FPSCR.FPRF` updates,
+    and automatic fallback on NaN, Inf, subnormals, 2Sum halfway ties, or non-25-bit `frC`
+    operands.
   - **2-Way Static Block Chaining, Page-Boundary Chaining, & O(1) Idle Wait-Loop Fast-Forwarding:**
     `b`, `bc`, and blocks ending at a 4 KiB page boundary or `MAX_BLOCK_INSNS` emit 5-byte
     patchable `jmp rel32` slots patched in-place once targets compile. Unconditional `b .` loops
