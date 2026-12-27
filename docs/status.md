@@ -1,43 +1,64 @@
 # Status
 
 What works today, and what does not. [Roadmap](../ROADMAP.md) says what comes next. What games do
-on gcemu belongs in its compatibility database on emuforge.org, and never here.
+on gcemu belongs in its compatibility database, never here.
 
 ## The console
 
-Every part has its crate, its shared interfaces (`gc-types`), and its own `docs/hw/` page as it
-is implemented ([Architecture](architecture.md)).
+Every hardware subsystem has its own crate, shared interfaces in `gc-types`, versioned
+`forge-state` serialization ([Savestates](savestates.md)), and a hardware reference page in
+[The hardware](hw/README.md) ([Architecture](architecture.md)).
 
 | Subsystem | Crate | Status |
 |---|---|---|
-| Shared clocks, memory map, IRQs, scheduler, traits | `gc-types` | Implemented (M1 interface freeze: 486 MHz clock domains, `Timed`/`Deadline`, retail memory map, `PiIrq`, `PadInput`, `GxRenderConfig`, `PowerOn`, `DspMode::Lle` default, `forge-state` impls and unit tests) |
-| Gekko CPU (PowerPC 750CXe + Paired Singles + MMU + L1/WGP) | `gc-cpu` | Stub (M1); implementation planned in M2 |
-| Gekko native `x86_64` and `AArch64` JIT | `gc-jit` | Stub (M1); implementation planned in M9 |
-| Disc containers (RVZ/WIA/ISO/GCM/CISO/GCZ/DOL/ELF) and DI | `gc-dvd` | Stub (M1); implementation planned in M3 |
-| Bus, MEM1/ARAM, PI/MI/VI/SI/EXI/AI, GC controllers, Memory Cards | `gc-bus` | Stub (M1); implementation planned in M4 |
-| Built-in HLE IPL and legal Droid Sans replacement fonts | `gc-ipl` | Stub (M1); implementation planned in M4 |
-| Macronix DSP (LLE with `free_dsp_rom` v0.4 default + HLE) and AI | `gc-dsp` | Stub (M1); implementation planned in M5 |
-| Flipper GX frontend and exact 1x software renderer | `gc-gx` | Stub (M1); implementation planned in M6 |
-| Flipper GX Vulkan 1.1+ threaded hardware renderer | `gc-gx-vk` | Stub (M1); implementation planned in M8 |
-| Core machine coordinator and `forge-state` savestates | `gc-core` | Stub (M1); implementation planned in M7 |
+| Shared clocks, memory map, IRQs, scheduler, traits | `gc-types` | Implemented (`#![forbid(unsafe_code)]`; 486 MHz Gekko time base, exact rational `Domain` clocks for 162 MHz Flipper bus, 81 MHz DSP, 40.5 MHz TB/DEC, and 48/32 kHz AI, `Timed`/`Deadline`, retail MEM1/ARAM/EFB/MMIO constants, `PiIrq`, `PadInput`, `GxRenderConfig`, `PowerOn`, `DspMode::Lle` default, `PWR0` v1 pinned shape hash) |
+| Gekko CPU (PowerPC 750CXe + Paired Singles + MMU + L1/WGP) | `gc-cpu` | Implemented (`#![forbid(unsafe_code)]`; full integer ALU, rotates, branches, CR, load/store/atomic/multiple/string/cache ops, IEEE-754 FPU with all 4 rounding modes and single-FMA 2Sum tie-breaking, all 25 Paired Singles ops + `psq_*` with `GQR0..7`, IBAT/DBAT + SR/SDR1/PTEG/TLB MMU, 16 KiB Locked L1 + DMA, 128-byte WGP bursts, 40.5 MHz Timebase/Decrementer, exceptions, O(1) wait-loop fast-forward, `CPU0` v1 pinned shape hash; [CPU](hw/cpu.md)) |
+| Gekko native `x86_64` and `AArch64` JIT | `gc-jit` | Implemented on `forge-jit-memory` (ring-partitioned `CodeMemory` cache, 2-level MEM1 SMC bitmap + `icbi`/DMA range invalidation, 262,144-entry direct-mapped dispatch, native `x86_64` + SSE2 and `AArch64` + 128-bit NEON backends with System V/Win64/AAPCS64/`MAP_JIT` trampolines, 2-way static block chaining, differential `run_checked` / `compare_cpu_state`; multi-instruction idle-loop and hot-opcode optimization in progress; [JIT](hw/jit.md)) |
+| Disc containers and Drive Interface (DI) | `gc-dvd` | Implemented (`#![forbid(unsafe_code)]`; RVZ/WIA with Zstd/Bzip2/LZMA/LZMA2/Purge decompression and CC0-1.0 `LaggedFibonacciGenerator` lossless padding, ISO/GCM, CISO, GCZ, standalone DOL/ELF loaders, `boot.bin`/`bi2.bin`/Apploader/FST parsing, canonical title identification, `0x0C00_6000` DI commands, CAV optical timing vs Fast mode, `Timed` lazy catch-up, `DI00` v1 pinned shape hash; [DVD](hw/dvd.md)) |
+| Bus, MEM1/ARAM, PI/MI/VI/SI/EXI/AI, controllers, Memory Cards | `gc-bus` | Implemented (`#![forbid(unsafe_code)]`; zero-alloc 486 MHz `EventScheduler` + `Deadline` lazy catch-up, 24 MiB MEM1 + 16 MiB ARAM, PI/MI, VI NTSC/PAL/PAL60 timing + BT.601 YUV422-to-RGBA8 scanout with `Bob`/`Blend`/`Weave` deinterlacing, SI 4-port Joybus controllers with modes 0..7 + independent analog L/R triggers/clicks + rumble, EXI Ch0..2 + 16 MiB raw Slot A/B Memory Cards with `dirty_generation()`, AI sample counter, `BUS0` v1 pinned shape hash excluding external card flash; [Bus](hw/bus.md), [Controllers](hw/controllers.md)) |
+| Built-in HLE IPL and legal Droid Sans replacement fonts | `gc-ipl` | Implemented (`#![forbid(unsafe_code)]`; embedded Apache-2.0 Droid Sans Shift-JIS and Windows-1252 Yay0 fonts, exact IPL LFSR `descramble`, EXI Ch0 Dev1 ROM/RTC/SRAM/UART/EUART, 68-byte SRAM checksum/flags/flash-ID, `OSLowMem` setup, native Apploader session + PowerPC boot trampoline, DOL/ELF loaders, `EIPL`/`SRAM`/`APLD` v1 pinned shape hashes; [HLE IPL](hw/ipl.md)) |
+| Macronix DSP (LLE default + HLE) and audio | `gc-dsp` | Implemented (`#![forbid(unsafe_code)]`; embedded legal `free_dsp_rom` v0.4 IROM/DROM, full 16-bit Macronix DSP LLE default with 125 main + 25 extended opcodes, 40-bit accumulators, hardware loops, circular addressing, and ARAM/ADPCM accelerator, optional GC-only DSP HLE covering ROM/INIT/Zelda/AX/CARD/GBA, DSP MMIO mailboxes, ARAM DMA, AI 32/48 kHz DMA, DTK `StreamADPCM`, `Timed` lazy catch-up, `DSP0` v1 pinned shape hash; [DSP](hw/dsp.md)) |
+| Flipper GX frontend and exact 1x software renderer | `gc-gx` | Implemented (`#![forbid(unsafe_code)]`; CP FIFO + display lists, VCD/VAT 0..7 vertex loader, XF transform/lighting/8 texgens/frustum clipper, BP 256-register bank + 1 MiB TMEM + all GC block-tiled texture formats including `CMPR` and TLUTs, 16-stage integer TEV combiner + indirect texturing + fog + alpha test, PE 640x528 EFB + EFB-to-XFB/Texture copies + CPU peek/poke + `PE_TOKEN`/`PE_FINISH` IRQs, zero-alloc `GxEventSink`, 2x2 quad 1x software rasterizer, `GXXB` v1 pinned shape hash; [GX](hw/gx.md)) |
+| Flipper GX Vulkan 1.1+ threaded hardware renderer | `gc-gx-vk` | Implemented (`ash` 0.38; pure-Rust SPIR-V 1.3 builder + validator with zero C/C++ shader compiler deps, vertex shader + 16-stage TEV ubershader + specialized pipeline cache + FXAA + Bob/Blend/Weave deinterlace compute passes, dedicated `"gc-gx-vk"` worker thread with recycled frame batches, 1x to 8x EFB scaling, up to 16x AF, disk `vk-pipeline-cache.bin`, MoltenVK portability, zero-copy Unix `Screen::share` + Linux DMA-BUF ring, and graceful software fallback; [Vulkan GX](hw/gx-vk.md)) |
+| Core machine coordinator and savestates | `gc-core` | Implemented (`#![forbid(unsafe_code)]`; monomorphized `CoreBus`, `GekkoJit` + `VulkanGxBackend`/`SoftwareGx` integration, HLE BS2 + Apploader + DOL/ELF boot, clean load/unload/reset, disc swapping, Slot A/B memory card management, `compare_against` JIT differential check, portable `GCEM` v1 savestates with pinned shape hash `0x26B2_2B35_7C58_1396`) |
 
 ## The app
 
-- `apps/gcemu`: Stub (M1) with frozen `BUTTONS`, `AXES`, `ANALOG`, `SETTINGS`, `EMULATOR`, `CORE`, `ASSETS`; full worker/audio/video/card wiring in M7.
-- `apps/gcemu-core`: Stub (M1) exporting `forge_c::export!(gcemu::CORE, gcemu::ASSETS)`.
-- `apps/gcemu-dev`: Stub (M1); expanded in M2-M7.
-- `apps/gcemu-lab`: Stub (M1); wired on `forge-lab` in M7.
+- `apps/gcemu`: Standalone Nintendo GameCube emulator (`forge-app::standalone`, `Pace::Own` live
+  core on a dedicated `"gcemu-worker"` thread with `SoundFeed` audio-clock pacing and wall-clock
+  fallback, 32 kHz to 48 kHz stereo resampling, triple-buffered RGBA + zero-copy Unix
+  `Screen::share` / DMA-BUF presentation, debounced off-UI-thread 16 MiB Slot A/B memory card
+  persistence, 4-port GameCube input with independent analog L/R triggers and digital clicks, 16
+  flat settings with `dsp = LLE` default, multi-disc swapping, embedded indigo GameCube controller
+  SVG/layout, and Linux desktop integration; [Using gcemu](using.md)).
+- `apps/gcemu-core`: Pure `forge-c` v0.2 live core `cdylib` (`forge_c::export!(gcemu::CORE,
+  gcemu::ASSETS)`) exporting 39 `emuforge_*` symbols with embedded controller art, icon, and
+  canonical `identify`.
+- `apps/gcemu-dev`: Headless developer runner implementing `info`, `run`, `verify`, backend and
+  scaling flags, `--check-jit`, `--dump-frame`, `--trace`, `--osreport`, `--state-roundtrip`, and
+  `--json` ([Development](development.md)).
+- `apps/gcemu-lab`: Unattended batch runner and interactive Unix-socket lab on `forge-lab`
+  implementing `identify`, `sweep`, `summary`, `pack`, `serve`, `ask`, and `reload`
+  ([Development](development.md)).
 
 ## Commandments not kept yet
 
 [What every core has to have](https://github.com/emuforge/harness/blob/main/guides/commandments.md),
-and what is missing during M1 interface freeze:
+and what remains before 1.0:
 
 | | Missing |
 |---|---|
-| 1-9 | Workspace interfaces and compiling stubs only (M1); hardware subsystems and app wiring proceed in M2 through M10 per [Roadmap](../ROADMAP.md) |
-| 10 | Nothing is missing (`GPL-3.0-or-later`, full upstream credits in `ATTRIBUTION.md`, enforced by `deny.toml`) |
+| 1 | Currently depends on the isolated local `../gcemu-forge` checkout; upstreaming the GameCube trigger/touch additions into `emuforge/forge` and switching `Cargo.toml` to a pinned git rev remains pending |
+| 2 | CI release workflows (`.github/workflows/ci.yml`, `report.yml`) and platform packages (AppImage, `.app` bundle with MoltenVK, Windows zip, Android APK) are not published yet |
+| 8 | Native `gc-jit` idle-loop fast-forwarding and hot-opcode optimization pass (`docs/performance.md`) and an automatic speed standard remain pending; `overscan`, `deinterlace`, and `texture_filter` live inside core/app settings rather than separate plug-in extra crates |
+| 9 | Running the external `dolphin-emu/hwtests` suite, app-as-player tests, and library sweeps to populate the compatibility database remain pending |
+| 10 | Nothing is missing (`GPL-3.0-or-later`, complete upstream credits in `ATTRIBUTION.md`, enforced by `deny.toml`) |
 
 ## Known gaps and guesses
 
-None yet; hardware behavioral notes will be recorded in each `docs/hw/` page as M2 through M9 land.
+- **Host performance profile hold (`perf_profile`):** Planned in `docs/features.md`, not yet wired
+  in `apps/gcemu`.
+- **Non-MVP GameCube peripherals:** Broadband Adapter, Modem, Game Boy Advance link cable, DK
+  Bongos, Microphone, and ASCII Keyboard are not emulated.
+- **Subsystem details:** Individual `docs/hw/*.md` pages record hardware edge cases and open
+  questions for each subsystem.

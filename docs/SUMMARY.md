@@ -4,13 +4,27 @@
 
 # Using and building
 
+- [Using gcemu](using.md)
 - [Status](status.md)
 - [Features](features.md)
+- [Development](development.md)
+- [Releasing](releasing.md)
+- [Releases](releases.md)
 
 # Design
 
 - [Architecture](architecture.md)
+- [Savestates](savestates.md)
 
 # Hardware and formats
 
 - [The hardware](hw/README.md)
+  - [Gekko CPU](hw/cpu.md)
+  - [Gekko JIT](hw/jit.md)
+  - [Bus and peripherals](hw/bus.md)
+  - [Controllers](hw/controllers.md)
+  - [Disc drive and formats](hw/dvd.md)
+  - [Macronix DSP and audio](hw/dsp.md)
+  - [Flipper GX](hw/gx.md)
+  - [Vulkan GX renderer](hw/gx-vk.md)
+  - [Built-in HLE IPL](hw/ipl.md)
