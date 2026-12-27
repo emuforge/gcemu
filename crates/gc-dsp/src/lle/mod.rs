@@ -4,7 +4,9 @@
 //! with additional copyrights by Duddie & Tratax).
 //!
 //! Boots directly from Dolphin's embedded legal `free_dsp_rom` v0.4 (8 KiB
-//! IROM + 4 KiB coefficient DROM).
+//! IROM + 4 KiB coefficient DROM). Uses a pre-decoded IRAM/IROM instruction
+//! cache and statically analyzed, fixed-point-verified pure wait-loop O(1)
+//! fast-forwarding (100% bit-identical to single-cycle stepping).
 
 pub mod memory;
 pub mod ops;
@@ -13,6 +15,7 @@ use forge_state::{StateIo, Stateful};
 use gc_types::DmaMemory;
 
 use crate::accelerator::Accelerator;
+use crate::lle::ops::DecodedInst;
 use crate::roms::{
     DSP_COEF_WORDS, DSP_DRAM_WORDS, DSP_IRAM_WORDS, DSP_IROM_WORDS, load_coef, load_irom,
 };
@@ -217,7 +220,7 @@ pub enum Mailbox {
 }
 
 /// Full Macronix 16-bit DSP LLE processor state.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DspLle {
     /// Address registers `AR0..AR3`.
     pub ar: [u16; 4],
@@ -231,7 +234,7 @@ pub struct DspLle {
     pub cr: u16,
     /// Status register (`SR`).
     pub sr: u16,
-    /// Product register parts (`PRODL`, `PRODM`, `PRODH`, `PRODM2`).
+    /// Product register low part (`PRODL`).
     pub prod_l: u16,
     /// Product register mid part (`PRODM`).
     pub prod_m: u16,
@@ -276,10 +279,53 @@ pub struct DspLle {
     /// Total executed DSP instructions (diagnostic counter).
     pub step_counter: u64,
     /// Deferred writeback values for extended parallel opcodes.
-    pub(crate) wb_val: [u16; 5],
-    /// Deferred writeback register indices (`-1` = end sentinel).
-    pub(crate) wb_idx: [i8; 5],
+    pub(crate) wb_val: [u16; 4],
+    /// Deferred writeback register indices.
+    pub(crate) wb_idx: [u8; 4],
+    /// Number of active deferred writebacks (`0..=4`).
+    pub(crate) wb_len: u8,
+    /// Pre-decoded IRAM instruction cache (derived from `iram`, excluded from savestates/eq).
+    pub(crate) iram_decoded: Box<[DecodedInst; DSP_IRAM_WORDS]>,
+    /// Pre-decoded IROM instruction cache (derived from `irom`, excluded from savestates/eq).
+    pub(crate) irom_decoded: Box<[DecodedInst; DSP_IROM_WORDS]>,
+    /// Fixed-point-verified pure idle wait loop `(entry_pc, loop_cycles)`, cleared on any external event.
+    pub(crate) verified_idle: Option<(u16, u8)>,
 }
+
+impl PartialEq for DspLle {
+    fn eq(&self, other: &Self) -> bool {
+        self.ar == other.ar
+            && self.ix == other.ix
+            && self.wr == other.wr
+            && self.st == other.st
+            && self.cr == other.cr
+            && self.sr == other.sr
+            && self.prod_l == other.prod_l
+            && self.prod_m == other.prod_m
+            && self.prod_h == other.prod_h
+            && self.prod_m2 == other.prod_m2
+            && self.ax_l == other.ax_l
+            && self.ax_h == other.ax_h
+            && self.ac == other.ac
+            && self.pc == other.pc
+            && self.control_reg == other.control_reg
+            && self.reg_stack_ptrs == other.reg_stack_ptrs
+            && self.reg_stacks == other.reg_stacks
+            && self.exceptions == other.exceptions
+            && self.ifx_regs == other.ifx_regs
+            && self.accelerator == other.accelerator
+            && self.mailbox_cpu == other.mailbox_cpu
+            && self.mailbox_dsp == other.mailbox_dsp
+            && self.iram == other.iram
+            && self.dram == other.dram
+            && self.irom == other.irom
+            && self.coef == other.coef
+            && self.irq_requested == other.irq_requested
+            && self.step_counter == other.step_counter
+    }
+}
+
+impl Eq for DspLle {}
 
 impl Default for DspLle {
     fn default() -> Self {
@@ -315,10 +361,12 @@ impl Stateful for DspLle {
         self.dram.state(io);
         self.irq_requested.state(io);
         self.step_counter.state(io);
-        // `irom`, `coef` are immutable embedded ROMs; `wb_val`/`wb_idx` are transient per-instruction.
+        // `irom`, `coef` are immutable embedded ROMs; decoded caches & `verified_idle` are derived.
         if io.loading() {
-            self.wb_val = [0; 5];
-            self.wb_idx = [-1; 5];
+            self.wb_val = [0; 4];
+            self.wb_idx = [0; 4];
+            self.wb_len = 0;
+            self.invalidate_iram_cache();
         }
     }
 }
@@ -328,6 +376,13 @@ impl DspLle {
     /// `free_dsp_rom` v0.4.
     #[must_use]
     pub fn new() -> Self {
+        let iram = Box::new([OPCODE_HALT; DSP_IRAM_WORDS]);
+        let irom = load_irom();
+        let mut iram_decoded = Box::new([DecodedInst::NOP; DSP_IRAM_WORDS]);
+        let mut irom_decoded = Box::new([DecodedInst::NOP; DSP_IROM_WORDS]);
+        ops::decode_imem_bank(&iram, &mut iram_decoded, 0x0000);
+        ops::decode_imem_bank(&irom, &mut irom_decoded, 0x8000);
+
         let mut dsp = Self {
             ar: [0; 4],
             ix: [0; 4],
@@ -351,17 +406,30 @@ impl DspLle {
             accelerator: Accelerator::new(),
             mailbox_cpu: 0,
             mailbox_dsp: 0,
-            iram: Box::new([OPCODE_HALT; DSP_IRAM_WORDS]),
+            iram,
             dram: Box::new([0; DSP_DRAM_WORDS]),
-            irom: load_irom(),
+            irom,
             coef: load_coef(),
             irq_requested: false,
             step_counter: 0,
-            wb_val: [0; 5],
-            wb_idx: [-1; 5],
+            wb_val: [0; 4],
+            wb_idx: [0; 4],
+            wb_len: 0,
+            iram_decoded,
+            irom_decoded,
+            verified_idle: None,
         };
         dsp.reset_vector();
         dsp
+    }
+
+    /// Rebuilds the pre-decoded IRAM instruction cache and pure wait-loop metadata.
+    ///
+    /// Called automatically on IRAM DMA, reset, and savestate load. Call after any
+    /// direct write to `self.iram` in tests.
+    pub fn invalidate_iram_cache(&mut self) {
+        ops::decode_imem_bank(&self.iram, &mut self.iram_decoded, 0x0000);
+        self.verified_idle = None;
     }
 
     /// Performs a full power-on reset of DSP LLE state (preserving embedded ROMs).
@@ -392,8 +460,10 @@ impl DspLle {
         self.dram.fill(0);
         self.irq_requested = false;
         self.step_counter = 0;
-        self.wb_val = [0; 5];
-        self.wb_idx = [-1; 5];
+        self.wb_val = [0; 4];
+        self.wb_idx = [0; 4];
+        self.wb_len = 0;
+        self.invalidate_iram_cache();
     }
 
     /// Takes the DSP reset vector (`PC = 0x8000`, `WR0..3 = 0xFFFF`), matching
@@ -401,102 +471,56 @@ impl DspLle {
     pub fn reset_vector(&mut self) {
         self.pc = DSP_RESET_VECTOR;
         self.wr = [0xffff; 4];
+        self.verified_idle = None;
     }
 
     /// Returns true if the DSP is currently halted (`CR_HALT` set).
+    #[inline]
     #[must_use]
     pub const fn is_halted(&self) -> bool {
         (self.control_reg & CR_HALT) != 0
     }
 
-    /// Returns true if the DSP is currently sitting in a side-effect-free
-    /// CPU-mailbox poll loop (`CMBH` bit 15 clear, no pending exceptions) that
-    /// cannot exit until the CPU writes mail or asserts an external interrupt.
+    /// Returns true if any pending exception is currently enabled to fire
+    /// (bit 7 external interrupt is always unmasked by `SR_INT_ENABLE`; bits 1..=6
+    /// require `SR_INT_ENABLE`).
+    #[inline(always)]
     #[must_use]
-    pub fn is_waiting_for_cpu_mail(&self) -> bool {
-        if self.exceptions != 0 || (self.mailbox_cpu & 0x8000_0000) != 0 {
-            return false;
-        }
-        self.match_pure_cmbh_wait_loop().is_some()
+    pub const fn has_enabled_exception(&self) -> bool {
+        let mask = if (self.sr & SR_INT_ENABLE) != 0 { 0xfe } else { 0x80 };
+        (self.exceptions & mask) != 0
     }
 
-    /// Detects a pure side-effect-free 3-instruction `CMBH` polling loop at `self.pc`.
-    /// Returns `Some(3)` if the loop is guaranteed to spin unchanged while
-    /// `(mailbox_cpu & 0x8000_0000) == 0` and `exceptions == 0`.
-    fn match_pure_cmbh_wait_loop(&self) -> Option<u32> {
-        let pc = self.pc;
-        let op0 = self.read_imem(pc);
-        // Pattern A (`free_dsp_rom` / AX): LRS $AC0.M/$AC1.M, @CMBH; ANDCF $AC?.M, #0x8000; JLNZ pc
-        if (op0 == 0x26fe || op0 == 0x27fe) && self.cr == 0x00ff {
-            let acc_bit = op0 & 0x0100;
-            let op1 = self.read_imem(pc.wrapping_add(1));
-            let imm1 = self.read_imem(pc.wrapping_add(2));
-            let op2 = self.read_imem(pc.wrapping_add(3));
-            let dest = self.read_imem(pc.wrapping_add(4));
-            if op1 == (0x02c0 | acc_bit) && imm1 == 0x8000 && op2 == 0x029c && dest == pc {
-                return Some(3);
-            }
-        }
-        // Pattern B (Zelda): LR $AC0.M, @0xFFFE; ANDCF $AC0.M, #0x8000; JLNZ pc
-        if op0 == 0x00de {
-            let addr = self.read_imem(pc.wrapping_add(1));
-            let op1 = self.read_imem(pc.wrapping_add(2));
-            let imm1 = self.read_imem(pc.wrapping_add(3));
-            let op2 = self.read_imem(pc.wrapping_add(4));
-            let dest = self.read_imem(pc.wrapping_add(5));
-            if addr == 0xfffe && op1 == 0x02c0 && imm1 == 0x8000 && op2 == 0x029c && dest == pc {
-                return Some(3);
-            }
-        }
-        None
+    /// Returns true if the DSP is currently parked in a fixed-point-verified pure
+    /// idle wait loop that cannot exit until an external mailbox, control, or
+    /// interrupt event arrives.
+    #[inline]
+    #[must_use]
+    pub const fn is_in_verified_idle_loop(&self) -> bool {
+        self.verified_idle.is_some() && !self.has_enabled_exception()
     }
 
     /// Executes a single DSP instruction (1 DSP cycle at 81 MHz).
+    #[inline]
     pub fn step(&mut self, dma: &mut dyn DmaMemory) {
-        self.check_exceptions();
-        self.step_counter = self.step_counter.wrapping_add(1);
-
-        let opc = self.fetch_instruction();
-        ops::execute(self, opc, dma);
-
-        // Hardware loop check: if PC just advanced past loop end address (`ST2`).
-        if self.st[2] != 0 && self.st[3] != 0 && self.pc.wrapping_sub(1) == self.st[2] {
-            self.handle_loop();
-        }
+        ops::step_one(self, dma);
     }
 
     /// Runs `cycles` DSP cycles (at 81 MHz), returning early if halted.
     ///
-    /// Uses exact-iteration fast-forwarding for proven side-effect-free `CMBH`
-    /// polling loops so the final state (including `pc` and `step_counter`) is
+    /// Uses pre-decoded IRAM/IROM instructions and exact-iteration O(1)
+    /// fast-forwarding for fixed-point-verified pure wait loops so the final
+    /// architectural state (including `pc` and `step_counter`) is 100%
     /// bit-identical to stepping one cycle at a time.
-    pub fn run_cycles(&mut self, mut cycles: u64, dma: &mut dyn DmaMemory) {
-        while cycles > 0 && !self.is_halted() {
-            if cycles >= 6 && self.is_waiting_for_cpu_mail() {
-                // Execute one full iteration so register/flag state matches at least 1 loop pass.
-                if let Some(loop_len) = self.match_pure_cmbh_wait_loop() {
-                    let len = u64::from(loop_len);
-                    for _ in 0..len {
-                        self.step(dma);
-                    }
-                    cycles -= len;
-                    if !self.is_halted() && self.is_waiting_for_cpu_mail() {
-                        let skip_iters = cycles / len;
-                        let skip_cycles = skip_iters * len;
-                        self.step_counter = self.step_counter.wrapping_add(skip_cycles);
-                        cycles -= skip_cycles;
-                    }
-                    continue;
-                }
-            }
-            self.step(dma);
-            cycles -= 1;
-        }
+    #[inline]
+    pub fn run_cycles(&mut self, cycles: u64, dma: &mut dyn DmaMemory) {
+        ops::run_cycles(self, cycles, dma);
     }
 
     /// Handles a write to the DSP-owned bits (`0x0C07`) of `DSP_CONTROL` (`0xCC00_500A`).
     /// Returns true if `CR_INIT_CODE` was freshly asserted (caller should schedule clear timer).
     pub fn write_control_register(&mut self, mut val: u16, dma: &mut dyn DmaMemory) -> bool {
+        self.verified_idle = None;
         let mut started_init = false;
 
         if (val & CR_RESET) != 0 {
@@ -535,6 +559,7 @@ impl DspLle {
     }
 
     /// Consumes and clears the `DSP_DIRQ` interrupt request latch.
+    #[inline]
     pub fn take_irq_request(&mut self) -> bool {
         let req = self.irq_requested;
         self.irq_requested = false;

@@ -25,18 +25,20 @@ const DSP_CR_TO_CPU: u16 = 1;
 impl DspLle {
     /// Reads a 16-bit word from DSP instruction space (`0x0000..=0x0FFF` IRAM,
     /// `0x8000..=0x8FFF` IROM).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn read_imem(&self, addr: u16) -> u16 {
-        match addr >> 12 {
-            0x0 => self.iram[usize::from(addr & 0x0fff)],
-            0x8 => self.irom[usize::from(addr & 0x0fff)],
-            _ => 0,
+        if addr < 0x1000 {
+            self.iram[usize::from(addr)]
+        } else if (addr & 0xf000) == 0x8000 {
+            self.irom[usize::from(addr & 0x0fff)]
+        } else {
+            0
         }
     }
 
     /// Fetches the instruction word at `PC` and increments `PC`.
-    #[inline]
+    #[inline(always)]
     pub fn fetch_instruction(&mut self) -> u16 {
         let opc = self.read_imem(self.pc);
         self.pc = self.pc.wrapping_add(1);
@@ -44,37 +46,46 @@ impl DspLle {
     }
 
     /// Skips the instruction at `PC` (advancing by 1 or 2 words).
-    #[inline]
+    #[inline(always)]
     pub fn skip_instruction(&mut self) {
-        let opc = self.read_imem(self.pc);
-        self.pc = self.pc.wrapping_add(op_size(opc));
+        let sz = if self.pc < 0x1000 {
+            u16::from(self.iram_decoded[usize::from(self.pc)].size)
+        } else if (self.pc & 0xf000) == 0x8000 {
+            u16::from(self.irom_decoded[usize::from(self.pc & 0x0fff)].size)
+        } else {
+            op_size(self.read_imem(self.pc))
+        };
+        self.pc = self.pc.wrapping_add(sz);
     }
 
     /// Reads a 16-bit word from DSP data space (`0x0000..=0x0FFF` DRAM,
     /// `0x1000..=0x17FF` COEF DROM, `0xFF00..=0xFFFF` IFX hardware registers).
-    #[inline]
+    #[inline(always)]
     pub fn read_dmem(&mut self, addr: u16, dma: &dyn DmaMemory) -> u16 {
-        match addr >> 12 {
-            0x0 => self.dram[usize::from(addr & 0x0fff)],
-            0x1 => self.coef[usize::from(addr & 0x07ff)],
-            0xf => self.read_ifx(addr, dma),
-            _ => 0,
+        if addr < 0x1000 {
+            self.dram[usize::from(addr)]
+        } else if addr < 0x2000 {
+            self.coef[usize::from(addr & 0x07ff)]
+        } else if addr >= 0xf000 {
+            self.read_ifx(addr, dma)
+        } else {
+            0
         }
     }
 
     /// Writes a 16-bit word to DSP data space (`0x0000..=0x0FFF` DRAM,
     /// `0xFF00..=0xFFFF` IFX hardware registers).
-    #[inline]
+    #[inline(always)]
     pub fn write_dmem(&mut self, addr: u16, value: u16, dma: &mut dyn DmaMemory) {
-        match addr >> 12 {
-            0x0 => self.dram[usize::from(addr & 0x0fff)] = value,
-            0xf => self.write_ifx(addr, value, dma),
-            _ => {}
+        if addr < 0x1000 {
+            self.dram[usize::from(addr)] = value;
+        } else if addr >= 0xf000 {
+            self.write_ifx(addr, value, dma);
         }
     }
 
     /// Returns the raw 32-bit contents of a mailbox without clearing the unread bit.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn peek_mailbox(&self, mailbox: Mailbox) -> u32 {
         match mailbox {
@@ -84,7 +95,7 @@ impl DspLle {
     }
 
     /// Reads the upper 16 bits of a mailbox (does not clear bit 31).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn read_mailbox_high(&self, mailbox: Mailbox) -> u16 {
         (self.peek_mailbox(mailbox) >> 16) as u16
@@ -93,6 +104,7 @@ impl DspLle {
     /// Reads the lower 16 bits of a mailbox and clears the unread flag (bit 31).
     #[inline]
     pub fn read_mailbox_low(&mut self, mailbox: Mailbox) -> u16 {
+        self.verified_idle = None;
         let slot = match mailbox {
             Mailbox::Cpu => &mut self.mailbox_cpu,
             Mailbox::Dsp => &mut self.mailbox_dsp,
@@ -105,6 +117,7 @@ impl DspLle {
     /// Writes the upper 16 bits of a mailbox (clears bit 31 until low word is written).
     #[inline]
     pub fn write_mailbox_high(&mut self, mailbox: Mailbox, value: u16) {
+        self.verified_idle = None;
         let slot = match mailbox {
             Mailbox::Cpu => &mut self.mailbox_cpu,
             Mailbox::Dsp => &mut self.mailbox_dsp,
@@ -116,6 +129,7 @@ impl DspLle {
     /// Writes the lower 16 bits of a mailbox and sets bit 31 (mail ready).
     #[inline]
     pub fn write_mailbox_low(&mut self, mailbox: Mailbox, value: u16) {
+        self.verified_idle = None;
         let slot = match mailbox {
             Mailbox::Cpu => &mut self.mailbox_cpu,
             Mailbox::Dsp => &mut self.mailbox_dsp,
@@ -125,7 +139,7 @@ impl DspLle {
     }
 
     /// Pushes `val` onto hardware stack `stack_reg` (`ST0..ST3`).
-    #[inline]
+    #[inline(always)]
     pub fn store_stack(&mut self, stack_reg: StackReg, val: u16) {
         let idx = stack_reg as usize;
         let ptr = self.reg_stack_ptrs[idx].wrapping_add(1) & DSP_STACK_MASK;
@@ -135,7 +149,7 @@ impl DspLle {
     }
 
     /// Pops and returns the top of hardware stack `stack_reg` (`ST0..ST3`).
-    #[inline]
+    #[inline(always)]
     pub fn pop_stack(&mut self, stack_reg: StackReg) -> u16 {
         let idx = stack_reg as usize;
         let val = self.st[idx];
@@ -149,6 +163,7 @@ impl DspLle {
     #[inline]
     pub fn set_exception(&mut self, exc: ExceptionType) {
         self.exceptions |= 1u8 << (exc as u8);
+        self.verified_idle = None;
     }
 
     /// Raises the external interrupt exception if `SR_EXT_INT_ENABLE` is set.
@@ -161,6 +176,8 @@ impl DspLle {
     }
 
     /// Dispatches the highest-priority pending exception (7 down to 1), if enabled.
+    #[cold]
+    #[inline(never)]
     pub fn check_exceptions(&mut self) -> bool {
         if self.exceptions == 0 {
             return false;
@@ -173,6 +190,7 @@ impl DspLle {
                     self.store_stack(StackReg::Data, self.sr);
                     self.pc = u16::from(i) * 2;
                     self.exceptions &= !(1u8 << i);
+                    self.verified_idle = None;
                     if is_ext {
                         self.sr &= !SR_EXT_INT_ENABLE;
                     } else {
@@ -186,6 +204,8 @@ impl DspLle {
     }
 
     /// Reads an internal IFX hardware register (`0xFF00..=0xFFFF`).
+    #[cold]
+    #[inline(never)]
     pub fn read_ifx(&mut self, addr: u16, dma: &dyn DmaMemory) -> u16 {
         let reg = usize::from(addr & 0xff);
         match reg {
@@ -229,6 +249,8 @@ impl DspLle {
     }
 
     /// Writes an internal IFX hardware register (`0xFF00..=0xFFFF`).
+    #[cold]
+    #[inline(never)]
     pub fn write_ifx(&mut self, addr: u16, value: u16, dma: &mut dyn DmaMemory) {
         let reg = usize::from(addr & 0xff);
         match reg {
@@ -330,7 +352,8 @@ impl DspLle {
         }
     }
 
-    /// DMAs `len_bytes` big-endian 16-bit words from physical MEM1 `phys_addr` into IRAM.
+    /// DMAs `len_bytes` big-endian 16-bit words from physical MEM1 `phys_addr` into IRAM
+    /// and rebuilds the pre-decoded IRAM instruction cache.
     pub fn dma_to_iram(
         &mut self,
         dsp_word_addr: usize,
@@ -351,6 +374,7 @@ impl DspLle {
             }
             done_words += chunk_words;
         }
+        self.invalidate_iram_cache();
     }
 
     fn dma_to_dram(
@@ -402,7 +426,7 @@ impl DspLle {
     /// Reads a DSP register (`0x00..=0x1F`) with opcode side effects:
     /// reading `ST0..ST3` pops the corresponding stack, and reading `ACM0..1`
     /// saturates to `i16` when `SR_40_MODE_BIT` is set.
-    #[inline]
+    #[inline(always)]
     pub fn op_read_reg(&mut self, reg: usize) -> u16 {
         let reg = reg & 0x1f;
         match reg {
@@ -446,7 +470,7 @@ impl DspLle {
     /// writing `ST0..ST3` pushes the corresponding stack, `ACH` sign-extends
     /// its low 8 bits, `CR` masks to 8 bits, `SR` clears `SR_100`, and `PRODH`
     /// masks to 8 bits.
-    #[inline]
+    #[inline(always)]
     pub fn op_write_reg(&mut self, reg: usize, val: u16) {
         let reg = reg & 0x1f;
         match reg {
@@ -479,7 +503,7 @@ impl DspLle {
 
     /// Sign-extends `ACM0`/`ACM1` into the full 40-bit accumulator and clears
     /// `ACL` when `SR_40_MODE_BIT` is active.
-    #[inline]
+    #[inline(always)]
     pub fn conditional_extend_accum(&mut self, reg: usize) {
         if (reg == DSP_REG_ACM0 || reg == DSP_REG_ACM1) && (self.sr & SR_40_MODE_BIT) != 0 {
             let idx = reg - DSP_REG_ACM0;
@@ -489,60 +513,60 @@ impl DspLle {
     }
 
     /// Returns the low 16 bits (`ACL`) of accumulator `idx`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn ac_l(&self, idx: usize) -> u16 {
         (self.ac[idx] as u64 & 0xffff) as u16
     }
 
     /// Returns the mid 16 bits (`ACM`) of accumulator `idx`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn ac_m(&self, idx: usize) -> u16 {
         ((self.ac[idx] as u64 >> 16) & 0xffff) as u16
     }
 
     /// Returns the high 16 bits (`ACH`, sign-extended from 8 bits) of accumulator `idx`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn ac_h(&self, idx: usize) -> u16 {
         ((self.ac[idx] as u64 >> 32) & 0xffff) as u16
     }
 
     /// Sets the low 16 bits (`ACL`) of accumulator `idx`.
-    #[inline]
+    #[inline(always)]
     pub fn set_ac_l(&mut self, idx: usize, val: u16) {
         self.ac[idx] = ((self.ac[idx] as u64 & !0xffff) | u64::from(val)) as i64;
     }
 
     /// Sets the mid 16 bits (`ACM`) of accumulator `idx`.
-    #[inline]
+    #[inline(always)]
     pub fn set_ac_m(&mut self, idx: usize, val: u16) {
         self.ac[idx] = ((self.ac[idx] as u64 & !0xffff_0000) | (u64::from(val) << 16)) as i64;
     }
 
     /// Sets the high 8 bits (`ACH`) of accumulator `idx`, sign-extended through bits 32..63.
-    #[inline]
+    #[inline(always)]
     pub fn set_ac_h_sext8(&mut self, idx: usize, val: u16) {
         let h = i64::from((val as u8) as i8);
         self.ac[idx] = ((self.ac[idx] as u64 & 0xffff_ffff) | ((h as u64) << 32)) as i64;
     }
 
     /// Sets a full 40-bit accumulator, sign-extending bit 39 into bits 40..63.
-    #[inline]
+    #[inline(always)]
     pub fn set_long_acc(&mut self, idx: usize, value: i64) {
         self.ac[idx] = (value << 24) >> 24;
     }
 
     /// Returns the signed 32-bit combined secondary accumulator `AX[idx]`.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn get_long_ax(&self, idx: usize) -> i32 {
         (((self.ax_h[idx] as u32) << 16) | (self.ax_l[idx] as u32)) as i32
     }
 
     /// Computes the combined 40-bit signed product register value.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn get_long_product(&self) -> i64 {
         let val = (((self.prod_h as u8) as i8) as i64) << 32;
@@ -552,7 +576,7 @@ impl DspLle {
     }
 
     /// Computes the rounded 40-bit product register value (convergent round to mid/high).
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn get_long_product_rounded(&self) -> i64 {
         let prod = self.get_long_product();
@@ -564,7 +588,7 @@ impl DspLle {
     }
 
     /// Stores a 40-bit signed product into `prod_l`/`prod_m`/`prod_h` (clearing `prod_m2`).
-    #[inline]
+    #[inline(always)]
     pub fn set_long_product(&mut self, value: i64) {
         let v = (value as u64) & 0x0000_00ff_ffff_ffff;
         self.prod_l = v as u16;

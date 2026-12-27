@@ -506,7 +506,9 @@ impl Dsp {
         next = next.min(self.audio_dma.next_block_at);
         next = next.min(self.ai.next_event());
 
-        if self.mode == DspMode::Lle && !self.lle.is_halted() && !self.lle.is_waiting_for_cpu_mail()
+        if self.mode == DspMode::Lle
+            && !self.lle.is_halted()
+            && !self.lle.is_in_verified_idle_loop()
         {
             next = next.min(self.at.saturating_add(LLE_SLICE_CYCLES));
         }

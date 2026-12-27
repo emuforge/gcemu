@@ -259,6 +259,7 @@ fn lle_alu_40bit_saturation_multiply_and_flags() {
         0, 0, 0, 0, 0, 0,
     ];
     lle.iram[..code.len()].copy_from_slice(&code);
+    lle.invalidate_iram_cache();
     lle.run_cycles(100, &mut mem);
 
     assert!(lle.is_halted());
@@ -279,6 +280,7 @@ fn lle_alu_40bit_saturation_multiply_and_flags() {
     lle.iram[0x0101] = 0x8100; // CLR $AC0
     lle.iram[0x0102] = 0x7c00; // NEG $AC0 (0 - 0 => carry=1, zero=1)
     lle.iram[0x0103] = 0x0021; // HALT
+    lle.invalidate_iram_cache();
     lle.run_cycles(10, &mut mem);
     assert_eq!(lle.get_long_product(), 0);
     assert_eq!(lle.prod_m, 0xfff0);
@@ -316,6 +318,7 @@ fn lle_hardware_bloopi_circular_wrap_and_extended_parallel_ops() {
     ];
     lle.iram[..code.len()].copy_from_slice(&code);
     lle.iram[code.len()] = 0x0021; // HALT at 0x000a
+    lle.invalidate_iram_cache();
 
     lle.run_cycles(100, &mut mem);
     assert!(lle.is_halted());
@@ -396,6 +399,7 @@ fn lle_external_interrupt_vectors_to_000e_and_returns_via_rti() {
     lle.iram[0x000e] = 0x009e;
     lle.iram[0x000f] = 0xbeef;
     lle.iram[0x0010] = 0x02ff; // RTI (cond=always)
+    lle.invalidate_iram_cache();
 
     lle.write_control_register(CR_INIT | CR_EXTERNAL_INT, &mut mem);
     assert_eq!(lle.pc, 0x000e);
@@ -431,6 +435,7 @@ fn lle_subroutine_call_ret_ifcc_shifts_and_loopi() {
     lle.iram[0x0006] = 0x0021;
     lle.iram[0x0010] = 0x7600;
     lle.iram[0x0011] = 0x02df;
+    lle.invalidate_iram_cache();
 
     lle.run_cycles(50, &mut mem);
     assert!(lle.is_halted());
@@ -913,6 +918,78 @@ fn audio_dma_32khz_48khz_and_dtk_adpcm_mixing_with_ai_irq() {
     // Clear AIINT.
     dsp.write_ai_mmio32(AI_CONTROL, AICR_PSTAT | AICR_AISFR | AICR_AIINTMSK | AICR_AIINT, 344_250);
     assert!(!dsp.ai_irq_pending());
+}
+
+#[test]
+fn lle_multiblock_pure_wait_loop_fast_forward_is_bit_exact_and_wakes_on_irq() {
+    use crate::lle::{CR_EXTERNAL_INT, ExceptionType, SR_EXT_INT_ENABLE};
+
+    let mut mem = TestMem::new();
+    let mut dsp = Dsp::new(DspMode::Lle);
+    dsp.lle.control_reg = CR_INIT; // unhalted
+    dsp.lle.pc = 0x002d;
+    dsp.lle.sr = SR_EXT_INT_ENABLE; // SR_INT_ENABLE = 0, SR_EXT_INT_ENABLE = 1
+    // Also set a masked non-external pending exception (bit 4) to verify
+    // `has_enabled_exception()` does not defeat idle fast-forwarding.
+    dsp.lle.set_exception(ExceptionType::AccelRawWriteOverflow);
+
+    // 3-block, 8-instruction pure polling cycle linked by JMP / JZ:
+    //   0x002d: JMP 0x06c5
+    //   0x06c5: LR $AR0, @0x0351
+    //   0x06c7: LRI $WR0, #0x002f
+    //   0x06c9: LR $AX0.H, @0x0352
+    //   0x06cb: TSTAXH $AX0.H
+    //   0x06cc: JZ 0x06ed
+    //   0x06ed: LRI $WR0, #0xffff
+    //   0x06ef: JMP 0x002d
+    dsp.lle.dram[0x0351] = 0x0123;
+    dsp.lle.dram[0x0352] = 0x0000;
+    dsp.lle.iram[0x002d] = 0x029f; // JMP
+    dsp.lle.iram[0x002e] = 0x06c5;
+    dsp.lle.iram[0x06c5] = 0x00c0; // LR $AR0, @0x0351
+    dsp.lle.iram[0x06c6] = 0x0351;
+    dsp.lle.iram[0x06c7] = 0x0088; // LRI $WR0, #0x002f
+    dsp.lle.iram[0x06c8] = 0x002f;
+    dsp.lle.iram[0x06c9] = 0x00da; // LR $AX0.H, @0x0352
+    dsp.lle.iram[0x06ca] = 0x0352;
+    dsp.lle.iram[0x06cb] = 0x8600; // TSTAXH $AX0.H
+    dsp.lle.iram[0x06cc] = 0x0295; // JZ 0x06ed
+    dsp.lle.iram[0x06cd] = 0x06ed;
+    dsp.lle.iram[0x06ed] = 0x0088; // LRI $WR0, #0xffff
+    dsp.lle.iram[0x06ee] = 0xffff;
+    dsp.lle.iram[0x06ef] = 0x029f; // JMP 0x002d
+    dsp.lle.iram[0x06f0] = 0x002d;
+    // External interrupt handler at 0x000e: LRI $AR1, #0xbeef; HALT
+    dsp.lle.iram[0x000e] = 0x0081;
+    dsp.lle.iram[0x000f] = 0xbeef;
+    dsp.lle.iram[0x0010] = 0x0021;
+    dsp.lle.invalidate_iram_cache();
+
+    // Clone for single-cycle reference stepping.
+    let mut ref_lle = dsp.lle.clone();
+    let cycles = 50_003u64; // non-multiple of 8 to check partial-iteration remainder
+    for _ in 0..cycles {
+        ref_lle.step(&mut mem);
+    }
+
+    // Batched run_cycles must be 100% bit-exact with single-cycle stepping.
+    dsp.lle.run_cycles(cycles, &mut mem);
+    assert_eq!(dsp.lle, ref_lle);
+    assert_eq!(dsp.lle.step_counter, cycles);
+    assert!(dsp.lle.is_in_verified_idle_loop());
+    assert_eq!(dsp.next_event(), NEVER);
+
+    // Lazy catch-up must also match single-cycle stepping on this loop.
+    assert!(lazy_matches_stepped(&dsp, 0, 20_000));
+
+    // Asserting CR_EXTERNAL_INT must immediately wake the DSP and vector to 0x000e.
+    dsp.write_mmio16(DSP_CONTROL, CR_INIT | CR_EXTERNAL_INT, 20_000, &mut mem);
+    assert!(!dsp.lle.is_in_verified_idle_loop());
+    assert_eq!(dsp.lle.pc, 0x000e);
+    assert_ne!(dsp.next_event(), NEVER);
+    dsp.catch_up(20_060, &mut mem);
+    assert_eq!(dsp.lle.ar[1], 0xbeef);
+    assert!(dsp.lle.is_halted());
 }
 
 #[test]

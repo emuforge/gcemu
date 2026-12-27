@@ -1,4 +1,5 @@
-//! Full Macronix 16-bit DSP instruction decoder and interpreter (125 main + 25 extended opcodes).
+//! Full Macronix 16-bit DSP instruction pre-decoder, wait-loop analyzer, and
+//! tight batched interpreter (125 main + 25 extended opcodes).
 //!
 //! Reference: Dolphin `Core/DSP/Interpreter/DSPInt{Tables,Arithmetic,Branch,ExtOps,LoadStore,Misc,Multiplier}.cpp`
 //! (GPL-2.0-or-later, additional copyrights by Duddie & Tratax).
@@ -9,15 +10,15 @@ use gc_types::DmaMemory;
 
 use crate::lle::{
     CR_HALT, DSP_REG_ACH0, DSP_REG_ACL0, DSP_REG_ACM0, DSP_REG_AR0, DSP_REG_AR3, DSP_REG_AXH0,
-    DSP_REG_AXL0, DSP_REG_AXL1, DspLle, SR_40_MODE_BIT, SR_ARITH_ZERO, SR_CARRY, SR_CMP_MASK,
-    SR_LOGIC_ZERO, SR_MUL_MODIFY, SR_MUL_UNSIGNED, SR_OVER_S32, SR_OVERFLOW, SR_OVERFLOW_STICKY,
-    SR_SIGN, SR_TOP2BITS, StackReg,
+    DSP_REG_AXL0, DSP_REG_AXL1, DSP_REG_CR, DSP_REG_SR, DSP_REG_ST0, DSP_REG_ST3, DspLle,
+    SR_40_MODE_BIT, SR_ARITH_ZERO, SR_CARRY, SR_CMP_MASK, SR_LOGIC_ZERO, SR_MUL_MODIFY,
+    SR_MUL_UNSIGNED, SR_OVER_S32, SR_OVERFLOW, SR_OVERFLOW_STICKY, SR_SIGN, SR_TOP2BITS, StackReg,
 };
 
-/// Main opcode tag (125 entries + `Unknown`).
+/// Main opcode tag (125 entries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum MainOp {
+pub(crate) enum MainOp {
     Nop,
     Dar,
     Iar,
@@ -144,7 +145,7 @@ enum MainOp {
 /// Extended parallel opcode tag (25 entries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum ExtOp {
+pub(crate) enum ExtOp {
     NopExt,
     Dr,
     Ir,
@@ -171,6 +172,57 @@ enum ExtOp {
     Ldm,
     Ldnm,
 }
+
+/// Pre-decoded 8-byte instruction entry stored in IRAM and IROM decode caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodedInst {
+    /// Decoded main opcode tag.
+    pub main: MainOp,
+    /// Decoded parallel extended opcode tag (`ExtOp::NopExt` if none or `< 0x3000`).
+    pub ext: ExtOp,
+    /// Instruction length in 16-bit words (`1` or `2`).
+    pub size: u8,
+    /// Pure wait-loop and instruction purity metadata:
+    /// - bits `0..=4` (`0x1F`): max cycle length (`0` = not a pure cycle entry, `1..=16`)
+    /// - bits `5..=6` (`0x60`): per-instruction purity (`0x00` impure, `0x20` always pure,
+    ///   `0x40` `LRS` safe IFX, `0x60` `LRS` DRAM/COEF only)
+    pub wait_meta: u8,
+    /// Raw 16-bit opcode word.
+    pub opc: u16,
+    /// Pre-fetched immediate / address word (`imem[addr + 1]`).
+    pub imm: u16,
+}
+
+impl DecodedInst {
+    /// Decoded `NOP` instruction (1 word).
+    pub const NOP: Self = Self {
+        main: MainOp::Nop,
+        ext: ExtOp::NopExt,
+        size: 1,
+        wait_meta: PURITY_ALWAYS,
+        opc: 0,
+        imm: 0,
+    };
+
+    /// Returns true if executing this instruction has zero side effects on memory,
+    /// stacks, mailboxes, or accelerator state for the given `CR` page register.
+    #[inline(always)]
+    pub const fn is_pure(self, cr: u16) -> bool {
+        match self.wait_meta & PURITY_MASK {
+            PURITY_ALWAYS => true,
+            PURITY_LRS_IFX => cr < 0x18 || cr == 0x00ff,
+            PURITY_LRS_DRAM => cr < 0x18,
+            _ => false,
+        }
+    }
+}
+
+const WAIT_LEN_MASK: u8 = 0x1f;
+const PURITY_MASK: u8 = 0x60;
+const PURITY_IMPURE: u8 = 0x00;
+const PURITY_ALWAYS: u8 = 0x20;
+const PURITY_LRS_IFX: u8 = 0x40;
+const PURITY_LRS_DRAM: u8 = 0x60;
 
 struct OpTables {
     main: Box<[MainOp; 65_536]>,
@@ -398,30 +450,352 @@ pub const fn op_size(opc: u16) -> u16 {
     }
 }
 
-/// Executes one decoded instruction (plus its extended parallel op when `opc >= 0x3000`).
-pub fn execute(dsp: &mut DspLle, opc: u16, dma: &mut dyn DmaMemory) {
-    let tables = &*OP_TABLES;
-    let is_extended = opc >= 0x3000;
+/// Classifies the static side-effect purity of a single decoded DSP instruction.
+const fn classify_purity(main: MainOp, ext: ExtOp, opc: u16, imm: u16) -> u8 {
+    if !matches!(ext, ExtOp::NopExt) {
+        return PURITY_IMPURE;
+    }
+    match main {
+        MainOp::Nop
+        | MainOp::Nx
+        | MainOp::Clr
+        | MainOp::Tst
+        | MainOp::Tstaxh
+        | MainOp::Tstprod
+        | MainOp::Cmp
+        | MainOp::Cmpi
+        | MainOp::Cmpis
+        | MainOp::Cmpaxh
+        | MainOp::Andf
+        | MainOp::Andcf
+        | MainOp::Andi
+        | MainOp::Ori
+        | MainOp::Xori
+        | MainOp::Andr
+        | MainOp::Orr
+        | MainOp::Xorr
+        | MainOp::Andc
+        | MainOp::Orc
+        | MainOp::Xorc
+        | MainOp::Notc
+        | MainOp::Mov
+        | MainOp::Movr
+        | MainOp::Movax
+        | MainOp::Lris
+        | MainOp::Jcc => PURITY_ALWAYS,
+        MainOp::Lri => {
+            if is_pure_reg((opc & 0x1f) as usize) {
+                PURITY_ALWAYS
+            } else {
+                PURITY_IMPURE
+            }
+        }
+        MainOp::Mrr => {
+            if is_pure_reg((opc & 0x1f) as usize) && is_pure_reg(((opc >> 5) & 0x1f) as usize) {
+                PURITY_ALWAYS
+            } else {
+                PURITY_IMPURE
+            }
+        }
+        MainOp::Lr => {
+            if is_pure_reg((opc & 0x1f) as usize)
+                && (imm < 0x1800 || matches!(imm, 0xfffe | 0xfffc | 0xffc9))
+            {
+                PURITY_ALWAYS
+            } else {
+                PURITY_IMPURE
+            }
+        }
+        MainOp::Lrs => {
+            let lo = opc & 0xff;
+            if matches!(lo, 0xfe | 0xfc | 0xc9) { PURITY_LRS_IFX } else { PURITY_LRS_DRAM }
+        }
+        _ => PURITY_IMPURE,
+    }
+}
 
-    if is_extended {
-        let ext_idx =
-            if (opc >> 12) == 0x3 { usize::from(opc & 0x7f) } else { usize::from(opc & 0xff) };
-        execute_ext(dsp, tables.ext[ext_idx], opc, dma);
+/// Bounded DFS searching for a side-effect-free cycle of `1..=16` instructions
+/// returning to `start_pc` (following unconditional `JMP` and up to 2 conditional `Jcc` forks).
+fn find_pure_cycle_len(
+    out: &[DecodedInst; 4096],
+    base: u16,
+    start_pc: u16,
+    cur: usize,
+    depth: u8,
+    branch_budget: u8,
+) -> u8 {
+    if depth >= 16 || cur >= 4096 {
+        return 0;
+    }
+    let d = out[cur];
+    if (d.wait_meta & PURITY_MASK) == PURITY_IMPURE {
+        return 0;
+    }
+    let next_depth = depth + 1;
+
+    if d.main == MainOp::Jcc {
+        let dest = d.imm;
+        let is_uncond = (d.opc & 0x0f) == 0x0f;
+        let mut best: u8 = 0;
+
+        // Taken branch edge
+        if dest == start_pc {
+            return next_depth;
+        }
+        if (dest & 0xf000) == base {
+            let taken_budget =
+                if is_uncond { branch_budget } else { branch_budget.saturating_sub(1) };
+            if is_uncond || branch_budget > 0 {
+                let len = find_pure_cycle_len(
+                    out,
+                    base,
+                    start_pc,
+                    usize::from(dest & 0x0fff),
+                    next_depth,
+                    taken_budget,
+                );
+                if len > best {
+                    best = len;
+                }
+            }
+        }
+
+        // Fall-through edge (only if conditional)
+        if !is_uncond && branch_budget > 0 {
+            let fall = cur + usize::from(d.size);
+            if fall < 4096 {
+                let fall_pc = base | (fall as u16);
+                if fall_pc == start_pc {
+                    return next_depth;
+                }
+                let len =
+                    find_pure_cycle_len(out, base, start_pc, fall, next_depth, branch_budget - 1);
+                if len > best {
+                    best = len;
+                }
+            }
+        }
+        return best;
     }
 
-    execute_main(dsp, tables.main[usize::from(opc)], opc, dma);
+    let next_cur = cur + usize::from(d.size);
+    if next_cur < 4096 {
+        if (base | (next_cur as u16)) == start_pc {
+            return next_depth;
+        }
+        find_pure_cycle_len(out, base, start_pc, next_cur, next_depth, branch_budget)
+    } else {
+        0
+    }
+}
 
-    if is_extended {
-        dsp.apply_writeback_log();
+/// Pre-decodes a 4,096-word IMEM bank (IRAM at `base = 0x0000` or IROM at `base = 0x8000`)
+/// and statically tags every side-effect-free polling cycle entry (including multi-block
+/// jump-linked idle loops).
+pub(crate) fn decode_imem_bank(imem: &[u16; 4096], out: &mut [DecodedInst; 4096], base: u16) {
+    let tables = &*OP_TABLES;
+    for addr in 0..4096usize {
+        let opc = imem[addr];
+        let main = tables.main[usize::from(opc)];
+        let ext = if opc >= 0x3000 {
+            let ext_idx =
+                if (opc >> 12) == 0x3 { usize::from(opc & 0x7f) } else { usize::from(opc & 0xff) };
+            tables.ext[ext_idx]
+        } else {
+            ExtOp::NopExt
+        };
+        let size = op_size(opc) as u8;
+        let imm = if addr + 1 < 4096 { imem[addr + 1] } else { 0 };
+        let purity = classify_purity(main, ext, opc, imm);
+        out[addr] = DecodedInst { main, ext, size, wait_meta: purity, opc, imm };
+    }
+
+    for start in 0..4096usize {
+        if (out[start].wait_meta & PURITY_MASK) == PURITY_IMPURE {
+            continue;
+        }
+        let start_pc = base | (start as u16);
+        let cycle_len = find_pure_cycle_len(out, base, start_pc, start, 0, 2);
+        if cycle_len > 0 {
+            out[start].wait_meta |= cycle_len & WAIT_LEN_MASK;
+        }
     }
 }
 
 #[inline]
+const fn is_pure_reg(reg: usize) -> bool {
+    !(reg >= DSP_REG_ST0 && reg <= DSP_REG_ST3) && reg != DSP_REG_CR && reg != DSP_REG_SR
+}
+
+/// Snapshot of register state used to verify fixed-point idempotence of a pure wait loop.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RegSnap {
+    ac: [i64; 2],
+    ax_l: [u16; 2],
+    ax_h: [u16; 2],
+    sr: u16,
+    cr: u16,
+    ar: [u16; 4],
+    ix: [u16; 4],
+    wr: [u16; 4],
+    st: [u16; 4],
+    prod_l: u16,
+    prod_m: u16,
+    prod_h: u16,
+    prod_m2: u16,
+}
+
+impl RegSnap {
+    #[inline(always)]
+    const fn capture(dsp: &DspLle) -> Self {
+        Self {
+            ac: dsp.ac,
+            ax_l: dsp.ax_l,
+            ax_h: dsp.ax_h,
+            sr: dsp.sr,
+            cr: dsp.cr,
+            ar: dsp.ar,
+            ix: dsp.ix,
+            wr: dsp.wr,
+            st: dsp.st,
+            prod_l: dsp.prod_l,
+            prod_m: dsp.prod_m,
+            prod_h: dsp.prod_h,
+            prod_m2: dsp.prod_m2,
+        }
+    }
+}
+
+#[inline(always)]
+fn fetch_decoded(dsp: &DspLle, pc: u16) -> DecodedInst {
+    if pc < 0x1000 {
+        dsp.iram_decoded[usize::from(pc)]
+    } else if (pc & 0xf000) == 0x8000 {
+        dsp.irom_decoded[usize::from(pc & 0x0fff)]
+    } else {
+        DecodedInst::NOP
+    }
+}
+
+/// Executes a single DSP instruction using the pre-decoded cache.
+#[inline(always)]
+pub fn step_one(dsp: &mut DspLle, dma: &mut dyn DmaMemory) {
+    if dsp.has_enabled_exception() {
+        dsp.check_exceptions();
+    }
+    dsp.step_counter = dsp.step_counter.wrapping_add(1);
+
+    let pc = dsp.pc;
+    let inst = fetch_decoded(dsp, pc);
+    dsp.pc = pc.wrapping_add(u16::from(inst.size));
+
+    if inst.ext != ExtOp::NopExt {
+        execute_ext(dsp, inst.ext, inst.opc, dma);
+        execute_main(dsp, inst.main, inst.opc, inst.imm, dma);
+        dsp.apply_writeback_log();
+    } else {
+        execute_main(dsp, inst.main, inst.opc, inst.imm, dma);
+    }
+
+    if dsp.st[3] != 0 && dsp.st[2] != 0 && dsp.pc.wrapping_sub(1) == dsp.st[2] {
+        dsp.handle_loop();
+    }
+}
+
+/// Runs `cycles` DSP cycles in a tight hoisted loop with exact-iteration O(1)
+/// fast-forwarding for fixed-point-verified pure polling loops.
+pub fn run_cycles(dsp: &mut DspLle, mut cycles: u64, dma: &mut dyn DmaMemory) {
+    while cycles > 0 && !dsp.is_halted() {
+        // Fast path 1: already parked in a fixed-point-verified pure idle wait loop.
+        if let Some((loop_pc, loop_len)) = dsp.verified_idle
+            && !dsp.has_enabled_exception()
+            && dsp.st[3] == 0
+            && dsp.pc == loop_pc
+        {
+            let len = u64::from(loop_len);
+            if cycles >= len {
+                let skip = (cycles / len) * len;
+                dsp.step_counter = dsp.step_counter.wrapping_add(skip);
+                cycles -= skip;
+                if cycles == 0 {
+                    break;
+                }
+            }
+        }
+
+        if dsp.has_enabled_exception() {
+            dsp.check_exceptions();
+        }
+
+        let pc = dsp.pc;
+        let inst = fetch_decoded(dsp, pc);
+
+        // Fast path 2: entering a statically-tagged pure cycle with enough cycles to verify.
+        let max_len = inst.wait_meta & WAIT_LEN_MASK;
+        if max_len != 0
+            && dsp.verified_idle.is_none()
+            && !dsp.has_enabled_exception()
+            && dsp.st[3] == 0
+            && cycles >= 2
+        {
+            let snap = RegSnap::capture(dsp);
+            let limit = cycles.min(u64::from(max_len));
+            let mut ran = 0u64;
+            let mut matched_len = 0u8;
+            while ran < limit && !dsp.is_halted() {
+                let cur_inst = fetch_decoded(dsp, dsp.pc);
+                if !cur_inst.is_pure(dsp.cr) {
+                    break;
+                }
+                step_one(dsp, dma);
+                ran += 1;
+                if dsp.has_enabled_exception() || dsp.st[3] != 0 {
+                    break;
+                }
+                if dsp.pc == pc && RegSnap::capture(dsp) == snap {
+                    matched_len = ran as u8;
+                    break;
+                }
+            }
+            cycles -= ran;
+            if matched_len != 0 {
+                dsp.verified_idle = Some((pc, matched_len));
+                let len_u64 = u64::from(matched_len);
+                if cycles >= len_u64 {
+                    let skip = (cycles / len_u64) * len_u64;
+                    dsp.step_counter = dsp.step_counter.wrapping_add(skip);
+                    cycles -= skip;
+                }
+            }
+            continue;
+        }
+
+        // Normal hot execution path (inlined single step).
+        dsp.step_counter = dsp.step_counter.wrapping_add(1);
+        dsp.pc = pc.wrapping_add(u16::from(inst.size));
+
+        if inst.ext != ExtOp::NopExt {
+            execute_ext(dsp, inst.ext, inst.opc, dma);
+            execute_main(dsp, inst.main, inst.opc, inst.imm, dma);
+            dsp.apply_writeback_log();
+        } else {
+            execute_main(dsp, inst.main, inst.opc, inst.imm, dma);
+        }
+
+        if dsp.st[3] != 0 && dsp.st[2] != 0 && dsp.pc.wrapping_sub(1) == dsp.st[2] {
+            dsp.handle_loop();
+        }
+
+        cycles -= 1;
+    }
+}
+
+#[inline(always)]
 const fn convert_long_acc(val: i64) -> i64 {
     (val << 24) >> 24
 }
 
-#[inline]
+#[inline(always)]
 const fn round_long_acc(val: i64) -> i64 {
     if (val & 0x1_0000) != 0 {
         val.wrapping_add(0x8000) & !0xffff
@@ -430,32 +804,32 @@ const fn round_long_acc(val: i64) -> i64 {
     }
 }
 
-#[inline]
+#[inline(always)]
 const fn is_carry_add(val: i64, result: i64) -> bool {
     (val as u64) > (result as u64)
 }
 
-#[inline]
+#[inline(always)]
 const fn is_carry_sub(val: i64, result: i64) -> bool {
     (val as u64) >= (result as u64)
 }
 
-#[inline]
+#[inline(always)]
 const fn is_overflow(val1: i64, val2: i64, res: i64) -> bool {
     ((val1 ^ res) & (val2 ^ res)) < 0
 }
 
-#[inline]
+#[inline(always)]
 const fn is_over_s32(acc: i64) -> bool {
     acc != (acc as i32) as i64
 }
 
-#[inline]
+#[inline(always)]
 const fn is_same_mem_area(a: u16, b: u16) -> bool {
     (a >> 10) == (b >> 10)
 }
 
-#[inline]
+#[inline(always)]
 const fn decode_7bit_shift(val: u16) -> i16 {
     if (val & 0x3f) == 0 {
         0
@@ -467,7 +841,7 @@ const fn decode_7bit_shift(val: u16) -> i16 {
 }
 
 impl DspLle {
-    #[inline]
+    #[inline(always)]
     pub(crate) fn handle_loop(&mut self) {
         let call_addr = self.st[0];
         let loop_addr = self.st[2];
@@ -483,25 +857,26 @@ impl DspLle {
         }
     }
 
-    #[inline]
-    fn write_to_backlog(&mut self, slot: usize, reg: usize, value: u16) {
+    #[inline(always)]
+    fn push_backlog(&mut self, reg: usize, value: u16) {
+        let slot = usize::from(self.wb_len);
         self.wb_val[slot] = value;
-        self.wb_idx[slot] = reg as i8;
+        self.wb_idx[slot] = reg as u8;
+        self.wb_len += 1;
     }
 
-    #[inline]
+    #[inline(always)]
     fn apply_writeback_log(&mut self) {
-        for i in 0..4 {
-            let reg = self.wb_idx[i];
-            if reg < 0 {
-                break;
-            }
-            self.op_write_reg(reg as usize, self.wb_val[i]);
-            self.wb_idx[i] = -1;
+        let len = usize::from(self.wb_len);
+        self.wb_len = 0;
+        for i in 0..len {
+            let reg = usize::from(self.wb_idx[i]);
+            let val = self.wb_val[i];
+            self.op_write_reg(reg, val);
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn check_condition(&self, cond: u16) -> bool {
         let carry = (self.sr & SR_CARRY) != 0;
         let overflow = (self.sr & SR_OVERFLOW) != 0;
@@ -533,7 +908,7 @@ impl DspLle {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn inc_ar(&self, reg: usize) -> u16 {
         let ar = u32::from(self.ar[reg]);
         let wr = u32::from(self.wr[reg]);
@@ -544,7 +919,7 @@ impl DspLle {
         nar as u16
     }
 
-    #[inline]
+    #[inline(always)]
     fn dec_ar(&self, reg: usize) -> u16 {
         let ar = u32::from(self.ar[reg]);
         let wr = u32::from(self.wr[reg]);
@@ -555,7 +930,7 @@ impl DspLle {
         nar as u16
     }
 
-    #[inline]
+    #[inline(always)]
     fn increase_ar(&self, reg: usize, ix: i16) -> u16 {
         let ar = u32::from(self.ar[reg]);
         let wr = u32::from(self.wr[reg]);
@@ -573,7 +948,7 @@ impl DspLle {
         nar as u16
     }
 
-    #[inline]
+    #[inline(always)]
     fn decrease_ar(&self, reg: usize, ix: i16) -> u16 {
         let ar = u32::from(self.ar[reg]);
         let wr = u32::from(self.wr[reg]);
@@ -591,60 +966,62 @@ impl DspLle {
         nar as u16
     }
 
-    #[inline]
+    #[inline(always)]
     fn update_sr16(&mut self, value: i16, carry: bool, overflow: bool, over_s32: bool) {
-        self.sr &= !SR_CMP_MASK;
+        let mut sr = self.sr & !SR_CMP_MASK;
         if carry {
-            self.sr |= SR_CARRY;
+            sr |= SR_CARRY;
         }
         if overflow {
-            self.sr |= SR_OVERFLOW | SR_OVERFLOW_STICKY;
+            sr |= SR_OVERFLOW | SR_OVERFLOW_STICKY;
         }
         if value == 0 {
-            self.sr |= SR_ARITH_ZERO;
+            sr |= SR_ARITH_ZERO;
         }
         if value < 0 {
-            self.sr |= SR_SIGN;
+            sr |= SR_SIGN;
         }
         if over_s32 {
-            self.sr |= SR_OVER_S32;
+            sr |= SR_OVER_S32;
         }
         let top2 = (value as u16) >> 14;
         if top2 == 0 || top2 == 3 {
-            self.sr |= SR_TOP2BITS;
+            sr |= SR_TOP2BITS;
         }
+        self.sr = sr;
     }
 
-    #[inline]
+    #[inline(always)]
     fn update_sr64(&mut self, value: i64, carry: bool, overflow: bool) {
-        self.sr &= !SR_CMP_MASK;
+        let mut sr = self.sr & !SR_CMP_MASK;
         if carry {
-            self.sr |= SR_CARRY;
+            sr |= SR_CARRY;
         }
         if overflow {
-            self.sr |= SR_OVERFLOW | SR_OVERFLOW_STICKY;
+            sr |= SR_OVERFLOW | SR_OVERFLOW_STICKY;
         }
         if value == 0 {
-            self.sr |= SR_ARITH_ZERO;
+            sr |= SR_ARITH_ZERO;
         }
         if value < 0 {
-            self.sr |= SR_SIGN;
+            sr |= SR_SIGN;
         }
         if is_over_s32(value) {
-            self.sr |= SR_OVER_S32;
+            sr |= SR_OVER_S32;
         }
         let top2 = (value as u64) & 0xc000_0000;
         if top2 == 0 || top2 == 0xc000_0000 {
-            self.sr |= SR_TOP2BITS;
+            sr |= SR_TOP2BITS;
         }
+        self.sr = sr;
     }
 
-    #[inline]
+    #[inline(always)]
     fn update_sr64_add(&mut self, val1: i64, val2: i64, result: i64) {
         self.update_sr64(result, is_carry_add(val1, result), is_overflow(val1, val2, result));
     }
 
-    #[inline]
+    #[inline(always)]
     fn update_sr64_sub(&mut self, val1: i64, val2: i64, result: i64) {
         self.update_sr64(
             result,
@@ -653,7 +1030,7 @@ impl DspLle {
         );
     }
 
-    #[inline]
+    #[inline(always)]
     fn update_sr_logic_zero(&mut self, value: bool) {
         if value {
             self.sr |= SR_LOGIC_ZERO;
@@ -662,7 +1039,7 @@ impl DspLle {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn multiply(&self, a: u16, b: u16, sign: u8) -> i64 {
         let mut prod: i64 = if sign == 1 && (self.sr & SR_MUL_UNSIGNED) != 0 {
             i64::from(u32::from(a).wrapping_mul(u32::from(b)))
@@ -677,7 +1054,7 @@ impl DspLle {
         prod
     }
 
-    #[inline]
+    #[inline(always)]
     fn multiply_mulx(&self, axh0: u8, axh1: u8, val1: u16, val2: u16) -> i64 {
         match (axh0, axh1) {
             (0, 0) => self.multiply(val1, val2, 1),
@@ -688,80 +1065,77 @@ impl DspLle {
     }
 }
 
+#[inline(always)]
 fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
     match op {
         ExtOp::NopExt => {}
         ExtOp::Dr => {
             let r = usize::from(opc & 0x3);
-            dsp.write_to_backlog(0, r, dsp.dec_ar(r));
+            let v = dsp.dec_ar(r);
+            dsp.push_backlog(r, v);
         }
         ExtOp::Ir => {
             let r = usize::from(opc & 0x3);
-            dsp.write_to_backlog(0, r, dsp.inc_ar(r));
+            let v = dsp.inc_ar(r);
+            dsp.push_backlog(r, v);
         }
         ExtOp::Nr => {
             let r = usize::from(opc & 0x3);
-            let ix = dsp.ix[r] as i16;
-            dsp.write_to_backlog(0, r, dsp.increase_ar(r, ix));
+            let v = dsp.increase_ar(r, dsp.ix[r] as i16);
+            dsp.push_backlog(r, v);
         }
         ExtOp::Mv => {
             let sreg = usize::from(opc & 0x3) + DSP_REG_ACL0;
             let dreg = usize::from((opc >> 2) & 0x3) + DSP_REG_AXL0;
             let val = dsp.op_read_reg(sreg);
-            dsp.write_to_backlog(0, dreg, val);
+            dsp.push_backlog(dreg, val);
         }
         ExtOp::S => {
             let dreg = usize::from(opc & 0x3);
             let sreg = usize::from((opc >> 3) & 0x3) + DSP_REG_ACL0;
             let val = dsp.op_read_reg(sreg);
             dsp.write_dmem(dsp.ar[dreg], val, dma);
-            dsp.write_to_backlog(0, dreg, dsp.inc_ar(dreg));
+            let next = dsp.inc_ar(dreg);
+            dsp.push_backlog(dreg, next);
         }
         ExtOp::Sn => {
             let dreg = usize::from(opc & 0x3);
             let sreg = usize::from((opc >> 3) & 0x3) + DSP_REG_ACL0;
             let val = dsp.op_read_reg(sreg);
             dsp.write_dmem(dsp.ar[dreg], val, dma);
-            let ix = dsp.ix[dreg] as i16;
-            dsp.write_to_backlog(0, dreg, dsp.increase_ar(dreg, ix));
+            let next = dsp.increase_ar(dreg, dsp.ix[dreg] as i16);
+            dsp.push_backlog(dreg, next);
         }
         ExtOp::L => {
             let sreg = usize::from(opc & 0x3);
             let dreg = usize::from((opc >> 3) & 0x7) + DSP_REG_AXL0;
             let val = dsp.read_dmem(dsp.ar[sreg], dma);
+            let next = dsp.inc_ar(sreg);
             if dreg >= DSP_REG_ACM0 && (dsp.sr & SR_40_MODE_BIT) != 0 {
                 let acc = dreg - DSP_REG_ACM0;
-                dsp.write_to_backlog(
-                    0,
-                    acc + DSP_REG_ACH0,
-                    if (val & 0x8000) != 0 { 0xffff } else { 0 },
-                );
-                dsp.write_to_backlog(1, dreg, val);
-                dsp.write_to_backlog(2, acc + DSP_REG_ACL0, 0);
-                dsp.write_to_backlog(3, sreg, dsp.inc_ar(sreg));
+                dsp.push_backlog(acc + DSP_REG_ACH0, if (val & 0x8000) != 0 { 0xffff } else { 0 });
+                dsp.push_backlog(dreg, val);
+                dsp.push_backlog(acc + DSP_REG_ACL0, 0);
+                dsp.push_backlog(sreg, next);
             } else {
-                dsp.write_to_backlog(0, dreg, val);
-                dsp.write_to_backlog(1, sreg, dsp.inc_ar(sreg));
+                dsp.push_backlog(dreg, val);
+                dsp.push_backlog(sreg, next);
             }
         }
         ExtOp::Ln => {
             let sreg = usize::from(opc & 0x3);
             let dreg = usize::from((opc >> 3) & 0x7) + DSP_REG_AXL0;
             let val = dsp.read_dmem(dsp.ar[sreg], dma);
-            let ix = dsp.ix[sreg] as i16;
+            let next = dsp.increase_ar(sreg, dsp.ix[sreg] as i16);
             if dreg >= DSP_REG_ACM0 && (dsp.sr & SR_40_MODE_BIT) != 0 {
                 let acc = dreg - DSP_REG_ACM0;
-                dsp.write_to_backlog(
-                    0,
-                    acc + DSP_REG_ACH0,
-                    if (val & 0x8000) != 0 { 0xffff } else { 0 },
-                );
-                dsp.write_to_backlog(1, dreg, val);
-                dsp.write_to_backlog(2, acc + DSP_REG_ACL0, 0);
-                dsp.write_to_backlog(3, sreg, dsp.increase_ar(sreg, ix));
+                dsp.push_backlog(acc + DSP_REG_ACH0, if (val & 0x8000) != 0 { 0xffff } else { 0 });
+                dsp.push_backlog(dreg, val);
+                dsp.push_backlog(acc + DSP_REG_ACL0, 0);
+                dsp.push_backlog(sreg, next);
             } else {
-                dsp.write_to_backlog(0, dreg, val);
-                dsp.write_to_backlog(1, sreg, dsp.increase_ar(sreg, ix));
+                dsp.push_backlog(dreg, val);
+                dsp.push_backlog(sreg, next);
             }
         }
         ExtOp::Ls | ExtOp::Lsn | ExtOp::Lsm | ExtOp::Lsnm => {
@@ -770,7 +1144,6 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             let sval = dsp.op_read_reg(sreg);
             dsp.write_dmem(dsp.ar[3], sval, dma);
             let lval = dsp.read_dmem(dsp.ar[0], dma);
-            dsp.write_to_backlog(0, dreg, lval);
             let next_ar3 = if matches!(op, ExtOp::Lsm | ExtOp::Lsnm) {
                 dsp.increase_ar(DSP_REG_AR3, dsp.ix[3] as i16)
             } else {
@@ -781,8 +1154,9 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             } else {
                 dsp.inc_ar(DSP_REG_AR0)
             };
-            dsp.write_to_backlog(1, DSP_REG_AR3, next_ar3);
-            dsp.write_to_backlog(2, DSP_REG_AR0, next_ar0);
+            dsp.push_backlog(dreg, lval);
+            dsp.push_backlog(DSP_REG_AR3, next_ar3);
+            dsp.push_backlog(DSP_REG_AR0, next_ar0);
         }
         ExtOp::Sl | ExtOp::Sln | ExtOp::Slm | ExtOp::Slnm => {
             let sreg = usize::from(opc & 0x1) + DSP_REG_ACM0;
@@ -790,7 +1164,6 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             let sval = dsp.op_read_reg(sreg);
             dsp.write_dmem(dsp.ar[0], sval, dma);
             let lval = dsp.read_dmem(dsp.ar[3], dma);
-            dsp.write_to_backlog(0, dreg, lval);
             let next_ar3 = if matches!(op, ExtOp::Slm | ExtOp::Slnm) {
                 dsp.increase_ar(DSP_REG_AR3, dsp.ix[3] as i16)
             } else {
@@ -801,8 +1174,9 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             } else {
                 dsp.inc_ar(DSP_REG_AR0)
             };
-            dsp.write_to_backlog(1, DSP_REG_AR3, next_ar3);
-            dsp.write_to_backlog(2, DSP_REG_AR0, next_ar0);
+            dsp.push_backlog(dreg, lval);
+            dsp.push_backlog(DSP_REG_AR3, next_ar3);
+            dsp.push_backlog(DSP_REG_AR0, next_ar0);
         }
         ExtOp::Ld | ExtOp::Ldn | ExtOp::Ldm | ExtOp::Ldnm => {
             let dreg = usize::from((opc >> 5) & 0x1);
@@ -814,8 +1188,6 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             } else {
                 dsp.read_dmem(dsp.ar[3], dma)
             };
-            dsp.write_to_backlog(0, (dreg << 1) + DSP_REG_AXL0, v0);
-            dsp.write_to_backlog(1, (rreg << 1) + DSP_REG_AXL1, v1);
             let next_s = if matches!(op, ExtOp::Ldn | ExtOp::Ldnm) {
                 dsp.increase_ar(sreg, dsp.ix[sreg] as i16)
             } else {
@@ -826,8 +1198,10 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             } else {
                 dsp.inc_ar(DSP_REG_AR3)
             };
-            dsp.write_to_backlog(2, sreg, next_s);
-            dsp.write_to_backlog(3, DSP_REG_AR3, next_3);
+            dsp.push_backlog((dreg << 1) + DSP_REG_AXL0, v0);
+            dsp.push_backlog((rreg << 1) + DSP_REG_AXL1, v1);
+            dsp.push_backlog(sreg, next_s);
+            dsp.push_backlog(DSP_REG_AR3, next_3);
         }
         ExtOp::Ldax | ExtOp::Ldaxn | ExtOp::Ldaxm | ExtOp::Ldaxnm => {
             let sreg = usize::from((opc >> 5) & 0x1);
@@ -838,8 +1212,6 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             } else {
                 dsp.read_dmem(dsp.ar[3], dma)
             };
-            dsp.write_to_backlog(0, rreg + DSP_REG_AXH0, v0);
-            dsp.write_to_backlog(1, rreg + DSP_REG_AXL0, v1);
             let next_s = if matches!(op, ExtOp::Ldaxn | ExtOp::Ldaxnm) {
                 dsp.increase_ar(sreg, dsp.ix[sreg] as i16)
             } else {
@@ -850,14 +1222,17 @@ fn execute_ext(dsp: &mut DspLle, op: ExtOp, opc: u16, dma: &mut dyn DmaMemory) {
             } else {
                 dsp.inc_ar(DSP_REG_AR3)
             };
-            dsp.write_to_backlog(2, sreg, next_s);
-            dsp.write_to_backlog(3, DSP_REG_AR3, next_3);
+            dsp.push_backlog(rreg + DSP_REG_AXH0, v0);
+            dsp.push_backlog(rreg + DSP_REG_AXL0, v1);
+            dsp.push_backlog(sreg, next_s);
+            dsp.push_backlog(DSP_REG_AR3, next_3);
         }
     }
 }
 
+#[inline(always)]
 #[allow(clippy::too_many_lines)]
-fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory) {
+fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, imm: u16, dma: &mut dyn DmaMemory) {
     match op {
         MainOp::Nop | MainOp::Nx => {}
         MainOp::Dar => {
@@ -895,10 +1270,9 @@ fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory)
             }
         }
         MainOp::Call => {
-            let dest = dsp.fetch_instruction();
             if dsp.check_condition(opc) {
                 dsp.store_stack(StackReg::Call, dsp.pc);
-                dsp.pc = dest;
+                dsp.pc = imm;
             }
         }
         MainOp::Ifcc => {
@@ -907,9 +1281,8 @@ fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory)
             }
         }
         MainOp::Jcc => {
-            let dest = dsp.fetch_instruction();
             if dsp.check_condition(opc) {
-                dsp.pc = dest;
+                dsp.pc = imm;
             }
         }
         MainOp::Jmprcc => {
@@ -993,22 +1366,19 @@ fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory)
         }
         MainOp::Lri => {
             let reg = usize::from(opc & 0x1f);
-            let imm = dsp.fetch_instruction();
             dsp.op_write_reg(reg, imm);
             dsp.conditional_extend_accum(reg);
         }
         MainOp::Lr => {
             let reg = usize::from(opc & 0x1f);
-            let addr = dsp.fetch_instruction();
-            let val = dsp.read_dmem(addr, dma);
+            let val = dsp.read_dmem(imm, dma);
             dsp.op_write_reg(reg, val);
             dsp.conditional_extend_accum(reg);
         }
         MainOp::Sr => {
             let reg = usize::from(opc & 0x1f);
-            let addr = dsp.fetch_instruction();
             let val = dsp.op_read_reg(reg);
-            dsp.write_dmem(addr, val, dma);
+            dsp.write_dmem(imm, val, dma);
         }
         MainOp::Mrr => {
             let sreg = usize::from(opc & 0x1f);
@@ -1019,55 +1389,51 @@ fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory)
         }
         MainOp::Si => {
             let addr = ((opc as u8) as i8) as u16;
-            let imm = dsp.fetch_instruction();
             dsp.write_dmem(addr, imm, dma);
         }
         MainOp::Addis => {
             let dreg = usize::from((opc >> 8) & 0x1);
             let acc = dsp.ac[dreg];
-            let imm = i64::from((opc as u8) as i8) << 16;
-            dsp.set_long_acc(dreg, acc.wrapping_add(imm));
+            let s = i64::from((opc as u8) as i8) << 16;
+            dsp.set_long_acc(dreg, acc.wrapping_add(s));
             let res = dsp.ac[dreg];
-            dsp.update_sr64_add(acc, imm, res);
+            dsp.update_sr64_add(acc, s, res);
         }
         MainOp::Cmpis => {
             let areg = usize::from((opc >> 8) & 0x1);
             let acc = dsp.ac[areg];
-            let imm = i64::from((opc as u8) as i8) << 16;
-            let res = convert_long_acc(acc.wrapping_sub(imm));
-            dsp.update_sr64_sub(acc, imm, res);
+            let s = i64::from((opc as u8) as i8) << 16;
+            let res = convert_long_acc(acc.wrapping_sub(s));
+            dsp.update_sr64_sub(acc, s, res);
         }
         MainOp::Lris => {
             let reg = usize::from((opc >> 8) & 0x7) + DSP_REG_AXL0;
-            let imm = ((opc as u8) as i8) as u16;
-            dsp.op_write_reg(reg, imm);
+            let val = ((opc as u8) as i8) as u16;
+            dsp.op_write_reg(reg, val);
             dsp.conditional_extend_accum(reg);
         }
         MainOp::Addi => {
             let areg = usize::from((opc >> 8) & 0x1);
             let acc = dsp.ac[areg];
-            let imm = i64::from(dsp.fetch_instruction() as i16) << 16;
-            dsp.set_long_acc(areg, acc.wrapping_add(imm));
+            let s = i64::from(imm as i16) << 16;
+            dsp.set_long_acc(areg, acc.wrapping_add(s));
             let res = dsp.ac[areg];
-            dsp.update_sr64_add(acc, imm, res);
+            dsp.update_sr64_add(acc, s, res);
         }
         MainOp::Xori => {
             let reg = usize::from((opc >> 8) & 0x1);
-            let imm = dsp.fetch_instruction();
             let m = dsp.ac_m(reg) ^ imm;
             dsp.set_ac_m(reg, m);
             dsp.update_sr16(m as i16, false, false, is_over_s32(dsp.ac[reg]));
         }
         MainOp::Andi => {
             let reg = usize::from((opc >> 8) & 0x1);
-            let imm = dsp.fetch_instruction();
             let m = dsp.ac_m(reg) & imm;
             dsp.set_ac_m(reg, m);
             dsp.update_sr16(m as i16, false, false, is_over_s32(dsp.ac[reg]));
         }
         MainOp::Ori => {
             let reg = usize::from((opc >> 8) & 0x1);
-            let imm = dsp.fetch_instruction();
             let m = dsp.ac_m(reg) | imm;
             dsp.set_ac_m(reg, m);
             dsp.update_sr16(m as i16, false, false, is_over_s32(dsp.ac[reg]));
@@ -1075,18 +1441,16 @@ fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory)
         MainOp::Cmpi => {
             let reg = usize::from((opc >> 8) & 0x1);
             let val = dsp.ac[reg];
-            let imm = i64::from(dsp.fetch_instruction() as i16) << 16;
-            let res = convert_long_acc(val.wrapping_sub(imm));
-            dsp.update_sr64_sub(val, imm, res);
+            let s = i64::from(imm as i16) << 16;
+            let res = convert_long_acc(val.wrapping_sub(s));
+            dsp.update_sr64_sub(val, s, res);
         }
         MainOp::Andf => {
             let reg = usize::from((opc >> 8) & 0x1);
-            let imm = dsp.fetch_instruction();
             dsp.update_sr_logic_zero((dsp.ac_m(reg) & imm) == 0);
         }
         MainOp::Andcf => {
             let reg = usize::from((opc >> 8) & 0x1);
-            let imm = dsp.fetch_instruction();
             dsp.update_sr_logic_zero((dsp.ac_m(reg) & imm) == imm);
         }
         MainOp::Ilrr | MainOp::Ilrrd | MainOp::Ilrri | MainOp::Ilrrn => {
@@ -1129,25 +1493,23 @@ fn execute_main(dsp: &mut DspLle, op: MainOp, opc: u16, dma: &mut dyn DmaMemory)
         MainOp::Bloop => {
             let reg = usize::from(opc & 0x1f);
             let cnt = dsp.op_read_reg(reg);
-            let loop_pc = dsp.fetch_instruction();
             if cnt != 0 {
                 dsp.store_stack(StackReg::Call, dsp.pc);
-                dsp.store_stack(StackReg::LoopAddress, loop_pc);
+                dsp.store_stack(StackReg::LoopAddress, imm);
                 dsp.store_stack(StackReg::LoopCounter, cnt);
             } else {
-                dsp.pc = loop_pc;
+                dsp.pc = imm;
                 dsp.skip_instruction();
             }
         }
         MainOp::Bloopi => {
             let cnt = opc & 0xff;
-            let loop_pc = dsp.fetch_instruction();
             if cnt != 0 {
                 dsp.store_stack(StackReg::Call, dsp.pc);
-                dsp.store_stack(StackReg::LoopAddress, loop_pc);
+                dsp.store_stack(StackReg::LoopAddress, imm);
                 dsp.store_stack(StackReg::LoopCounter, cnt);
             } else {
-                dsp.pc = loop_pc;
+                dsp.pc = imm;
                 dsp.skip_instruction();
             }
         }
