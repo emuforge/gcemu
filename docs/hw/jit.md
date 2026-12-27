@@ -1,11 +1,14 @@
 # Gekko Dynamic Recompiler (`gc-jit`)
 
-`gc-jit` is `gcemu`'s native `x86_64` (+ SSE2) and `AArch64` (+ NEON) dynamic recompiler for the
-Nintendo GameCube IBM Gekko (PowerPC 750CXe) CPU. It is built directly on `forge-jit-memory` for
-W^X / `MAP_JIT` executable code allocation across Linux, Android, macOS Apple Silicon, and Windows.
+`gc-jit` is `gcemu`'s native `x86_64` (+ SSE2 / FMA3 / MOVBE) and `AArch64` (+ NEON) dynamic
+recompiler for the Nintendo GameCube IBM Gekko (PowerPC 750CXe) CPU, modeled on Dolphin's
+`Jit64` lowering architecture. It is built directly on `forge-jit-memory` for W^X / `MAP_JIT`
+executable code allocation and 4 GiB Hardware Fastmem across Linux, Android, macOS Apple
+Silicon, and Windows.
 
-`gc-jit` is one of the named crates permitted to contain `unsafe` code (isolated to entering
-compiled blocks and patching branch links inside `forge_jit_memory::CodeMemory`), with
+`gc-jit` is one of the named crates permitted to contain `unsafe` code (entering compiled
+blocks, patching direct branch links and fastmem stubs inside `forge_jit_memory::CodeMemory`,
+and registering the async-signal-safe `FastmemGuard` fault callback), with
 `#[deny(unsafe_op_in_unsafe_fn)]` and `// SAFETY:` comments on every `unsafe` block.
 
 ## Ring-Partitioned Code Cache (`code_parts.rs`)
@@ -17,73 +20,99 @@ partitions of 2 MiB each** (16 MiB total, configurable via `GekkoJit::with_parti
   `uncompiled`).
 - When the active partition has fewer than `MAX_BLOCK_BYTES` (32 KiB) left, the allocator advances
   to the next partition. On wrap-around, only the oldest partition is reclaimed (`Dropped`): every
-  block inside it is removed from the dispatch table and all incoming direct jumps from surviving
-  partitions are unlinked back to their `uncompiled` stubs before new bytes are written.
+  block inside it is removed from the dispatch table, its per-partition fastmem fault slice is
+  cleared in O(1), and all incoming direct jumps from surviving partitions are unlinked back to
+  their `uncompiled` stubs before new bytes are written.
 - A wide tagged direct-mapped dispatch table (`262,144` x 16-byte `DispatchEntry` slots indexed by
-  `(pc >> 2) & 0x3FFFF`) accelerates indirect branches (`bclr`, `bcctr`) in O(1).
+  `(pc >> 2) & 0x3FFFF`) accelerates indirect branches (`bclr`, `bcctr`) and Rust-to-native entry
+  in O(1) (refilling the dispatch slot on `blocks` map hits).
 
-## Self-Modifying Code Coherency (`smc.rs`)
+## Hardware Fastmem & Self-Modifying Code Coherency (`smc.rs`, `lib.rs`)
 
-GameCube titles frequently load overlays, apploaders, and DOL segments into 24 MiB MEM1, and
-often place mutable globals on the same 4 KiB page as compiled code. `gc-jit` maintains a
-two-level SMC bitmap covering MEM1:
+On hosts where `Bus::fastmem_arena_base()` returns a 4 GiB `forge_jit_memory::FastmemArena`
+aliasing 24 MiB MEM1 at `0x0000_0000`, `0x8000_0000`, and `0xC000_0000` with 4 KiB host pages
+(Linux/macOS `x86_64`), supervisor BAT MEM1 blocks (`fast_mem1_mode == 2`) pin `R13` to the
+arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtime-detected
+`MOVBE` (falling back to `mov` + `bswap`):
 
-- **Level 1 (`code_pages[6145]`):** 1 byte per 4 KiB physical page, tested inline on the hot path
-  of every compiled MEM1 store in a single byte load.
-- **Level 2 (`word_bitmap`):** 1 bit per 32-bit physical instruction word (`98,304` x `u64`),
-  checked out-of-line whenever Level 1 hits a mixed code+data 4 KiB page. Stores targeting data
-  words resume natively with zero Rust exit; only genuine instruction-word overwrites exit with
-  `exit_reason::SMC`, invalidate the page, unlink incoming direct jumps, and step via `gc-cpu`.
-  DMA and `icbi` calls to `GekkoJit::invalidate_range(phys, len)` also consult `word_bitmap` to
-  skip data-only pages.
+- **Zero-Check Single-Instruction Loads:** Once a base GPR is proven to point into a high MEM1
+  BAT region (or loaded from a high constant), subsequent D-form loads (`lwz`, `lbz`, `lhz`,
+  `lha`, `lfs`, `lfd`) emit a single `[r13 + r_a + simm]` instruction with zero bounds checks
+  and zero `lea`.
+- **Per-Partition O(1) Fault Table & Backpatching:** Each ring partition maintains a strictly
+  monotonically sorted `Vec<FastmemFaultEntry>` (zero sorting ever required). On `SIGSEGV`
+  (MMIO, Write Gather Pipe `0xCC00_8000`, EFB, Locked L1, or `mprotect` ReadOnly MEM1 code
+  pages), the async-signal-safe `fastmem_fault_callback` locates the owning partition,
+  binary-searches its sorted fault slice, buffers up to 64 fault events per slice, and redirects
+  `RIP` directly to the block's out-of-line recovery stub. After native exit, non-MEM1 sites
+  (MMIO and WGP bursts) are backpatched in-place with a 5-byte `jmp rel32` to their stub on
+  first fault, and mixed-page MEM1 store sites are backpatched after 4 hits.
+- **Hardware `mprotect` + Two-Level SMC Bitmap:** Compiled MEM1 4 KiB pages are write-protected
+  across all arena aliases (`fastmem_protect_mem1_page`). Store faults on ReadOnly code pages
+  consult Level-2 `word_bitmap` (`98,304` x `u64`, 1 bit per 32-bit word): harmless data writes
+  on mixed code+data pages write directly through canonical RW `mem1_ptr` and resume natively,
+  while genuine instruction overwrites exit with `exit_reason::SMC`, invalidate and unprotect
+  the page, and step via `gc-cpu`.
+- **Software Fastmem Fallback:** On Windows, real mode (`MSR.DR == 0`), or non-arena buses,
+  `R13` holds `mem1_ptr` and compiled loads/stores use masked bounds checks plus the Level-1
+  `code_pages[6145]` / Level-2 `word_bitmap` inline SMC guard and out-of-line WGP staging.
 
-## Native Lowering and Block Chaining
+## Native Lowering, Register Cache, and Block Chaining
 
-### `x86_64` Backend (`x64.rs`, `backend_x64.rs`)
+### `x86_64` Backend (`analyze.rs`, `regcache.rs`, `x64.rs`, `backend_x64.rs`, `backend_x64_fp.rs`)
 
-- **ABI & Register Pinning:** Supports both System V AMD64 (`rdi`/`rsi`) and Win64 (`rcx`/`rdx`)
-  calling conventions. Pins `&mut JitContext` in `rbp`, `Gekko::gpr` in `r12`, `Bus::mem1` in
-  `r13`, live `cycles` in `r14`, and `limit` in `r15`, with O(1) direct-mapped `dispatch` entry
-  bypassing `HashMap` lookups on the hot loop.
+- **ABI & Dolphin-Style Register Pinning:** Supports both System V AMD64 (`rdi`/`rsi`) and Win64
+  (`rcx`/`rdx`, preserving callee-saved `Xmm6..=Xmm15`). Pins `&mut JitContext` in `rbp`,
+  `Gekko::gpr` in `r12`, `fastmem_ptr` in `r13`, and Dolphin-style `downcount` (`limit - cycles`)
+  in `r14` (turning every block exit into a single `sub r14, cycles; jle limit_lbl` and freeing
+  `r15` as an 8th allocatable GPR!). Caches `LR`, `CTR`, unpacked `cr_fields[0..8]`, and
+  `xer_so` directly inside `JitContext`'s `disp8` header to eliminate `spr_ptr` pointer chases.
+- **Basic-Block Liveness & Dolphin `RegCache` (`analyze.rs`, `regcache.rs`):**
+  - Single-pass O(N) forward+backward basic-block analysis computes per-instruction GPR/FPR
+    next-use distances (Belady furthest-next-use eviction), dead CR field masks, and deferred
+    `FPSCR.FPRF` overwrite opportunities.
+  - **`GprCache`:** Allocates 8 host GPRs (`rbx`, `rsi`, `rdi`, `r8`..`r11`, `r15`) with
+    compile-time 32-bit constant propagation (`GprLoc::Imm`), base-address and 4-byte alignment
+    tracking, atomic `prepare_faultable_write`/`commit_faultable_write` for faulting loads, and
+    EFLAGS-preserving `flush_all` + cold out-of-line `RegFlushSnapshot` flushes.
+  - **`FprCache`:** Allocates 12 host XMM registers (`xmm4..=xmm15`) holding full 128-bit
+    `{ps0, ps1}` pairs with single-precision `fpr_is_single` tracking (eliding redundant 25-bit
+    `frC` mantissa checks inside basic blocks) and batched single-pointer flushes.
+- **Compare-Branch Fusion, Dead-CR, & Deferred `FPRF`:**
+  - Fuses `cmp`/`cmpl`/`cmpi`/`cmpli`/`andi.`/`andis.` with an immediately following conditional
+    branch (`bc`/`bclr`/`bcctr`) directly off host EFLAGS (updating `cr_fields` and flushing
+    registers via EFLAGS-preserving `lea`/`cmov`/`mov`/`movupd`, or constant-folding both when
+    operands are known immediates).
+  - Elides dead `CR[0..7]` writes overwritten later in the same block before any read or slow
+    exit, and defers `FPSCR.FPRF` updates until the last FP writer (recovering exact `FPRF` in
+    cold slow-exit stubs if an intervening instruction exits early).
 - **Natively Lowered Instructions:**
   - Integer ALU (`addi`, `addis`, `addic[.]`, `subfic`, `mulli`, `add[.]`, `addc[.]`, `adde[.]`,
     `addze[.]`, `addme[.]`, `subf[.]`, `subfc[.]`, `subfe[.]`, `subfze[.]`, `subfme[.]`, `neg[.]`,
     `mullw[.]`, `mulhw[.]`, `mulhwu[.]`, `divw[.]`, `divwu[.]`, logical ops, `cntlzw[.]`,
     `extsb[.]`, `extsh[.]`, `slw[.]`, `srw[.]`, `sraw[.]`, `srawi[.]`, `cmp`, `cmpl`, `cmpi`,
-    `cmpli`).
-  - Rotates and masks (`rlwimi[.]`, `rlwinm[.]`, `rlwnm[.]`).
+    `cmpli`) and rotates/masks (`rlwimi[.]`, `rlwinm[.]`, `rlwnm[.]`).
   - Condition Register, MSR, cache, and fast SPRs (`crand`..`crxor`, `mcrf`, `mfcr`, `mtcrf`,
-    `mfmsr`, inline `mtmsr` fast path for `MSR.EE`/`MSR.RI` toggling when no interrupt is pending,
-    `mfspr`/`mtspr` for `LR`/`CTR`/`XER`/`SRR0`/`SRR1`/`SPRG0..3`/`GQR0..7`/`DAR`/`DSISR`,
-    `dcbst`/`dcbf`/`dcbi` no-ops, and inline `dcbz` MEM1 32-byte zeroing).
-  - Inline big-endian MEM1 loads and stores (`lbz*`, `lhz*`, `lha*`, `lwz*`, `stb*`, `sth*`,
-    `stw*`, `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*`, `stfd*`,
-    `stfiwx`, and full quantized `psq_l*`/`psq_lx*`/`psq_st*`/`psq_stx*` across all valid GQR
-    types `f32`/`u8`/`u16`/`i8`/`i16` and 6-bit signed scales) supporting real mode
-    (`MSR.DR == 0`) and arbitrary supervisor BAT splits covering 24 MiB MEM1 at `0x8000_0000` /
-    `0xC000_0000` (including retail GameCube OS's 16 MiB + 8 MiB `DBAT0..3` layout), with
-    out-of-line **inline 32-byte Write Gather Pipe (`0xCC00_8000`) staging** in `JitContext` for
-    `stb`/`sth`/`stw`/`stfs`/`stfd`/`psq_st` vertex bursts and clean interpreter fallback for
-    MMIO, EFB, Locked L1, and page-table misses.
-  - Inline SSE2 + runtime-detected VEX-128 FMA3 scalar FPU (`fadd`, `fsub`, `fmul`, `fdiv`,
-    `fadds`, `fsubs`, `fmuls`, `fdivs`, `fmadd`, `fmsub`, `fnmadd`, `fnmsub`, `fmadds`, `fmsubs`,
-    `fnmadds`, `fnmsubs`, exact 32-entry table `fres`/`frsqrte`, full rounding `frsp`, `fctiwz`
-    including `+/-0.0`, `fcmpu`, `fcmpo`, `fsel`, `fmr`, `fabs`, `fnabs`, `fneg`) and Paired
-    Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_div`, `ps_sum0`, `ps_sum1`, `ps_muls0`, `ps_muls1`,
-    `ps_madd`, `ps_msub`, `ps_nmadd`, `ps_nmsub`, `ps_madds0`, `ps_madds1`, exact 32-entry table
-    `ps_res`/`ps_rsqrte`, `ps_cmpu0/1`, `ps_cmpo0/1`, `ps_sel`, `ps_mr`, `ps_neg`, `ps_abs`,
-    `ps_nabs`, `ps_merge00/01/10/11`) with full `FPSCR.NI` support, exact `FPSCR.FPRF` updates,
-    and automatic fallback on NaN, Inf, subnormals, 2Sum halfway ties, or non-25-bit `frC`
-    operands.
+    `mfmsr`, inline `mtmsr` fast path for `MSR.EE`/`MSR.RI`, `mfspr` for `LR`/`CTR`/`XER`,
+    user perf aliases, and all static supervisor SPRs including `IBAT*`/`DBAT*`/`HID*`/`GQR*`/
+    `WPAR`/`IABR`, `mtspr` for `LR`/`CTR`/`XER`/`SRR*`/`SPRG*`/`GQR*`/`DAR`/`DSISR`, cache
+    no-ops, and inline `dcbz` 32-byte MEM1 zeroing).
+  - Inline big-endian MEM1 loads/stores (`lbz*`, `lhz*`, `lha*`, `lwz*`, `stb*`, `sth*`, `stw*`,
+    `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*`, `stfd*`,
+    `stfiwx`, and quantized `psq_l*`/`psq_lx*`/`psq_st*`/`psq_stx*` across all valid GQR types
+    `f32`/`u8`/`u16`/`i8`/`i16`) with inline 32-byte Write Gather Pipe (`0xCC00_8000`) staging.
+  - Vectorized SSE2 + runtime-detected VEX-128 FMA3 scalar FPU (`fadd[s]`, `fsub[s]`, `fmul[s]`,
+    `fdiv[s]`, `fmadd[s]`, `fmsub[s]`, `fnmadd[s]`, `fnmsub[s]`, exact 32-entry table
+    `fres`/`frsqrte`, `frsp`, `fctiwz`, `fcmpu`, `fcmpo` preserving `FPSCR.C`, `fsel`, `fmr`,
+    `fabs`, `fnabs`, `fneg`) and Paired Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_div`,
+    `ps_sum0/1`, `ps_muls0/1`, `ps_madd`, `ps_msub`, `ps_nmadd`, `ps_nmsub`, `ps_madds0/1`,
+    `ps_res`/`ps_rsqrte`, `ps_cmpu0/1`, `ps_cmpo0/1` preserving `FPSCR.C`, `ps_sel`, `ps_mr`,
+    `ps_neg`, `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) using 16-byte aligned `FP_CONSTS`
+    vector guards and branchless SSE2 flush-to-zero when `FPSCR.NI == 1`.
   - **2-Way Static Block Chaining, Page-Boundary Chaining, & O(1) Idle Wait-Loop Fast-Forwarding:**
-    `b`, `bc`, and blocks ending at a 4 KiB page boundary or `MAX_BLOCK_INSNS` emit 5-byte
-    patchable `jmp rel32` slots patched in-place once targets compile. Unconditional `b .` loops
-    and general 1..=8 instruction side-effect-free idempotent MEM1/register polling self-loops
-    (`(written_gprs & read_before_write_gprs) == 0`) advance `cycles` to `limit` in O(1) with
-    exact per-iteration cycle alignment.
-  - **Interpreter Fallback:** Rare/complex instructions (`lsw*`/`stsw*`, `rfi`, `sc`, non-float
-    quantized `psq_*`, `OE=1`, exceptions, and MMU updates) cleanly commit prior cycles and hand
-    off to `gc-cpu::Gekko::step`.
+    `b`, `bc`, and page-boundary/block-end exits emit 5-byte patchable `jmp rel32` slots patched
+    in-place once targets compile. Unconditional `b .` and general 1..=8 instruction idempotent
+    polling loops advance `downcount` to `0` in O(1) with exact cycle alignment.
 
 ### `AArch64` + NEON Backend (`a64.rs`, `backend_a64.rs`)
 

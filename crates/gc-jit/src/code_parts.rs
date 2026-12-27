@@ -30,6 +30,9 @@ struct Part {
 
 /// Metadata for a ring partition that has just been evicted to make room.
 pub struct Dropped {
+    /// Index of the evicted ring partition (`0..part_count`).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub part_index: usize,
     /// Host executable address range reclaimed by this eviction.
     code_range: Range<usize>,
     /// Blocks that lived in the evicted partition.
@@ -140,7 +143,7 @@ impl CodeParts {
         targets.dedup();
         let start = self.base() as usize;
         let code_range = (start + self.at)..(start + (self.now + 1) * self.part_len);
-        Some(Dropped { code_range, blocks, targets })
+        Some(Dropped { part_index: self.now, code_range, blocks, targets })
     }
 
     /// Copies a compiled block into the active ring partition at 16-byte alignment.
@@ -201,6 +204,25 @@ impl CodeParts {
         let part = &mut self.parts[self.now];
         part.blocks.push((key, code));
         part.targets.extend(targets);
+    }
+
+    /// Returns the index of the currently active ring partition (`0..part_count`).
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub const fn active_part(&self) -> usize {
+        self.now
+    }
+
+    /// Returns the host address range `[start, end)` owned by ring partition `idx`.
+    #[inline]
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn part_range(&self, idx: usize) -> Range<usize> {
+        let base = self.base() as usize;
+        let lo = if idx == 0 { self.kept } else { idx * self.part_len };
+        let hi = (idx + 1) * self.part_len;
+        (base + lo)..(base + hi)
     }
 
     /// Returns the number of configured ring partitions.

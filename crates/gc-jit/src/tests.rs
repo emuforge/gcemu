@@ -340,13 +340,14 @@ fn self_modifying_code_invalidates_compiled_block() {
 
 #[test]
 fn ring_partition_eviction_unlinks_cleanly_and_continues() {
-    // Tiny 2 x 64 KiB ring cache so compiling ~120 blocks forces multiple partition evictions.
+    // Tiny 2 x 64 KiB ring cache so compiling 500 blocks forces multiple partition evictions
+    // even with compact RegCache codegen.
     let mut jit = GekkoJit::with_partitions(2, 64 * 1024);
     let mut bus = JitTestBus::new(0x40000);
     let mut cpu = cpu_at(0x1000);
 
-    // Emit 200 distinct 32-instruction blocks chained sequentially, then loop back to block 0 once.
-    const NUM_BLOCKS: u32 = 200;
+    // Emit 500 distinct 32-instruction blocks chained sequentially, then loop back to block 0 once.
+    const NUM_BLOCKS: u32 = 500;
     const STRIDE: u32 = 128; // 32 instructions per block
     for b in 0..NUM_BLOCKS {
         let base = 0x1000 + b * STRIDE;
@@ -362,7 +363,7 @@ fn ring_partition_eviction_unlinks_cleanly_and_continues() {
         bus.write_code(base, &block);
     }
 
-    jit.run_checked(&mut cpu, &mut bus, 10_000)
+    jit.run_checked(&mut cpu, &mut bus, 25_000)
         .expect("ring partition eviction must stay 100% bit-exact");
     assert_eq!(cpu.gpr[3], NUM_BLOCKS * 31);
     assert!(jit.stats().parts_evicted >= 1, "expected at least one ring partition eviction");
@@ -478,9 +479,11 @@ fn multi_instruction_ram_poll_loop_fast_forwards_cycle_exact() {
     ];
     bus.write_code(0x1000, &code);
 
-    // Run 100,000 cycles: must fast-forward in O(1) and match interpreter cycle-for-cycle!
-    jit.run_checked(&mut cpu, &mut bus, 100_000).expect("poll loop must match cycle-exact");
+    // Run 99,999 cycles (exact multiple of 3-cycle poll body): must fast-forward in O(1)
+    // and match interpreter cycle-for-cycle at PC 0x1000!
+    jit.run_checked(&mut cpu, &mut bus, 99_999).expect("poll loop must match cycle-exact");
     assert_eq!(cpu.pc, 0x1000);
+    assert_eq!(cpu.cycles, 99_999);
     assert!(jit.stats().wait_skips >= 1, "expected O(1) wait skip on 3-inst RAM poll loop");
     assert!(jit.stats().entries <= 4, "expected O(1) entries, got {}", jit.stats().entries);
 }
@@ -889,4 +892,318 @@ fn differential_ps_sum_div_cmp_res_rsqrte_fres_frsqrte_frsp_fctiwz_zero_match_in
     assert_eq!(cpu.fpr[22].ps0, 0xFFF8_0001_0000_0000);
     assert_eq!(cpu.fpr[23].ps0, 0xFFF8_0001_0000_0000);
     assert_eq!(cpu.fpr[24].ps0, 0xFFF8_0000_0000_0000);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn hardware_fastmem_arena_loads_stores_mmio_wgp_mixed_page_and_smc_match_interpreter() {
+    use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
+
+    struct FastmemTestBus {
+        mem1: FastmemRegion,
+        ctrl: FastmemControl,
+        mmio_reg: u32,
+        wgp_bursts: Vec<[u8; 32]>,
+    }
+
+    impl FastmemTestBus {
+        fn new() -> Option<Self> {
+            let aliases = [
+                ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
+                ArenaAlias { guest_offset: 0x8000_0000, region_index: 0 },
+                ArenaAlias { guest_offset: 0xC000_0000, region_index: 0 },
+            ];
+            let arena = FastmemArena::new(&[gc_types::map::MEM1_SIZE], &aliases).ok()?;
+            let (ctrl, mut regions) = arena.into_parts();
+            let mem1 = regions.pop()?;
+            Some(Self { mem1, ctrl, mmio_reg: 0xCAFE_BABE, wgp_bursts: Vec::new() })
+        }
+
+        fn write_code(&mut self, phys: usize, words: &[u32]) {
+            for (i, &w) in words.iter().enumerate() {
+                let off = phys + i * 4;
+                self.mem1[off..off + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+
+    impl Clone for FastmemTestBus {
+        fn clone(&self) -> Self {
+            let mut copy = Self::new().expect("FastmemArena clone");
+            copy.mem1.copy_from_slice(&self.mem1);
+            copy.mmio_reg = self.mmio_reg;
+            copy.wgp_bursts = self.wgp_bursts.clone();
+            copy
+        }
+    }
+
+    impl Bus for FastmemTestBus {
+        fn read8(&mut self, addr: u32, _now: Cycle) -> (u8, Cost) {
+            if (addr as usize) < self.mem1.len() { (self.mem1[addr as usize], 0) } else { (0, 0) }
+        }
+        fn read16(&mut self, addr: u32, _now: Cycle) -> (u16, Cost) {
+            let a = addr as usize;
+            if a + 2 <= self.mem1.len() {
+                (u16::from_be_bytes([self.mem1[a], self.mem1[a + 1]]), 0)
+            } else {
+                (0, 0)
+            }
+        }
+        fn read32(&mut self, addr: u32, _now: Cycle) -> (u32, Cost) {
+            if addr == 0x0C00_3000 {
+                return (self.mmio_reg, 0);
+            }
+            let a = addr as usize;
+            if a + 4 <= self.mem1.len() {
+                (
+                    u32::from_be_bytes([
+                        self.mem1[a],
+                        self.mem1[a + 1],
+                        self.mem1[a + 2],
+                        self.mem1[a + 3],
+                    ]),
+                    0,
+                )
+            } else {
+                (0, 0)
+            }
+        }
+        fn write8(&mut self, addr: u32, value: u8, _now: Cycle) -> Cost {
+            if (addr as usize) < self.mem1.len() {
+                self.mem1[addr as usize] = value;
+            }
+            0
+        }
+        fn write16(&mut self, addr: u32, value: u16, _now: Cycle) -> Cost {
+            let a = addr as usize;
+            if a + 2 <= self.mem1.len() {
+                self.mem1[a..a + 2].copy_from_slice(&value.to_be_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, addr: u32, value: u32, _now: Cycle) -> Cost {
+            if addr == 0x0C00_3000 {
+                self.mmio_reg = value;
+                return 0;
+            }
+            let a = addr as usize;
+            if a + 4 <= self.mem1.len() {
+                self.mem1[a..a + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            0
+        }
+        fn read64(&mut self, addr: u32, now: Cycle) -> (u64, Cost) {
+            let (hi, c0) = self.read32(addr, now);
+            let (lo, c1) = self.read32(addr.wrapping_add(4), now);
+            ((u64::from(hi) << 32) | u64::from(lo), c0 + c1)
+        }
+        fn write64(&mut self, addr: u32, value: u64, now: Cycle) -> Cost {
+            self.write32(addr, (value >> 32) as u32, now)
+                + self.write32(addr.wrapping_add(4), value as u32, now)
+        }
+        fn external_irq_pending(&self) -> bool {
+            false
+        }
+        fn write_gather_pipe(&mut self, burst: &[u8; 32], _now: Cycle) {
+            self.wgp_bursts.push(*burst);
+        }
+        fn mem1(&self) -> &[u8] {
+            &self.mem1
+        }
+        fn mem1_mut(&mut self) -> &mut [u8] {
+            &mut self.mem1
+        }
+        fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+            Some(self.ctrl.arena_base())
+        }
+        fn fastmem_page_size(&self) -> usize {
+            self.ctrl.page_size()
+        }
+        fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+            let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
+            let _ = self.ctrl.protect_region_aliases(0, phys_page_4k * 4096, 4096, prot);
+        }
+    }
+
+    let Some(mut bus) = FastmemTestBus::new() else {
+        return; // Host does not support FastmemArena (e.g. Windows).
+    };
+    let mut jit = GekkoJit::new();
+    let mut cpu = cpu_at(0x8000_1000);
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    cpu.spr[spr::HID2] = hid2_bits::WPE | hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.spr[spr::WPAR] = 0x0C00_8000;
+    // Standard 24 MiB split DBATs (16 MiB + 8 MiB) + 0xCC00_0000 MMIO/WGP BAT.
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT2U] = 0x8100_00FE;
+    cpu.spr[spr::DBAT2L] = 0x0100_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.spr[spr::DBAT3U] = 0xC100_00FE;
+    cpu.spr[spr::DBAT3L] = 0x0100_002A;
+    cpu.spr[spr::HID4] = gc_cpu::regs::hid4_bits::SBE;
+    cpu.spr[spr::DBAT4U] = 0xCC00_001E;
+    cpu.spr[spr::DBAT4L] = 0x0C00_002A;
+    cpu.rebuild_bats();
+
+    // Pre-populate MEM1 data at 0x0000_4000 and uncached alias 0xC000_4000.
+    bus.mem1[0x4000..0x4004].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    bus.mem1[0x4004..0x4008].copy_from_slice(&3.5_f32.to_bits().to_be_bytes());
+    bus.mem1[0x4008..0x4010].copy_from_slice(&(-9.25_f64).to_bits().to_be_bytes());
+
+    cpu.gpr[3] = 0x8000_4000; // MEM1 cached base
+    cpu.gpr[4] = 0xC000_4000; // MEM1 uncached base
+    cpu.gpr[5] = 0xCC00_3000; // MMIO register (SIGSEGV -> slow + backpatch)
+    cpu.gpr[6] = 0xCC00_8000; // WGP (SIGSEGV -> inline WGP stub + backpatch)
+    cpu.gpr[7] = 0x8000_1800; // data word on SAME 4 KiB page as compiled code (mixed-page!)
+    cpu.gpr[8] = 0x8000_2000; // target block to overwrite via SMC!
+    cpu.gpr[9] = d_form(14, 20, 0, 77); // new instruction: `li r20, 77`
+
+    // Subroutine at 0x8000_2000 (initially `li r20, 11; blr`).
+    bus.write_code(0x2000, &[d_form(14, 20, 0, 11), x_form(19, 20, 0, 0, 16, false)]);
+
+    let code = [
+        // 1. Fastmem zero-check loads (including repeated base single-insn loads!)
+        d_form(32, 10, 3, 0), // lwz r10, 0(r3)
+        d_form(32, 11, 4, 0), // lwz r11, 0(r4)
+        d_form(48, 1, 3, 4),  // lfs f1, 4(r3)
+        d_form(50, 2, 3, 8),  // lfd f2, 8(r3)
+        // 2. Fastmem stores to MEM1
+        d_form(36, 10, 3, 0x10), // stw r10, 0x10(r3)
+        d_form(52, 1, 3, 0x14),  // stfs f1, 0x14(r3)
+        d_form(54, 2, 3, 0x18),  // stfd f2, 0x18(r3)
+        // 3. MMIO read + write (SIGSEGV -> slow fallback + backpatch!)
+        d_form(32, 12, 5, 0), // lwz r12, 0(r5)
+        d_form(36, 10, 5, 0), // stw r10, 0(r5)
+        // 4. Write Gather Pipe 32-byte burst (8 x stw -> SIGSEGV -> WGP stub + backpatch!)
+        d_form(36, 10, 6, 0),
+        d_form(36, 11, 6, 0),
+        d_form(36, 12, 6, 0),
+        d_form(36, 10, 6, 0),
+        d_form(36, 11, 6, 0),
+        d_form(36, 12, 6, 0),
+        d_form(36, 10, 6, 0),
+        d_form(36, 11, 6, 0),
+        // 5. Mixed-page store to data word on compiled code page 0x1000 (mprotect fault -> L2 miss -> RW mem1_ptr!)
+        d_form(36, 10, 7, 0), // stw r10, 0(r7)
+        d_form(32, 13, 7, 0), // lwz r13, 0(r7)
+        // 6. Call 0x8000_2000 (compiles and write-protects page 0x2000 -> r20 = 11),
+        //    then overwrite 0x8000_2000 with `li r20, 77` (true SMC!) and call again!
+        i_form(0x1000 - 19 * 4, false, true), // bl 0x8000_2000
+        d_form(14, 21, 20, 0),                // mr r21, r20 (captures 11)
+        d_form(36, 9, 8, 0),                  // stw r9, 0(r8) -> true SMC on page 0x2000!
+        i_form(0x1000 - 22 * 4, false, true), // bl 0x8000_2000 -> must execute `li r20, 77`!
+        i_form(0, false, false),              // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    jit.run_checked(&mut cpu, &mut bus, 300).expect(
+        "hardware FastmemArena loads/stores/MMIO/WGP/mixed-page/SMC must match bit-for-bit",
+    );
+    ref_cpu.run_slice(&mut ref_bus, 300);
+
+    assert_eq!(cpu.gpr[10], 0x1234_5678);
+    assert_eq!(cpu.gpr[11], 0x1234_5678);
+    assert_eq!(cpu.gpr[12], 0xCAFE_BABE);
+    assert_eq!(cpu.gpr[13], 0x1234_5678);
+    assert_eq!(cpu.gpr[21], 11);
+    assert_eq!(cpu.gpr[20], 77);
+    assert_eq!(bus.mmio_reg, ref_bus.mmio_reg);
+    assert_eq!(bus.wgp_bursts, ref_bus.wgp_bursts);
+    assert_eq!(bus.wgp_bursts.len(), 1);
+    assert_eq!(jit.stats().smc_hits, 1, "only true instruction overwrite should trigger SMC");
+}
+
+#[test]
+fn regcache_pressure_cr_fusion_dead_fprf_mfspr_and_ni_ftz_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    cpu.fpscr = gc_cpu::regs::fpscr_bits::NI | (1 << 16); // NI=1 and FPSCR.C=1!
+    cpu.xer = gc_cpu::regs::xer_bits::SO; // Verify fused cmp/andi. preserves XER.SO in CR!
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::WPAR] = 0x0C00_8001; // bit 0 must mask to 0 on mfspr WPAR!
+
+    // Seed 14 live GPRs (>8 host GPRs -> forces Belady spill/eviction across all 8 incl. R15)
+    // and 15 live FPRs (>12 host XMMs -> forces XMM spill/eviction across Xmm4..=Xmm15).
+    for (i, slot) in cpu.gpr.iter_mut().enumerate().take(15).skip(1) {
+        *slot = (i as u32) * 17 + 3;
+    }
+    for (i, slot) in cpu.fpr.iter_mut().enumerate().take(16).skip(1) {
+        slot.set_both_f32((i as f32) * 0.5, (i as f32) * -0.25);
+    }
+    // Single subnormal underflow test under FPSCR.NI=1: `-2^-126 - (-2^-127) = -2^-127` -> FTZ to -0.0 (sets FPSCR.C=1 via NZ=0x12)!
+    cpu.fpr[16].set_both_f32(-f32::MIN_POSITIVE, f32::MIN_POSITIVE);
+    cpu.fpr[17].set_both_f32(-f32::MIN_POSITIVE * 0.5, f32::MIN_POSITIVE * 0.5);
+
+    let mfspr = |rd: u32, spr_num: usize| -> u32 {
+        let lo = (spr_num as u32) & 0x1F;
+        let hi = ((spr_num as u32) >> 5) & 0x1F;
+        (31 << 26) | (rd << 21) | (lo << 16) | (hi << 11) | (339 << 1)
+    };
+
+    let code = [
+        // Heavy GPR pressure across 14 live regs + constant propagation + dead CR0
+        d_form(14, 15, 0, 100),             // li r15, 100
+        d_form(14, 16, 15, 23),             // addi r16, r15, 23 (=123 const)
+        x_form(31, 17, 1, 2, 266, true),    // add. r17, r1, r2 (dead CR0!)
+        x_form(31, 18, 3, 4, 266, false),   // add r18, r3, r4
+        x_form(31, 19, 5, 6, 266, false),   // add r19, r5, r6
+        x_form(31, 20, 7, 8, 266, false),   // add r20, r7, r8
+        x_form(31, 21, 9, 10, 266, false),  // add r21, r9, r10
+        x_form(31, 22, 11, 12, 266, false), // add r22, r11, r12
+        x_form(31, 23, 13, 14, 266, false), // add r23, r13, r14
+        x_form(31, 24, 17, 18, 266, false), // add r24, r17, r18
+        x_form(31, 25, 19, 20, 266, false), // add r25, r19, r20
+        x_form(31, 26, 21, 22, 266, false), // add r26, r21, r22
+        x_form(31, 27, 23, 16, 266, false), // add r27, r23, r16
+        // Static supervisor mfspr (IBAT0U, DBAT0U, WPAR)
+        mfspr(28, spr::IBAT0U),
+        mfspr(29, spr::DBAT0U),
+        mfspr(30, spr::WPAR),
+        // Heavy FPR pressure (>12 XMMs) + deferred FPRF + NI=1 branchless FTZ
+        a_form(4, 18, 1, 2, 0, 21, false), // ps_add f18, f1, f2 (FPRF deferred!)
+        a_form(4, 19, 3, 4, 0, 21, false), // ps_add f19, f3, f4
+        a_form(4, 20, 5, 6, 0, 21, false), // ps_add f20, f5, f6
+        a_form(4, 21, 7, 8, 0, 21, false), // ps_add f21, f7, f8
+        a_form(4, 22, 9, 10, 0, 21, false), // ps_add f22, f9, f10
+        a_form(4, 23, 11, 12, 0, 21, false), // ps_add f23, f11, f12
+        a_form(4, 24, 13, 14, 0, 21, false), // ps_add f24, f13, f14
+        a_form(4, 25, 15, 18, 0, 21, false), // ps_add f25, f15, f18
+        a_form(4, 26, 16, 17, 0, 20, false), // ps_sub f26, f16, f17 -> subnormal -> FTZ +/-0.0!
+        // FP compare must preserve FPSCR.C (bit 16) set above!
+        x_form(63, 12, 1, 2, 0, false), // fcmpu cr3, f1, f2
+        // Fused cmpw + blt (with XER.SO = 1 preserved in CR0!)
+        x_form(31, 0, 1, 2, 0, false), // cmpw cr0, r1, r2 (r1=20 < r2=37)
+        b_form(12, 0, 8, false, false), // blt +8 -> skips next insn!
+        d_form(14, 31, 0, 999),        // skipped
+        // Second block: fused andi. + bne
+        d_form(28, 15, 31, 0xFF),      // andi. r31, r15, 0xFF (100 != 0)
+        b_form(4, 2, 8, false, false), // bne +8 -> skips next insn!
+        d_form(14, 31, 0, 555),        // skipped
+        i_form(0, false, false),       // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    jit.run_checked(&mut cpu, &mut bus, 200)
+        .expect("regcache pressure, CR fusion, dead FPRF, mfspr, and NI=1 FTZ must match");
+    assert_eq!(
+        jit.stats().interp_steps,
+        0,
+        "all ops including NI=1 subnormal ps_sub and mfspr must run natively"
+    );
+    assert_eq!(cpu.gpr[28], 0x8000_01FE);
+    assert_eq!(cpu.gpr[30], 0x0C00_8000);
+    assert_eq!(cpu.gpr[31], 100);
+    assert_ne!(cpu.fpscr & (1 << 16), 0, "fcmpu must preserve FPSCR.C bit 16 set by NZ");
+    assert_eq!(cpu.fpr[26].ps0, 0x8000_0000_0000_0000, "NI=1 subnormal -2^-127 must FTZ to -0.0");
+    assert_eq!(cpu.fpr[26].ps1, 0x0000_0000_0000_0000, "NI=1 subnormal +2^-127 must FTZ to +0.0");
 }

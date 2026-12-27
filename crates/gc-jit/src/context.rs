@@ -238,6 +238,42 @@ pub static FRSQRTE_TABLE: [[i32; 2]; 32] = [
     [0x1bf_4000, -0x2e6],
 ];
 
+/// 16-byte aligned SSE2 floating-point constant table referenced by compiled
+/// `x86_64` code via [`JitContext::fp_consts_ptr`].
+#[repr(C, align(16))]
+#[allow(dead_code)]
+pub struct FpConsts {
+    /// `[0x7FFF_FFFF_FFFF_FFFF; 2]` (clears sign bits of both `f64` lanes).
+    pub abs_mask: [u64; 2],
+    /// `[0x8000_0000_0000_0000; 2]` (sign bits of both `f64` lanes).
+    pub sign_mask: [u64; 2],
+    /// `[f64::from(f32::MIN_POSITIVE).to_bits(); 2]` (`2^-126`, smallest normal `f32`).
+    pub min_norm_f32: [u64; 2],
+    /// `[0x47EF_FFFF_EFFF_FFFF; 2]` (largest `f64` strictly below `f32` overflow to Inf).
+    pub max_norm_f32: [u64; 2],
+    /// `[0x0010_0000_0000_0000; 2]` (`2^-1022`, smallest normal `f64`).
+    pub min_norm_f64: [u64; 2],
+    /// `[0x7FEF_FFFF_FFFF_FFFF; 2]` (`f64::MAX`, largest finite `f64`).
+    pub max_norm_f64: [u64; 2],
+    /// `[0x0000_0000_1FFF_FFFF; 2]` (low 29-bit mask for FMA single double-rounding check).
+    pub mask_29bit: [u64; 2],
+    /// `[0x0000_0000_1000_0000; 2]` (exact halfway 29-bit value for FMA single check).
+    pub half_29bit: [u64; 2],
+}
+
+/// Static 16-byte aligned [`FpConsts`] instance shared across all JIT blocks.
+#[allow(dead_code)]
+pub static FP_CONSTS: FpConsts = FpConsts {
+    abs_mask: [0x7FFF_FFFF_FFFF_FFFF; 2],
+    sign_mask: [0x8000_0000_0000_0000; 2],
+    min_norm_f32: [0x3810_0000_0000_0000; 2],
+    max_norm_f32: [0x47EF_FFFF_F000_0000; 2],
+    min_norm_f64: [0x0010_0000_0000_0000; 2],
+    max_norm_f64: [0x7FEF_FFFF_FFFF_FFFF; 2],
+    mask_29bit: [0x0000_0000_1FFF_FFFF; 2],
+    half_29bit: [0x0000_0000_1000_0000; 2],
+};
+
 /// Tagged direct-mapped dispatch table entry (`16` bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -283,6 +319,20 @@ pub struct JitContext {
     pub exit_trampoline: *const u8,
     /// Host pointer to the fast direct-mapped PC dispatch stub.
     pub dispatch_stub: *const u8,
+    /// Base pointer pinned in `R13` during native execution: 4 GiB hardware
+    /// fastmem arena base when active, or canonical `mem1_ptr` otherwise.
+    pub fastmem_ptr: *mut u8,
+    /// Unpacked per-field Condition Register bytes (`cr_fields[i] = CR[i] & 0xF`, `0..=7`)
+    /// for single-byte branchless `CR` writes and `test` reads on `x86_64`.
+    pub cr_fields: [u8; 8],
+    /// Cached `XER.SO` bit (`0` or `1`) for single-instruction `CR` update without flags clobber.
+    pub xer_so: u8,
+    /// Padding for 4-byte alignment.
+    pub _pad0: [u8; 3],
+    /// Cached `Gekko::spr[spr::LR]` directly inside `disp8` range (avoids `spr_ptr` chase).
+    pub lr: u32,
+    /// Cached `Gekko::spr[spr::CTR]` directly inside `disp8` range (avoids `spr_ptr` chase).
+    pub ctr: u32,
     /// Length of MEM1 backing RAM in bytes (up to 24 MiB).
     pub mem1_len: u32,
     /// Effective-to-physical MEM1 fast-path mode:
@@ -330,6 +380,8 @@ pub struct JitContext {
     pub fres_table_ptr: *const [i32; 2],
     /// Pointer to [`FRSQRTE_TABLE`] (32 x `[i32; 2]`).
     pub frsqrte_table_ptr: *const [i32; 2],
+    /// Pointer to 16-byte aligned [`FP_CONSTS`] SSE2 constant table.
+    pub fp_consts_ptr: *const FpConsts,
     /// Inline 64-byte Write Gather Pipe staging buffer (drained into `Gekko::wgp_write`).
     pub wgp_buf: [u8; 64],
 }
@@ -346,6 +398,12 @@ impl Default for JitContext {
             dispatch_ptr: core::ptr::null(),
             exit_trampoline: core::ptr::null(),
             dispatch_stub: core::ptr::null(),
+            fastmem_ptr: core::ptr::null_mut(),
+            cr_fields: [0; 8],
+            xer_so: 0,
+            _pad0: [0; 3],
+            lr: 0,
+            ctr: 0,
             mem1_len: 0,
             fast_mem1_mode: 0,
             cr: 0,
@@ -368,6 +426,7 @@ impl Default for JitContext {
             quant_table_ptr: QUANTIZE_TABLE.as_ptr(),
             fres_table_ptr: FRES_TABLE.as_ptr(),
             frsqrte_table_ptr: FRSQRTE_TABLE.as_ptr(),
+            fp_consts_ptr: &raw const FP_CONSTS,
             wgp_buf: [0; 64],
         }
     }

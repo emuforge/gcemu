@@ -55,19 +55,55 @@ impl Reg {
     }
 }
 
-/// 128-bit SSE2 XMM register (`0..=7`).
+/// 128-bit SSE2 XMM register (`0..=15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 #[allow(dead_code)]
 pub enum Xmm {
-    /// XMM0.
+    /// XMM0 (scratch).
     Xmm0 = 0,
-    /// XMM1.
+    /// XMM1 (scratch).
     Xmm1 = 1,
-    /// XMM2.
+    /// XMM2 (scratch).
     Xmm2 = 2,
-    /// XMM3.
+    /// XMM3 (scratch).
     Xmm3 = 3,
+    /// XMM4 (FPR cache).
+    Xmm4 = 4,
+    /// XMM5 (FPR cache).
+    Xmm5 = 5,
+    /// XMM6 (FPR cache; callee-saved on Win64).
+    Xmm6 = 6,
+    /// XMM7 (FPR cache; callee-saved on Win64).
+    Xmm7 = 7,
+    /// XMM8 (FPR cache; callee-saved on Win64).
+    Xmm8 = 8,
+    /// XMM9 (FPR cache; callee-saved on Win64).
+    Xmm9 = 9,
+    /// XMM10 (FPR cache; callee-saved on Win64).
+    Xmm10 = 10,
+    /// XMM11 (FPR cache; callee-saved on Win64).
+    Xmm11 = 11,
+    /// XMM12 (FPR cache; callee-saved on Win64).
+    Xmm12 = 12,
+    /// XMM13 (FPR cache; callee-saved on Win64).
+    Xmm13 = 13,
+    /// XMM14 (FPR cache; callee-saved on Win64).
+    Xmm14 = 14,
+    /// XMM15 (FPR cache; callee-saved on Win64).
+    Xmm15 = 15,
+}
+
+impl Xmm {
+    #[inline(always)]
+    const fn lo(self) -> u8 {
+        (self as u8) & 7
+    }
+
+    #[inline(always)]
+    const fn hi(self) -> u8 {
+        ((self as u8) >> 3) & 1
+    }
 }
 
 /// `x86_64` condition codes for `jcc`, `setcc`, and `cmovcc`.
@@ -177,6 +213,13 @@ impl Asm {
         self.labels[label.0] = Some(self.code.len());
     }
 
+    /// Returns the bound byte offset of `label`.
+    #[inline]
+    #[must_use]
+    pub fn label_offset(&self, label: Label) -> usize {
+        self.labels[label.0].expect("unbound x64 label")
+    }
+
     /// Encodes a 5-byte `jmp rel32` instruction jumping from `from` to `to`.
     ///
     /// Returns `None` if `to - (from + 5)` does not fit in an `i32`.
@@ -284,6 +327,17 @@ impl Asm {
         self.push(0xC3);
     }
 
+    pub fn nop(&mut self) {
+        self.push(0x90);
+    }
+
+    /// Pads with 1-byte `nop`s until `self.len() - start >= min_bytes`.
+    pub fn pad_to_min_bytes(&mut self, start: usize, min_bytes: usize) {
+        while self.code.len() - start < min_bytes {
+            self.push(0x90);
+        }
+    }
+
     pub fn jmp(&mut self, label: Label) {
         self.push(0xE9);
         let pos = self.code.len();
@@ -381,6 +435,99 @@ impl Asm {
         self.modrm_mem(src.lo(), base, disp);
     }
 
+    /// `mov byte ptr [base + disp], r8`
+    pub fn mov8_mr(&mut self, base: Reg, disp: i32, src: Reg) {
+        if (src as u8) >= 4 || base.hi() != 0 {
+            self.rex_force(0, src.hi(), 0, base.hi());
+        }
+        self.push(0x88);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
+    /// `mov byte ptr [base + disp], imm8`
+    pub fn mov8_mi(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.rex(0, 0, 0, base.hi());
+        self.push(0xC6);
+        self.modrm_mem(0, base, disp);
+        self.push(imm);
+    }
+
+    /// `movzx r32, byte ptr [base + disp]`
+    pub fn movzx8_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0xB6);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `test byte ptr [base + disp], imm8`
+    pub fn test8_mi(&mut self, base: Reg, disp: i32, imm: u8) {
+        self.rex(0, 0, 0, base.hi());
+        self.push(0xF6);
+        self.modrm_mem(0, base, disp);
+        self.push(imm);
+    }
+
+    /// `lea r32, [base + disp]` (zero-extends result to 64-bit; does not modify flags).
+    pub fn lea32_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x8D);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `lea r32, [base + idx + disp]` (zero-extends result to 64-bit; does not modify flags).
+    pub fn lea32_sib(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8D);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
+    /// `movbe r32, dword ptr [base + idx + disp]` (big-endian 32-bit load, zero-extends to 64-bit).
+    pub fn movbe32_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x38);
+        self.push(0xF0);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
+    /// `movbe r64, qword ptr [base + idx + disp]` (big-endian 64-bit load).
+    pub fn movbe64_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(1, dst.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x38);
+        self.push(0xF0);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
+    /// `movbe word ptr [base + idx + disp], r16` (big-endian 16-bit store; does not clobber `src`).
+    pub fn movbe16_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.push(0x66);
+        self.rex(0, src.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x38);
+        self.push(0xF1);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
+    }
+
+    /// `movbe dword ptr [base + idx + disp], r32` (big-endian 32-bit store; does not clobber `src`).
+    pub fn movbe32_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.rex(0, src.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x38);
+        self.push(0xF1);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
+    }
+
+    /// `movbe qword ptr [base + idx + disp], r64` (big-endian 64-bit store; does not clobber `src`).
+    pub fn movbe64_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.rex(1, src.hi(), idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x38);
+        self.push(0xF1);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
+    }
+
     /// `movzx r32, byte ptr [base + idx]`
     pub fn movzx8_rm_sib(&mut self, dst: Reg, base: Reg, idx: Reg) {
         self.rex(0, dst.hi(), idx.hi(), base.hi());
@@ -440,6 +587,13 @@ impl Asm {
         self.rex(1, dst.hi(), idx.hi(), base.hi());
         self.push(0x8B);
         self.modrm_sib(dst.lo(), base, idx, 0, 0);
+    }
+
+    /// `mov r64, qword ptr [base + idx + disp]`
+    pub fn mov64_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(1, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
     }
 
     /// `mov r64, qword ptr [base + idx * 8]`
@@ -611,6 +765,19 @@ impl Asm {
         self.rex(0, src.hi(), 0, dst.hi());
         self.push(0x29);
         self.modrm_rr(src.lo(), dst.lo());
+    }
+
+    pub fn sub32_ri(&mut self, dst: Reg, imm: i32) {
+        self.rex(0, 0, 0, dst.hi());
+        if (-128..=127).contains(&imm) {
+            self.push(0x83);
+            self.modrm_rr(5, dst.lo());
+            self.push(imm as i8 as u8);
+        } else {
+            self.push(0x81);
+            self.modrm_rr(5, dst.lo());
+            self.push_u32(imm as u32);
+        }
     }
 
     pub fn sub64_rr(&mut self, dst: Reg, src: Reg) {
@@ -952,324 +1119,491 @@ impl Asm {
 
     // --- SSE2 scalar & 2x64-bit Paired Singles instructions ---
 
-    pub fn movsd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+    pub fn movapd_rr(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x28);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    pub fn movsd_rr(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF2);
-        self.rex(0, 0, 0, base.hi());
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x10);
-        self.modrm_mem(dst as u8, base, disp);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    pub fn movsd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.push(0xF2);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x10);
+        self.modrm_mem(dst.lo(), base, disp);
     }
 
     pub fn movsd_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
         self.push(0xF2);
-        self.rex(0, 0, 0, base.hi());
+        self.rex(0, src.hi(), 0, base.hi());
         self.push(0x0F);
         self.push(0x11);
-        self.modrm_mem(src as u8, base, disp);
+        self.modrm_mem(src.lo(), base, disp);
     }
 
     pub fn movupd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
         self.push(0x66);
-        self.rex(0, 0, 0, base.hi());
+        self.rex(0, dst.hi(), 0, base.hi());
         self.push(0x0F);
         self.push(0x10);
-        self.modrm_mem(dst as u8, base, disp);
+        self.modrm_mem(dst.lo(), base, disp);
     }
 
     pub fn movupd_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
         self.push(0x66);
-        self.rex(0, 0, 0, base.hi());
+        self.rex(0, src.hi(), 0, base.hi());
         self.push(0x0F);
         self.push(0x11);
-        self.modrm_mem(src as u8, base, disp);
+        self.modrm_mem(src.lo(), base, disp);
+    }
+
+    pub fn movups_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x10);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    pub fn movups_mx(&mut self, base: Reg, disp: i32, src: Xmm) {
+        self.rex(0, src.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x11);
+        self.modrm_mem(src.lo(), base, disp);
     }
 
     /// `movupd [base + idx + disp], xmm`
     pub fn movupd_mx_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Xmm) {
         self.push(0x66);
-        self.rex(0, 0, idx.hi(), base.hi());
+        self.rex(0, src.hi(), idx.hi(), base.hi());
         self.push(0x0F);
         self.push(0x11);
-        self.modrm_sib(src as u8, base, idx, 0, disp);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
     }
 
     /// `cvttsd2si r32, xmm` (truncate f64 -> i32; returns `0x8000_0000` on overflow/NaN).
     pub fn cvttsd2si32(&mut self, dst: Reg, src: Xmm) {
         self.push(0xF2);
-        self.rex(0, dst.hi(), 0, 0);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x2C);
-        self.modrm_rr(dst.lo(), src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvtsi2sd xmm, r32` (convert i32 -> f64).
     pub fn cvtsi2sd32(&mut self, dst: Xmm, src: Reg) {
         self.push(0xF2);
-        self.rex(0, 0, 0, src.hi());
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x2A);
-        self.modrm_rr(dst as u8, src.lo());
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// VEX-128 FMA3: `vfmadd213pd dst, src1, src2` (`dst = dst * src1 + src2`).
     pub fn vfmadd213pd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
         self.push(0xC4);
-        self.push(0xE2);
+        self.push(((!dst.hi() & 1) << 7) | (1 << 6) | ((!src2.hi() & 1) << 5) | 0x02);
         self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
         self.push(0xA8);
-        self.modrm_rr(dst as u8, src2 as u8);
+        self.modrm_rr(dst.lo(), src2.lo());
     }
 
     /// VEX-128 FMA3: `vfmsub213pd dst, src1, src2` (`dst = dst * src1 - src2`).
     pub fn vfmsub213pd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
         self.push(0xC4);
-        self.push(0xE2);
+        self.push(((!dst.hi() & 1) << 7) | (1 << 6) | ((!src2.hi() & 1) << 5) | 0x02);
         self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
         self.push(0xAA);
-        self.modrm_rr(dst as u8, src2 as u8);
+        self.modrm_rr(dst.lo(), src2.lo());
     }
 
     /// VEX-128 FMA3: `vfmadd213sd dst, src1, src2` (`dst.ps0 = dst.ps0 * src1.ps0 + src2.ps0`).
     pub fn vfmadd213sd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
         self.push(0xC4);
-        self.push(0xE2);
+        self.push(((!dst.hi() & 1) << 7) | (1 << 6) | ((!src2.hi() & 1) << 5) | 0x02);
         self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
         self.push(0xA9);
-        self.modrm_rr(dst as u8, src2 as u8);
+        self.modrm_rr(dst.lo(), src2.lo());
     }
 
     /// VEX-128 FMA3: `vfmsub213sd dst, src1, src2` (`dst.ps0 = dst.ps0 * src1.ps0 - src2.ps0`).
     pub fn vfmsub213sd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
         self.push(0xC4);
-        self.push(0xE2);
+        self.push(((!dst.hi() & 1) << 7) | (1 << 6) | ((!src2.hi() & 1) << 5) | 0x02);
         self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
         self.push(0xAB);
-        self.modrm_rr(dst as u8, src2 as u8);
+        self.modrm_rr(dst.lo(), src2.lo());
     }
 
     /// `xorpd dst, src` (bitwise XOR of 2x64-bit lanes).
     pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x57);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
-    /// `pcmpeqq` / `movlhps dst, src` (`dst.hi = src.lo`, `dst.lo` unchanged).
+    /// `orpd dst, src` (bitwise OR of 2x64-bit lanes).
+    pub fn orpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x56);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `movlhps dst, src` (`dst.hi = src.lo`, `dst.lo` unchanged).
     pub fn movlhps(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x16);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `movhlps dst, src` (`dst.lo = src.hi`, `dst.hi` unchanged).
+    pub fn movhlps(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x12);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `unpcklpd dst, src` (`dst = [dst.lo, src.lo]`).
+    pub fn unpcklpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x14);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `unpckhpd dst, src` (`dst = [dst.hi, src.hi]`).
+    pub fn unpckhpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x15);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn addpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x58);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn subpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5C);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn mulpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x59);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn divpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5E);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `movss xmm, dword ptr [base + idx * 4]`
     pub fn movss_xm_sib_scale4(&mut self, dst: Xmm, base: Reg, idx: Reg) {
         self.push(0xF3);
-        self.rex(0, 0, idx.hi(), base.hi());
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
         self.push(0x0F);
         self.push(0x10);
-        self.modrm_sib(dst as u8, base, idx, 2, 0);
+        self.modrm_sib(dst.lo(), base, idx, 2, 0);
     }
 
     pub fn mulss(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF3);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x59);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn minss(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF3);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5D);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn maxss(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF3);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5F);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvtsi2ss xmm, r32` (convert signed i32 -> f32).
     pub fn cvtsi2ss32(&mut self, dst: Xmm, src: Reg) {
         self.push(0xF3);
-        self.rex(0, 0, 0, src.hi());
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x2A);
-        self.modrm_rr(dst as u8, src.lo());
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvttss2si r32, xmm` (truncate f32 -> i32).
     pub fn cvttss2si32(&mut self, dst: Reg, src: Xmm) {
         self.push(0xF3);
-        self.rex(0, dst.hi(), 0, 0);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x2C);
-        self.modrm_rr(dst.lo(), src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `ucomiss a, b` (sets PF=1 on NaN).
     pub fn ucomiss(&mut self, a: Xmm, b: Xmm) {
+        self.rex(0, a.hi(), 0, b.hi());
         self.push(0x0F);
         self.push(0x2E);
-        self.modrm_rr(a as u8, b as u8);
+        self.modrm_rr(a.lo(), b.lo());
     }
 
     /// `andpd dst, src` (bitwise AND of 2x64-bit lanes).
     pub fn andpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x54);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvtpd2ps dst, src` (round 2x f64 -> 2x f32).
     pub fn cvtpd2ps(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5A);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvtps2pd dst, src` (widen 2x f32 -> 2x f64).
     pub fn cvtps2pd(&mut self, dst: Xmm, src: Xmm) {
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5A);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `shufpd dst, src, imm8` (lane selection for `ps_merge*` / `ps_muls0/1`).
     pub fn shufpd(&mut self, dst: Xmm, src: Xmm, imm: u8) {
         self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0xC6);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
         self.push(imm);
     }
 
     pub fn addsd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF2);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x58);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn subsd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF2);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5C);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn mulsd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF2);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x59);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     pub fn divsd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF2);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5E);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvtss2sd dst, src` (widen scalar f32 -> f64).
     pub fn cvtss2sd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF3);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5A);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `cvtsd2ss dst, src` (round scalar f64 -> f32).
     pub fn cvtsd2ss(&mut self, dst: Xmm, src: Xmm) {
         self.push(0xF2);
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x5A);
-        self.modrm_rr(dst as u8, src as u8);
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `movd xmm, r32` (copy 32-bit GPR into low lane of XMM).
     pub fn movd_xr(&mut self, dst: Xmm, src: Reg) {
         self.push(0x66);
-        self.rex(0, 0, 0, src.hi());
+        self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x6E);
-        self.modrm_rr(dst as u8, src.lo());
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `movd r32, xmm` (copy low 32-bit lane of XMM into GPR).
     pub fn movd_rx(&mut self, dst: Reg, src: Xmm) {
         self.push(0x66);
-        self.rex(0, 0, 0, dst.hi());
+        self.rex(0, src.hi(), 0, dst.hi());
         self.push(0x0F);
         self.push(0x7E);
-        self.modrm_rr(src as u8, dst.lo());
+        self.modrm_rr(src.lo(), dst.lo());
     }
 
     /// `movq r64, xmm` (copy raw 64-bit IEEE-754 bits to GPR).
     pub fn movq_rx(&mut self, dst: Reg, src: Xmm) {
         self.push(0x66);
-        self.rex(1, 0, 0, dst.hi());
+        self.rex(1, src.hi(), 0, dst.hi());
         self.push(0x0F);
         self.push(0x7E);
-        self.modrm_rr(src as u8, dst.lo());
+        self.modrm_rr(src.lo(), dst.lo());
     }
 
     /// `movq xmm, r64` (copy raw 64-bit bits from GPR to XMM).
     pub fn movq_xr(&mut self, dst: Xmm, src: Reg) {
         self.push(0x66);
-        self.rex(1, 0, 0, src.hi());
+        self.rex(1, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x6E);
-        self.modrm_rr(dst as u8, src.lo());
+        self.modrm_rr(dst.lo(), src.lo());
     }
 
     /// `ucomisd a, b` (sets PF=1 on NaN, ZF/CF on comparison).
     pub fn ucomisd(&mut self, a: Xmm, b: Xmm) {
         self.push(0x66);
+        self.rex(0, a.hi(), 0, b.hi());
         self.push(0x0F);
         self.push(0x2E);
-        self.modrm_rr(a as u8, b as u8);
+        self.modrm_rr(a.lo(), b.lo());
     }
 
     /// `pxor dst, dst` (zero XMM register).
     pub fn pxor_self(&mut self, r: Xmm) {
         self.push(0x66);
+        self.rex(0, r.hi(), 0, r.hi());
         self.push(0x0F);
         self.push(0xEF);
-        self.modrm_rr(r as u8, r as u8);
+        self.modrm_rr(r.lo(), r.lo());
+    }
+
+    /// `andpd dst, xmmword ptr [base + disp]` (16-byte aligned memory operand).
+    pub fn andpd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x54);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `orpd dst, xmmword ptr [base + disp]` (16-byte aligned memory operand).
+    pub fn orpd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x56);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `xorpd dst, xmmword ptr [base + disp]` (16-byte aligned memory operand).
+    pub fn xorpd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x57);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `cmppd dst, xmmword ptr [base + disp], imm8` (1=LT ordered, 5=NLT ordered >=).
+    pub fn cmppd_xm(&mut self, dst: Xmm, base: Reg, disp: i32, imm: u8) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0xC2);
+        self.modrm_mem(dst.lo(), base, disp);
+        self.push(imm);
+    }
+
+    /// `cmpsd dst, qword ptr [base + disp], imm8` (1=LT ordered, 5=NLT ordered >=).
+    pub fn cmpsd_xm(&mut self, dst: Xmm, base: Reg, disp: i32, imm: u8) {
+        self.push(0xF2);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0xC2);
+        self.modrm_mem(dst.lo(), base, disp);
+        self.push(imm);
+    }
+
+    /// `movmskpd r32, xmm` (extract sign bits of 2x64-bit lanes into bits 0..1 of `dst`).
+    pub fn movmskpd(&mut self, dst: Reg, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x50);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `pcmpeqd dst, xmmword ptr [base + disp]` (4x32-bit equality mask).
+    pub fn pcmpeqd_xm(&mut self, dst: Xmm, base: Reg, disp: i32) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x0F);
+        self.push(0x76);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `movmskps r32, xmm` (extract sign bits of 4x32-bit lanes into bits 0..3 of `dst`).
+    pub fn movmskps(&mut self, dst: Reg, src: Xmm) {
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x50);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `test r64, r64` (sets SF/ZF/PF, clears OF/CF).
+    pub fn test64_rr(&mut self, a: Reg, b: Reg) {
+        self.rex(1, b.hi(), 0, a.hi());
+        self.push(0x85);
+        self.modrm_rr(b.lo(), a.lo());
     }
 }
