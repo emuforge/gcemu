@@ -19,12 +19,12 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use gc_gx::bp::{BpState, PixelFormat, reg};
+use gc_gx::bp::{BpState, CullMode, PixelFormat, reg};
 use gc_gx::cp::{CpState, RawGpuVertex};
 use gc_gx::events::{DrawPacket, EfbCopyRequest, GxEventSink, Primitive};
 use gc_gx::fifo::{GxFrontend, GxState};
 use gc_gx::pe::PeState;
-use gc_gx::texture::{XfbScratch, encode_efb_to_xfb};
+use gc_gx::texture::{XfbScratch, encode_efb_to_texture, encode_efb_to_xfb};
 use gc_gx::xf::XfState;
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
@@ -306,6 +306,10 @@ pub struct VulkanGxBackend {
     use_specialized: bool,
     used_shared_present: bool,
     snapshot_dirty: bool,
+    efb_gpu_color_dirty: bool,
+    efb_gpu_depth_dirty: bool,
+    force_efb_copy_to_ram: bool,
+    has_presented_xfb: bool,
 }
 
 impl std::fmt::Debug for VulkanGxBackend {
@@ -363,6 +367,10 @@ impl VulkanGxBackend {
             use_specialized: true,
             used_shared_present: false,
             snapshot_dirty: false,
+            efb_gpu_color_dirty: false,
+            efb_gpu_depth_dirty: false,
+            force_efb_copy_to_ram: false,
+            has_presented_xfb: false,
         })
     }
 
@@ -396,6 +404,14 @@ impl VulkanGxBackend {
         self.use_specialized = enable;
     }
 
+    /// Controls whether EFB-to-Texture copies always write back block-tiled pixels
+    /// into MEM1 (`true`) or use adaptive VRAM caching (`false`, default: syncs to
+    /// MEM1 for targets not yet bound as GPU-only textures, keeping recurring GPU
+    /// render targets stall-free).
+    pub fn set_efb_copy_to_ram(&mut self, enable: bool) {
+        self.force_efb_copy_to_ram = enable;
+    }
+
     /// Submits raw GX FIFO bytes with full MEM1 access for display lists, indexed
     /// vertices, textures, and EFB copies.
     pub fn submit_fifo_with_mem(&mut self, bytes: &[u8], mem1: &mut [u8]) {
@@ -417,6 +433,10 @@ impl VulkanGxBackend {
             use_specialized: self.use_specialized,
             used_shared_present: self.used_shared_present,
             snapshot_dirty: &mut self.snapshot_dirty,
+            efb_gpu_color_dirty: &mut self.efb_gpu_color_dirty,
+            efb_gpu_depth_dirty: &mut self.efb_gpu_depth_dirty,
+            force_efb_copy_to_ram: self.force_efb_copy_to_ram,
+            has_presented_xfb: &mut self.has_presented_xfb,
         };
         self.frontend.submit_fifo_to(bytes, mem1, &mut collector);
     }
@@ -442,6 +462,10 @@ impl VulkanGxBackend {
             use_specialized: self.use_specialized,
             used_shared_present: self.used_shared_present,
             snapshot_dirty: &mut self.snapshot_dirty,
+            efb_gpu_color_dirty: &mut self.efb_gpu_color_dirty,
+            efb_gpu_depth_dirty: &mut self.efb_gpu_depth_dirty,
+            force_efb_copy_to_ram: self.force_efb_copy_to_ram,
+            has_presented_xfb: &mut self.has_presented_xfb,
         };
         self.frontend.process_gp_fifo_to(mem1, &mut collector);
     }
@@ -473,6 +497,76 @@ impl VulkanGxBackend {
     /// Writes a 16-bit PE MMIO register (`0x0C00_1000`).
     pub fn write_pe_mmio16(&mut self, offset: u16, value: u16) {
         self.frontend.state.pe.write_mmio16(offset, value);
+    }
+
+    /// Synchronizes the GPU EFB color or depth plane into `frontend.state.pe` on demand.
+    fn sync_efb_plane_to_cpu(&mut self, is_depth: bool) {
+        let batch = self.take_active_batch();
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self
+            .cmd_tx
+            .send(GxCmd::SyncEfbRectToCpu {
+                batch,
+                src_left: 0,
+                src_top: 0,
+                src_width: EFB_WIDTH,
+                src_height: EFB_HEIGHT,
+                is_depth,
+                post_clear: None,
+                reply: tx,
+            })
+            .is_ok()
+            && let Ok(Ok(bytes)) = rx.recv()
+        {
+            let fmt = self.frontend.state.bp.pixel_format();
+            apply_efb_rect_to_pe(
+                &mut self.frontend.state.pe,
+                0,
+                0,
+                EFB_WIDTH,
+                EFB_HEIGHT,
+                is_depth,
+                fmt,
+                &bytes,
+            );
+            if is_depth {
+                self.efb_gpu_depth_dirty = false;
+            } else {
+                self.efb_gpu_color_dirty = false;
+            }
+        }
+    }
+
+    /// Performs a 32-bit EFB CPU peek (`0x0800_0000` / `0xC800_0000` color or
+    /// `0x0840_0000` / `0xC840_0000` Z24 depth), syncing from Vulkan VRAM on demand
+    /// only when the requested EFB plane has dirty GPU draws or clears.
+    #[must_use]
+    pub fn read_efb32(&mut self, addr: u32) -> u32 {
+        let is_depth = (addr & 0x0040_0000) != 0;
+        if is_depth {
+            if self.efb_gpu_depth_dirty {
+                self.sync_efb_plane_to_cpu(true);
+            }
+        } else if self.efb_gpu_color_dirty {
+            self.sync_efb_plane_to_cpu(false);
+        }
+        let state = &self.frontend.state;
+        state.pe.read_efb32(addr, &state.bp)
+    }
+
+    /// Performs a 32-bit EFB CPU poke (`0x0800_0000` / `0xC800_0000`), syncing any
+    /// dirty GPU plane first so subsequent peeks see both prior GPU draws and the poke.
+    pub fn write_efb32(&mut self, addr: u32, value: u32) {
+        let is_depth = (addr & 0x0040_0000) != 0;
+        if is_depth {
+            if self.efb_gpu_depth_dirty {
+                self.sync_efb_plane_to_cpu(true);
+            }
+        } else if self.efb_gpu_color_dirty {
+            self.sync_efb_plane_to_cpu(false);
+        }
+        let state = &mut self.frontend.state;
+        state.pe.write_efb32(addr, value, &state.bp);
     }
 
     /// Reads active PI interrupt flags (`CP`, `PE_TOKEN`, `PE_FINISH`).
@@ -638,6 +732,9 @@ impl GxBackend for VulkanGxBackend {
         self.xf_cache.reset_all();
         self.used_shared_present = false;
         self.snapshot_dirty = false;
+        self.efb_gpu_color_dirty = false;
+        self.efb_gpu_depth_dirty = false;
+        self.has_presented_xfb = false;
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
             let _ = rx.recv();
@@ -669,6 +766,10 @@ struct VkBatchCollector<'a> {
     use_specialized: bool,
     used_shared_present: bool,
     snapshot_dirty: &'a mut bool,
+    efb_gpu_color_dirty: &'a mut bool,
+    efb_gpu_depth_dirty: &'a mut bool,
+    force_efb_copy_to_ram: bool,
+    has_presented_xfb: &'a mut bool,
 }
 
 impl VkBatchCollector<'_> {
@@ -841,7 +942,7 @@ impl GxEventSink for VkBatchCollector<'_> {
         cp: &CpState,
         xf: &XfState,
         bp: &BpState,
-        _pe: &mut PeState,
+        pe: &mut PeState,
         mem1: &[u8],
     ) {
         if num_verts == 0 {
@@ -876,6 +977,20 @@ impl GxEventSink for VkBatchCollector<'_> {
             &mut self.batch.indices,
         );
         let index_count = (self.batch.indices.len() as u32) - first_index;
+        if index_count > 0 {
+            *self.efb_gpu_color_dirty = true;
+            *self.efb_gpu_depth_dirty = true;
+            if pe.bbox_active {
+                update_vulkan_bbox(
+                    primitive,
+                    &self.batch.vertices,
+                    &self.batch.indices[first_index as usize..(first_index + index_count) as usize],
+                    xf,
+                    bp,
+                    pe,
+                );
+            }
+        }
         self.finish_draw(primitive, first_index, index_count, xf, bp, mem1);
     }
 
@@ -885,7 +1000,7 @@ impl GxEventSink for VkBatchCollector<'_> {
         _cp: &CpState,
         xf: &XfState,
         bp: &BpState,
-        _pe: &mut PeState,
+        pe: &mut PeState,
         mem1: &[u8],
     ) {
         let n = packet.vertices.len();
@@ -915,6 +1030,20 @@ impl GxEventSink for VkBatchCollector<'_> {
             &mut self.batch.indices,
         );
         let index_count = (self.batch.indices.len() as u32) - first_index;
+        if index_count > 0 {
+            *self.efb_gpu_color_dirty = true;
+            *self.efb_gpu_depth_dirty = true;
+            if pe.bbox_active {
+                update_vulkan_bbox(
+                    packet.primitive,
+                    &self.batch.vertices,
+                    &self.batch.indices[first_index as usize..(first_index + index_count) as usize],
+                    xf,
+                    bp,
+                    pe,
+                );
+            }
+        }
         self.finish_draw(packet.primitive, first_index, index_count, xf, bp, mem1);
     }
 
@@ -925,9 +1054,11 @@ impl GxEventSink for VkBatchCollector<'_> {
         pe: &mut PeState,
         mem1: &mut [u8],
     ) {
-        // GPU-resident EFB-to-Texture (`copy_to_xfb == false`): stays strictly in GPU VRAM
-        // on the active command buffer with exact alpha/depth/format conversion, ZERO PCIe
-        // readback, ZERO fence wait, and NEVER clobbers `last_rgba` or `odd_field`.
+        // GPU-resident EFB-to-Texture (`copy_to_xfb == false`): always updates the VRAM
+        // render-target cache for upscaled GPU sampling. Adaptively writes exact block-tiled
+        // pixels to MEM1 for targets not yet observed as GPU-only textures (or when
+        // `force_efb_copy_to_ram` is enabled), keeping recurring multi-copy/frame GPU targets
+        // 100% stall-free while preserving exact CPU-visible MEM1 readback parity.
         if !req.copy_to_xfb {
             self.last_draw_state.valid = false;
             if self.batch.efb_copy_count >= MAX_SLOT_EFB_COPIES {
@@ -936,6 +1067,10 @@ impl GxEventSink for VkBatchCollector<'_> {
             let dst_w = if req.half_scale { req.src_width.div_ceil(2) } else { req.src_width };
             let dst_h = if req.half_scale { req.src_height.div_ceil(2) } else { req.src_height };
             let copy_bytes = req.dest_stride.saturating_mul(u32::from(dst_h)).max(32);
+            let needs_ram_sync = !mem1.is_empty()
+                && (self.force_efb_copy_to_ram
+                    || (!*self.has_presented_xfb
+                        && !self.tex_cache.is_gpu_sampled_efb(req.dest_addr)));
             let efb_key = self.tex_cache.register_efb_copy(
                 req.dest_addr,
                 dst_w.max(1),
@@ -957,13 +1092,78 @@ impl GxEventSink for VkBatchCollector<'_> {
                 efb_has_alpha: bp.pixel_format() == PixelFormat::Rgba6Z24,
             }));
             self.batch.efb_copy_count += 1;
+
+            if needs_ram_sync {
+                let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
+                self.xf_cache.invalidate_batch();
+                let replacement =
+                    self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
+                let batch = std::mem::replace(self.batch, replacement);
+                let (tx, rx) = mpsc::sync_channel(1);
+                if self
+                    .cmd_tx
+                    .send(GxCmd::SyncEfbRectToCpu {
+                        batch,
+                        src_left: req.src_left,
+                        src_top: req.src_top,
+                        src_width: req.src_width,
+                        src_height: req.src_height,
+                        is_depth: req.is_depth,
+                        post_clear,
+                        reply: tx,
+                    })
+                    .is_ok()
+                    && let Ok(Ok(bytes)) = rx.recv()
+                {
+                    let fmt = bp.pixel_format();
+                    apply_efb_rect_to_pe(
+                        pe,
+                        req.src_left,
+                        req.src_top,
+                        req.src_width,
+                        req.src_height,
+                        req.is_depth,
+                        fmt,
+                        &bytes,
+                    );
+                    encode_efb_to_texture(
+                        pe,
+                        bp,
+                        mem1,
+                        req.dest_addr,
+                        req.dest_stride,
+                        req.src_left,
+                        req.src_top,
+                        req.src_width,
+                        req.src_height,
+                        req.format,
+                        req.half_scale,
+                        req.intensity_yuv,
+                        req.is_depth,
+                    );
+                    self.tex_cache.update_efb_sentinel(req.dest_addr, mem1);
+                }
+                if req.clear {
+                    *self.efb_gpu_color_dirty = true;
+                    *self.efb_gpu_depth_dirty = true;
+                }
+                return;
+            }
+
             if req.clear {
                 self.batch.ops.push(GxBatchOp::Clear(build_clear_cmd(req, bp)));
+                *self.efb_gpu_color_dirty = true;
+                *self.efb_gpu_depth_dirty = true;
             }
             return;
         }
 
         // EFB-to-XFB presentation copy (`copy_to_xfb == true`).
+        *self.has_presented_xfb = true;
+        if req.clear {
+            *self.efb_gpu_color_dirty = true;
+            *self.efb_gpu_depth_dirty = true;
+        }
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
         let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
@@ -1083,6 +1283,262 @@ impl GxEventSink for VkBatchCollector<'_> {
         // Bump epoch (O(1)) without evicting cached GPU textures: next bind verifies
         // fast 64-bit content hash and re-uploads ONLY if source bytes actually changed.
         self.tex_cache.bump_epoch();
+    }
+}
+
+/// Copies a 1x GPU-synced EFB color (`RGBA8`) or depth (`D32_SFLOAT` -> 24-bit integer Z)
+/// rectangle into [`PeState`] for on-demand CPU EFB peeks or MEM1 EFB-to-Texture encoding.
+#[allow(clippy::too_many_arguments)]
+fn apply_efb_rect_to_pe(
+    pe: &mut PeState,
+    src_left: u16,
+    src_top: u16,
+    src_width: u16,
+    src_height: u16,
+    is_depth: bool,
+    fmt: PixelFormat,
+    bytes: &[u8],
+) {
+    let w = usize::from(src_width.clamp(1, EFB_WIDTH));
+    let h = usize::from(src_height.clamp(1, EFB_HEIGHT));
+    for dy in 0..h {
+        let y = src_top.saturating_add(dy as u16);
+        if y >= EFB_HEIGHT {
+            break;
+        }
+        for dx in 0..w {
+            let x = src_left.saturating_add(dx as u16);
+            if x >= EFB_WIDTH {
+                break;
+            }
+            let off = (dy * w + dx) * 4;
+            if off + 4 > bytes.len() {
+                return;
+            }
+            if is_depth {
+                let d = f32::from_le_bytes([
+                    bytes[off],
+                    bytes[off + 1],
+                    bytes[off + 2],
+                    bytes[off + 3],
+                ]);
+                let z24 = (d.clamp(0.0, 1.0) * 16_777_215.0).round() as u32;
+                pe.set_depth(x, y, z24.min(0x00FF_FFFF), fmt);
+            } else {
+                pe.write_color_rgba(
+                    x,
+                    y,
+                    [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]],
+                    fmt,
+                    true,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+/// Projects a single [`RawGpuVertex`] into Flipper clip space `[x, y, z, w]` (including
+/// line/point corner expansion) for CPU-side `PE_BBOX` tracking when `pe.bbox_active` is set.
+#[inline]
+fn raw_vertex_clip_pos(v: &RawGpuVertex, xf: &XfState, bp: &BpState) -> [f32; 4] {
+    let p_base = ((v.mtx_a & 0x3F) as usize * 4).min(244);
+    let pm = &xf.pos_matrices[p_base..p_base + 12];
+    let [px, py, pz] = v.pos;
+    let mv_x = pm[0] * px + pm[1] * py + pm[2] * pz + pm[3];
+    let mv_y = pm[4] * px + pm[5] * py + pm[6] * pz + pm[7];
+    let mv_z = pm[8] * px + pm[9] * py + pm[10] * pz + pm[11];
+
+    let pr = &xf.projection.raw;
+    let (mut cx, mut cy, cz, cw) = if xf.projection.ortho {
+        (pr[0] * mv_x + pr[1], pr[2] * mv_y + pr[3], pr[4] * mv_z + pr[5], 1.0f32)
+    } else {
+        (pr[0] * mv_x + pr[1] * mv_z, pr[2] * mv_y + pr[3] * mv_z, pr[4] * mv_z + pr[5], -mv_z)
+    };
+
+    let corner = (v.mtx_b >> 24) & 7;
+    if corner != 0 {
+        let lp = bp.regs[reg::LINE_PT_WIDTH as usize];
+        let line_half = ((lp & 0xFF).max(6) as f32) / (12.0 * 320.0);
+        let pt_rx = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 320.0);
+        let pt_ry = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 240.0);
+        let y_sign = if xf.viewport.ht < 0.0 { -1.0f32 } else { 1.0f32 };
+        let (ox, oy) = match corner {
+            1 => (0.0, line_half * y_sign),
+            2 => (-pt_rx, -pt_ry * y_sign),
+            3 => (pt_rx, -pt_ry * y_sign),
+            4 => (pt_rx, pt_ry * y_sign),
+            5 => (-pt_rx, pt_ry * y_sign),
+            _ => (0.0, 0.0),
+        };
+        cx += ox * cw;
+        cy += oy * cw;
+    }
+
+    [cx, cy, cz, cw]
+}
+
+/// Updates Flipper `PE_BBOX` `[left, right, top, bottom]` for a draw submitted while
+/// `pe.bbox_active` is enabled (zero cost on draws when `bbox_active == false`).
+#[cold]
+#[inline(never)]
+fn update_vulkan_bbox(
+    primitive: Primitive,
+    vertices: &[GpuVertex],
+    indices: &[u32],
+    xf: &XfState,
+    bp: &BpState,
+    pe: &mut PeState,
+) {
+    let prim_is_pt_line =
+        matches!(primitive, Primitive::Lines | Primitive::LineStrip | Primitive::Points);
+    let cull = if prim_is_pt_line { CullMode::None } else { bp.cull_mode() };
+    if cull == CullMode::All {
+        return;
+    }
+    let alpha_cmp = bp.regs[reg::ALPHA_COMPARE as usize];
+    let comp0 = (alpha_cmp >> 16) & 7;
+    let comp1 = (alpha_cmp >> 19) & 7;
+    let logic = (alpha_cmp >> 22) & 3;
+    if (logic == 0 && (comp0 == 0 || comp1 == 0)) || (logic == 1 && comp0 == 0 && comp1 == 0) {
+        return;
+    }
+
+    let (x_off, y_off) = bp.scissor_offset();
+    let (raw_l, raw_t, raw_r, raw_b) = bp.scissor_rect();
+    let sc_l = raw_l.clamp(0, i32::from(EFB_WIDTH) - 1);
+    let sc_t = raw_t.clamp(0, i32::from(EFB_HEIGHT) - 1);
+    let sc_r = raw_r.clamp(0, i32::from(EFB_WIDTH) - 1);
+    let sc_b = raw_b.clamp(0, i32::from(EFB_HEIGHT) - 1);
+    if sc_l > sc_r || sc_t > sc_b {
+        return;
+    }
+
+    let vp = &xf.viewport;
+    let vp_xorig = vp.x_orig - x_off as f32;
+    let vp_yorig = vp.y_orig - y_off as f32;
+    let disable_clip = (xf.clip_disable & 1) != 0;
+
+    for tri in indices.as_chunks::<3>().0 {
+        let (Some(v0), Some(v1), Some(v2)) = (
+            vertices.get(tri[0] as usize),
+            vertices.get(tri[1] as usize),
+            vertices.get(tri[2] as usize),
+        ) else {
+            continue;
+        };
+        let c0 = raw_vertex_clip_pos(v0, xf, bp);
+        let c1 = raw_vertex_clip_pos(v1, xf, bp);
+        let c2 = raw_vertex_clip_pos(v2, xf, bp);
+
+        if cull != CullMode::None {
+            let normal_z = (c0[0] * c2[3] - c2[0] * c0[3]) * c1[1]
+                + (c2[0] * c0[1] - c0[0] * c2[1]) * c1[3]
+                + (c2[1] * c0[3] - c0[1] * c2[3]) * c1[0];
+            let mut backface = normal_z <= 0.0;
+            if vp.ht > 0.0 {
+                backface = !backface;
+            }
+            let culled = match cull {
+                CullMode::Front => !backface,
+                CullMode::Back => backface,
+                _ => false,
+            };
+            if culled {
+                continue;
+            }
+        }
+
+        if !disable_clip {
+            let outcode = |c: [f32; 4]| -> u8 {
+                let mut m = 0u8;
+                if c[0] < -c[3] {
+                    m |= 1;
+                }
+                if c[0] > c[3] {
+                    m |= 2;
+                }
+                if c[1] < -c[3] {
+                    m |= 4;
+                }
+                if c[1] > c[3] {
+                    m |= 8;
+                }
+                if c[2] < -c[3] {
+                    m |= 16;
+                }
+                if c[2] > 0.0 {
+                    m |= 32;
+                }
+                m
+            };
+            if (outcode(c0) & outcode(c1) & outcode(c2)) != 0 {
+                continue;
+            }
+        }
+
+        // Clip triangle against near plane `w >= 1e-6` before perspective divide.
+        const W_EPS: f32 = 1e-6;
+        let inp = [c0, c1, c2];
+        let mut poly = [[0.0f32; 4]; 6];
+        let mut poly_len = 0usize;
+        for i in 0..3 {
+            let a = inp[i];
+            let b = inp[(i + 1) % 3];
+            let a_in = a[3] >= W_EPS;
+            let b_in = b[3] >= W_EPS;
+            if a_in {
+                poly[poly_len] = a;
+                poly_len += 1;
+            }
+            if a_in != b_in {
+                let t = (W_EPS - a[3]) / (b[3] - a[3]);
+                poly[poly_len] = [
+                    a[0] + (b[0] - a[0]) * t,
+                    a[1] + (b[1] - a[1]) * t,
+                    a[2] + (b[2] - a[2]) * t,
+                    W_EPS,
+                ];
+                poly_len += 1;
+            }
+        }
+        if poly_len < 3 {
+            continue;
+        }
+
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in &poly[..poly_len] {
+            let inv_w = 1.0 / c[3];
+            let sx = (c[0] * inv_w) * vp.wd + vp_xorig;
+            let sy = (c[1] * inv_w) * vp.ht + vp_yorig;
+            if sx < min_x {
+                min_x = sx;
+            }
+            if sx > max_x {
+                max_x = sx;
+            }
+            if sy < min_y {
+                min_y = sy;
+            }
+            if sy > max_y {
+                max_y = sy;
+            }
+        }
+
+        if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+            continue;
+        }
+        let ix0 = ((min_x - 0.5).ceil() as i32).max(sc_l);
+        let ix1 = ((max_x - 0.5).floor() as i32).min(sc_r);
+        let iy0 = ((min_y - 0.5).ceil() as i32).max(sc_t);
+        let iy1 = ((max_y - 0.5).floor() as i32).min(sc_b);
+        if ix0 <= ix1 && iy0 <= iy1 {
+            pe.update_bbox(ix0 as u16, iy0 as u16);
+            pe.update_bbox(ix1 as u16, iy1 as u16);
+        }
     }
 }
 
@@ -1491,6 +1947,7 @@ fn build_clear_cmd(req: &EfbCopyRequest, bp: &BpState) -> EfbClearCmd {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use gc_gx::{BpState, SoftwareGx, bp, opcode, pe, xf};
     use gc_types::{DeinterlaceMode, GxBackend, GxRenderConfig, PiIrq, TextureFilter};
@@ -1503,6 +1960,25 @@ mod tests {
         build_uber_fragment_spirv, build_uber_vertex_spirv,
     };
     use crate::spv::validate_spirv_words;
+
+    /// Shared headless Vulkan backend across unit tests so sequential tests do not
+    /// exhaust process `ulimit -n` external-FD limits on repeated `VkInstance` teardown
+    /// and can run safely even under parallel `cargo test`.
+    fn shared_test_vk() -> MutexGuard<'static, VulkanGxBackend> {
+        static VK: OnceLock<Mutex<VulkanGxBackend>> = OnceLock::new();
+        let mtx = VK.get_or_init(|| {
+            Mutex::new(
+                VulkanGxBackend::new(GxRenderConfig::default())
+                    .expect("Vulkan init failed despite enumerated device"),
+            )
+        });
+        let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_config(GxRenderConfig::default());
+        guard.set_use_specialized_pipelines(true);
+        guard.set_efb_copy_to_ram(false);
+        guard.reset();
+        guard
+    }
 
     fn run_external_spirv_val(name: &str, words: &[u32]) {
         let Ok(status) = Command::new("spirv-val").arg("--version").output() else {
@@ -1805,8 +2281,7 @@ mod tests {
             return;
         }
 
-        let mut vk_gx =
-            VulkanGxBackend::new(GxRenderConfig::default()).expect("Vulkan init failed");
+        let mut vk_gx = shared_test_vk();
         vk_gx.set_use_specialized_pipelines(false); // Force 16-stage TEV ubershader path
 
         let mut mem1 = vec![0u8; 0x20_0000];
@@ -2082,8 +2557,7 @@ mod tests {
         let mut sw_rgba = Vec::new();
         sw.readout_rgba(&mut sw_rgba);
 
-        let mut vk_gx =
-            VulkanGxBackend::new(GxRenderConfig::default()).expect("Vulkan init failed");
+        let mut vk_gx = shared_test_vk();
         let mut vk_mem1 = mem1;
         vk_gx.submit_fifo_with_mem(&fifo, &mut vk_mem1);
         let mut vk_rgba = Vec::new();
@@ -2401,8 +2875,7 @@ mod tests {
         let mut sw_rgba = Vec::new();
         sw.readout_rgba(&mut sw_rgba);
 
-        let mut vk_gx =
-            VulkanGxBackend::new(GxRenderConfig::default()).expect("Vulkan init failed");
+        let mut vk_gx = shared_test_vk();
         let mut vk_mem1 = mem1;
         vk_gx.submit_fifo_with_mem(&fifo, &mut vk_mem1);
         let mut vk_rgba = Vec::new();
@@ -2648,8 +3121,7 @@ mod tests {
         push_lit_quad(&mut fifo, 3);
 
         // First submit ONLY the two coalesced quads to VulkanGxBackend and verify active_batch.draws.len() == 1!
-        let mut vk_gx =
-            VulkanGxBackend::new(GxRenderConfig::default()).expect("Vulkan init failed");
+        let mut vk_gx = shared_test_vk();
         let mut vk_mem1 = mem1.clone();
         vk_gx.submit_fifo_with_mem(&fifo, &mut vk_mem1);
         assert_eq!(
@@ -2747,5 +3219,250 @@ mod tests {
             &vk_rgba[center..center + 4],
             &sw_rgba[center..center + 4]
         );
+    }
+
+    #[test]
+    fn headless_vulkan_efb_peek_z24_tev_11bit_konst_mem1_and_pe_bbox() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let mut vk_gx = shared_test_vk();
+        let mut mem1 = vec![0u8; 0x20_0000];
+
+        let push_cp = |buf: &mut Vec<u8>, sub: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(sub);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val24: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.push(reg);
+            buf.push(((val24 >> 16) & 0xFF) as u8);
+            buf.push(((val24 >> 8) & 0xFF) as u8);
+            buf.push((val24 & 0xFF) as u8);
+        };
+        let push_xf = |buf: &mut Vec<u8>, base: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            let hdr = (((words.len() as u32) - 1) << 16) | u32::from(base);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let push_tev_reg = |buf: &mut Vec<u8>, idx: u8, is_konst: bool, rgba: [i16; 4]| {
+            let kbit = if is_konst { 1u32 << 23 } else { 0 };
+            let ra = kbit | (((rgba[3] as u32) & 0x7FF) << 12) | ((rgba[0] as u32) & 0x7FF);
+            let bg = kbit | (((rgba[1] as u32) & 0x7FF) << 12) | ((rgba[2] as u32) & 0x7FF);
+            push_bp(buf, 0xE0 + idx * 2, ra);
+            push_bp(buf, 0xE1 + idx * 2, bg);
+        };
+        let pack_tev_color = |a: u32, b: u32, c: u32, d: u32, bias: u32, clamp: u32| -> u32 {
+            (d & 0xF)
+                | ((c & 0xF) << 4)
+                | ((b & 0xF) << 8)
+                | ((a & 0xF) << 12)
+                | ((bias & 3) << 16)
+                | ((clamp & 1) << 19)
+        };
+        let pack_tev_alpha = |a: u32, b: u32, c: u32, d: u32, clamp: u32| -> u32 {
+            ((d & 7) << 4)
+                | ((c & 7) << 7)
+                | ((b & 7) << 10)
+                | ((a & 7) << 13)
+                | ((clamp & 1) << 19)
+        };
+        let push_quad =
+            |buf: &mut Vec<u8>, x0: f32, y0: f32, x1: f32, y1: f32, z: f32, rgba: [u8; 4]| {
+                buf.push(0x80); // GX_DRAW_QUADS
+                buf.extend_from_slice(&4u16.to_be_bytes());
+                for p in [[x0, y1, z], [x1, y1, z], [x1, y0, z], [x0, y0, z]] {
+                    for f in p {
+                        buf.extend_from_slice(&f.to_be_bytes());
+                    }
+                    buf.extend_from_slice(&rgba);
+                }
+            };
+        let copy_and_read_rgba8 =
+            |vk: &mut VulkanGxBackend, mem: &mut [u8], x: usize, y: usize| -> [u8; 4] {
+                let mut copy = Vec::new();
+                let tex_addr = 0x0002_0000usize;
+                push_bp(&mut copy, bp::reg::EFB_TL, 0);
+                push_bp(&mut copy, bp::reg::EFB_WH, (63 << 10) | 63);
+                push_bp(&mut copy, bp::reg::EFB_STRIDE, (64 / 4) * 2);
+                push_bp(&mut copy, bp::reg::EFB_ADDR, (tex_addr as u32) >> 5);
+                push_bp(&mut copy, bp::reg::TRIGGER_EFB_COPY, 6 << 4); // RGBA8 EFB-to-Texture
+                vk.submit_fifo_with_mem(&copy, mem);
+
+                let tile_base = tex_addr + ((y >> 2) * 16 + (x >> 2)) * 64;
+                let idx = ((y & 3) << 2) | (x & 3);
+                let a = mem[tile_base + idx * 2];
+                let r = mem[tile_base + idx * 2 + 1];
+                let g = mem[tile_base + 32 + idx * 2];
+                let b = mem[tile_base + 32 + idx * 2 + 1];
+                [r, g, b, a]
+            };
+
+        // Init 64x64 ortho pipeline matching tools/hwtests/gx_tev_efb.c.
+        let mut init = Vec::new();
+        push_xf(
+            &mut init,
+            xf::addr::PROJECTION,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                0.0f32.to_bits(),
+                1,
+            ],
+        );
+        push_xf(
+            &mut init,
+            xf::addr::VIEWPORT,
+            &[
+                32.0f32.to_bits(),
+                (-32.0f32).to_bits(),
+                16_777_215.0f32.to_bits(),
+                (342.0f32 + 32.0).to_bits(),
+                (342.0f32 + 32.0).to_bits(),
+                16_777_215.0f32.to_bits(),
+            ],
+        );
+        push_xf(&mut init, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut init, xf::addr::COLOR_CHAN_0, &[1]);
+        push_xf(&mut init, xf::addr::ALPHA_CHAN_0, &[1]);
+        push_cp(&mut init, 0x50, (1 << 9) | (1 << 13));
+        push_cp(&mut init, 0x60, 0);
+        push_cp(&mut init, 0x70, 1 | (4 << 1) | (1 << 13) | (5 << 14) | (1 << 30));
+        push_bp(&mut init, bp::reg::SCISSOR_TL, (342 << 12) | 342);
+        push_bp(&mut init, bp::reg::SCISSOR_BR, ((342 + 63) << 12) | (342 + 63));
+        push_bp(&mut init, bp::reg::SCISSOR_OFFSET, (171 << 10) | 171);
+        push_bp(&mut init, bp::reg::ZCONTROL, 0);
+        push_bp(&mut init, bp::reg::ZMODE, 1 | (7 << 1) | (1 << 4));
+        push_bp(&mut init, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut init, bp::reg::ALPHA_COMPARE, (7 << 16) | (7 << 19) | (1 << 22));
+        push_bp(&mut init, bp::reg::TREF, 0);
+        vk_gx.submit_fifo_with_mem(&init, &mut mem1);
+
+        // 1. EFB CPU poke/peek + PE_ALPHAREAD + GPU-drawn Z24 depth peek & color peek.
+        vk_gx.write_pe_mmio16(pe::pe_reg::ALPHACONF, (1 << 3) | (1 << 4));
+        let col_10_12 = 0xC800_0000 | (12 << 12) | (10 << 2);
+        let z_10_12 = 0xC840_0000 | (12 << 12) | (10 << 2);
+        vk_gx.write_efb32(col_10_12, 0x5512_3456);
+        vk_gx.write_efb32(z_10_12, 0x00AB_CDE0);
+        vk_gx.write_pe_mmio16(pe::pe_reg::ALPHAREAD, 0);
+        assert_eq!(vk_gx.read_efb32(col_10_12), 0x0012_3456);
+        vk_gx.write_pe_mmio16(pe::pe_reg::ALPHAREAD, 1);
+        assert_eq!(vk_gx.read_efb32(col_10_12), 0xFF12_3456);
+        assert_eq!(vk_gx.read_efb32(z_10_12), 0x00AB_CDE0);
+
+        let mut draw_z = Vec::new();
+        push_bp(&mut draw_z, bp::reg::GENMODE, 1 << 4);
+        push_bp(&mut draw_z, bp::reg::TEV_COLOR_ENV, pack_tev_color(15, 15, 15, 10, 0, 1));
+        push_bp(&mut draw_z, bp::reg::TEV_ALPHA_ENV, pack_tev_alpha(7, 7, 7, 5, 1));
+        push_quad(&mut draw_z, -1.0, -1.0, 1.0, 1.0, 0.25, [0x33, 0x66, 0x99, 0xFF]);
+        vk_gx.submit_fifo_with_mem(&draw_z, &mut mem1);
+
+        let z_drawn = vk_gx.read_efb32(0xC840_0000 | (32 << 12) | (32 << 2));
+        assert!(
+            (0x00BF_FFFE..=0x00C0_0000).contains(&z_drawn),
+            "expected GPU Z24 peek ~0xBFFFFF, got {z_drawn:#08X}"
+        );
+        let c_drawn = vk_gx.read_efb32(0xC800_0000 | (32 << 12) | (32 << 2));
+        assert_eq!(c_drawn, 0xFF33_6699);
+
+        // 2. TEV 11-bit signed unclamped math (-200 + 150 = -50; + 180 = 130) + R8_GT compare -> MEM1.
+        let mut tev11 = Vec::new();
+        push_tev_reg(&mut tev11, 1, false, [-200, -100, -50, 0]);
+        push_tev_reg(&mut tev11, 2, false, [180, 140, 90, 255]);
+        push_tev_reg(&mut tev11, 3, false, [150, 120, 60, 255]);
+        push_bp(&mut tev11, bp::reg::GENMODE, (1 << 4) | (1 << 10)); // 2 stages
+        push_bp(&mut tev11, bp::reg::TEV_COLOR_ENV, pack_tev_color(6, 15, 15, 2, 0, 0));
+        push_bp(&mut tev11, bp::reg::TEV_ALPHA_ENV, pack_tev_alpha(7, 7, 7, 7, 1));
+        push_bp(&mut tev11, bp::reg::TEV_COLOR_ENV + 2, pack_tev_color(4, 15, 15, 0, 0, 1));
+        push_bp(&mut tev11, bp::reg::TEV_ALPHA_ENV + 2, pack_tev_alpha(7, 7, 7, 7, 1));
+        push_quad(&mut tev11, -1.0, -1.0, 1.0, 1.0, 0.5, [255, 255, 255, 255]);
+        vk_gx.submit_fifo_with_mem(&tev11, &mut mem1);
+        let px11 = copy_and_read_rgba8(&mut vk_gx, &mut mem1, 32, 32);
+        assert_eq!(&px11[0..3], &[130, 160, 100], "11-bit signed TEV MEM1 mismatch: {px11:?}");
+
+        // Compare R8_GT: 120 > 100 -> (77, 88, 99), then 100 > 120 -> (0, 0, 0).
+        let mut cmp_t = Vec::new();
+        push_tev_reg(&mut cmp_t, 1, false, [120, 0, 0, 0]);
+        push_tev_reg(&mut cmp_t, 2, false, [100, 0, 0, 0]);
+        push_tev_reg(&mut cmp_t, 3, false, [77, 88, 99, 255]);
+        push_bp(&mut cmp_t, bp::reg::GENMODE, 1 << 4);
+        push_bp(&mut cmp_t, bp::reg::TEV_COLOR_ENV, pack_tev_color(2, 4, 6, 15, 3, 1));
+        push_quad(&mut cmp_t, -1.0, -1.0, 1.0, 1.0, 0.5, [255, 255, 255, 255]);
+        vk_gx.submit_fifo_with_mem(&cmp_t, &mut mem1);
+        assert_eq!(&copy_and_read_rgba8(&mut vk_gx, &mut mem1, 32, 32)[0..3], &[77, 88, 99]);
+
+        let mut cmp_f = Vec::new();
+        push_bp(&mut cmp_f, bp::reg::TEV_COLOR_ENV, pack_tev_color(4, 2, 6, 15, 3, 1));
+        push_quad(&mut cmp_f, -1.0, -1.0, 1.0, 1.0, 0.5, [255, 255, 255, 255]);
+        vk_gx.submit_fifo_with_mem(&cmp_f, &mut mem1);
+        assert_eq!(&copy_and_read_rgba8(&mut vk_gx, &mut mem1, 32, 32)[0..3], &[0, 0, 0]);
+
+        // 3. TEV Konst selectors -> MEM1 readback.
+        let mut k_setup = Vec::new();
+        push_tev_reg(&mut k_setup, 0, true, [11, 22, 33, 44]);
+        push_tev_reg(&mut k_setup, 1, true, [55, 66, 77, 88]);
+        push_tev_reg(&mut k_setup, 2, true, [99, 110, 121, 132]);
+        push_tev_reg(&mut k_setup, 3, true, [143, 154, 165, 176]);
+        push_bp(&mut k_setup, bp::reg::TEV_COLOR_ENV, pack_tev_color(15, 15, 15, 14, 0, 1));
+        vk_gx.submit_fifo_with_mem(&k_setup, &mut mem1);
+
+        for (kcsel, exp) in [
+            (0u32, [255u8, 255, 255]),
+            (4, [128, 128, 128]),
+            (7, [32, 32, 32]),
+            (12, [11, 22, 33]),
+            (19, [143, 143, 143]),
+            (22, [110, 110, 110]),
+            (28, [44, 44, 44]),
+        ] {
+            let mut k_draw = Vec::new();
+            push_bp(&mut k_draw, bp::reg::TEV_KSEL, kcsel << 4);
+            push_quad(&mut k_draw, -1.0, -1.0, 1.0, 1.0, 0.5, [255, 255, 255, 255]);
+            vk_gx.submit_fifo_with_mem(&k_draw, &mut mem1);
+            let got = copy_and_read_rgba8(&mut vk_gx, &mut mem1, 32, 32);
+            assert_eq!(&got[0..3], &exp, "Konst selector {kcsel} mismatch: {got:?}");
+        }
+
+        // 4. PE_BBOX tracking on Vulkan (Paper Mario TTYD path).
+        let mut bbox_fifo = Vec::new();
+        push_bp(&mut bbox_fifo, bp::reg::TEV_COLOR_ENV, pack_tev_color(15, 15, 15, 10, 0, 1));
+        push_bp(&mut bbox_fifo, bp::reg::CLEAR_BBOX_1, 639); // left=639, right=0
+        push_bp(&mut bbox_fifo, bp::reg::CLEAR_BBOX_2, 527); // top=527, bottom=0
+        push_quad(&mut bbox_fifo, -0.5, -0.5, 0.5, 0.5, 0.5, [255, 0, 0, 255]);
+        vk_gx.submit_fifo_with_mem(&bbox_fifo, &mut mem1);
+
+        let left = vk_gx.read_pe_mmio16_mut(pe::pe_reg::BBOX_LEFT);
+        let right = vk_gx.read_pe_mmio16_mut(pe::pe_reg::BBOX_RIGHT);
+        let top = vk_gx.read_pe_mmio16_mut(pe::pe_reg::BBOX_TOP);
+        let bottom = vk_gx.read_pe_mmio16_mut(pe::pe_reg::BBOX_BOTTOM);
+        assert!((14..=18).contains(&left), "unexpected bbox left={left}");
+        assert!((45..=49).contains(&right), "unexpected bbox right={right}");
+        assert!((14..=18).contains(&top), "unexpected bbox top={top}");
+        assert!((45..=49).contains(&bottom), "unexpected bbox bottom={bottom}");
+        assert!(!vk_gx.gx_state().pe.bbox_active);
+
+        // 5. Verify adaptive EFB-to-Texture RAM sync vs GPU-sampled fast path:
+        // Target 0x0002_0000 was read on CPU (never bound as GPU texture) -> stays unmarked.
+        assert!(!vk_gx.tex_cache.is_gpu_sampled_efb(0x0002_0000));
+        // Binding 0x0002_0000 as a GPU texture unit marks it as a GPU render target so
+        // subsequent copies stay 100% async VRAM-only with zero CPU stall.
+        let mut sample_efb = Vec::new();
+        push_bp(&mut sample_efb, 0x88, 63 | (63 << 10) | (6 << 20)); // unit 0: 64x64 RGBA8
+        push_bp(&mut sample_efb, 0x94, 0x0002_0000 >> 5);
+        push_bp(&mut sample_efb, bp::reg::TREF, 1 << 6);
+        push_quad(&mut sample_efb, -0.5, -0.5, 0.5, 0.5, 0.5, [255, 255, 255, 255]);
+        vk_gx.submit_fifo_with_mem(&sample_efb, &mut mem1);
+        assert!(vk_gx.tex_cache.is_gpu_sampled_efb(0x0002_0000));
     }
 }

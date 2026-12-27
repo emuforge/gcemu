@@ -206,6 +206,19 @@ pub(crate) enum GxCmd {
     /// On-demand readback of the latest GPU XFB snapshot (for screenshots/savestates
     /// after asynchronous `CopyXfbGpuOnly`).
     ReadbackSnapshot { out_buf: Vec<u8>, reply: mpsc::SyncSender<ReadbackResult> },
+    /// Flushes `batch`, copies an EFB color (`R8G8B8A8_UNORM`) or depth (`D32_SFLOAT`)
+    /// rectangle downsampled to 1x (`src_width * src_height * 4` bytes) for CPU EFB peek
+    /// or CPU-visible EFB-to-Texture MEM1 encoding, and optionally applies `post_clear`.
+    SyncEfbRectToCpu {
+        batch: GxFrameBatch,
+        src_left: u16,
+        src_top: u16,
+        src_width: u16,
+        src_height: u16,
+        is_depth: bool,
+        post_clear: Option<EfbClearCmd>,
+        reply: mpsc::SyncSender<Result<Vec<u8>, String>>,
+    },
     /// Zero-copy Unix `Screen::share` presentation into exported opaque-FD ring buffer.
     #[cfg(unix)]
     PresentShared {
@@ -469,6 +482,23 @@ impl GpuWorker {
                 }
                 GxCmd::ReadbackSnapshot { out_buf, reply } => {
                     let res = self.execute_readback_snapshot(out_buf);
+                    let _ = reply.send(res);
+                }
+                GxCmd::SyncEfbRectToCpu {
+                    mut batch,
+                    src_left,
+                    src_top,
+                    src_width,
+                    src_height,
+                    is_depth,
+                    post_clear,
+                    reply,
+                } => {
+                    let res = self.execute_sync_efb_rect(
+                        &batch, src_left, src_top, src_width, src_height, is_depth, post_clear,
+                    );
+                    batch.clear();
+                    let _ = self.recycle_tx.try_send(batch);
                     let _ = reply.send(res);
                 }
                 #[cfg(unix)]
@@ -1635,6 +1665,174 @@ impl GpuWorker {
             out_buf[..n].copy_from_slice(&mapped[..n]);
         }
         Ok((w, h, out_buf))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_sync_efb_rect(
+        &mut self,
+        batch: &GxFrameBatch,
+        src_left: u16,
+        src_top: u16,
+        src_width: u16,
+        src_height: u16,
+        is_depth: bool,
+        post_clear: Option<EfbClearCmd>,
+    ) -> Result<Vec<u8>, String> {
+        let scale = self.config.render_scale.clamp(1, 8);
+        let req_w = u32::from(src_width).clamp(1, u32::from(EFB_WIDTH));
+        let req_h = u32::from(src_height).clamp(1, u32::from(EFB_HEIGHT));
+        let sx = (u32::from(src_left) * scale).min(self.efb_color.width.saturating_sub(1));
+        let sy = (u32::from(src_top) * scale).min(self.efb_color.height.saturating_sub(1));
+        let sw = (req_w * scale).clamp(1, self.efb_color.width - sx);
+        let sh = (req_h * scale).clamp(1, self.efb_color.height - sy);
+
+        let slot_idx = self.next_slot_ready()?;
+        if let Some((staged_slot, _, _)) = self.staged_readback_slot
+            && staged_slot == slot_idx
+        {
+            self.staged_readback_slot = None;
+        }
+        let cmd = self.slots[slot_idx].cmd;
+        let fence = self.slots[slot_idx].fence;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is idle after `next_slot_ready` waited on `fence`.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
+            self.ctx
+                .device
+                .begin_command_buffer(cmd, &begin)
+                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+        }
+
+        if !batch.is_empty() {
+            self.record_batch_ops(slot_idx, batch)?;
+        }
+
+        if is_depth {
+            self.ctx.transition_image(
+                cmd,
+                &mut self.efb_depth,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: sx as i32, y: sy as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
+            // SAFETY: `efb_depth` is in `TRANSFER_SRC_OPTIMAL` and `readback_buf` fits `sw * sh * 4`.
+            unsafe {
+                self.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    self.efb_depth.handle,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.slots[slot_idx].readback_buf.handle,
+                    &[region],
+                );
+            }
+            self.ctx.transition_image(
+                cmd,
+                &mut self.efb_depth,
+                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            );
+        } else {
+            self.ctx.transition_image(
+                cmd,
+                &mut self.efb_color,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: sx as i32, y: sy as i32, z: 0 })
+                .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
+            // SAFETY: `efb_color` is in `TRANSFER_SRC_OPTIMAL` and `readback_buf` fits `sw * sh * 4`.
+            unsafe {
+                self.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    self.efb_color.handle,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.slots[slot_idx].readback_buf.handle,
+                    &[region],
+                );
+            }
+            self.ctx.transition_image(
+                cmd,
+                &mut self.efb_color,
+                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            );
+        }
+
+        self.record_post_clear(cmd, post_clear);
+
+        // SAFETY: Ending command buffer, submitting, and waiting for host readback completion.
+        unsafe {
+            self.ctx
+                .device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("end_command_buffer(sync_efb) failed: {e}"))?;
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], fence)
+                .map_err(|e| format!("queue_submit(sync_efb) failed: {e}"))?;
+            self.ctx
+                .device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| format!("wait_for_fences(sync_efb) failed: {e}"))?;
+        }
+
+        let out_bytes = (req_w as usize) * (req_h as usize) * 4;
+        let mut out = vec![0u8; out_bytes];
+        if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
+            if scale == 1 && sw == req_w && sh == req_h {
+                let n = out.len().min(mapped.len());
+                out[..n].copy_from_slice(&mapped[..n]);
+            } else {
+                let half = scale / 2;
+                for y in 0..req_h {
+                    let src_y = (y * scale + half).min(sh - 1);
+                    for x in 0..req_w {
+                        let src_x = (x * scale + half).min(sw - 1);
+                        let src_off = ((src_y * sw + src_x) as usize) * 4;
+                        let dst_off = ((y * req_w + x) as usize) * 4;
+                        if src_off + 4 <= mapped.len() {
+                            out[dst_off..dst_off + 4]
+                                .copy_from_slice(&mapped[src_off..src_off + 4]);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn execute_readback_snapshot(&mut self, mut out_buf: Vec<u8>) -> ReadbackResult {

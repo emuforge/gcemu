@@ -2,7 +2,7 @@
 //! 64-bit word content hashing, epoch-based draw-call caching, GPU-resident
 //! EFB-to-Texture tracking, and disk-persisted `VkPipelineCache` helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gc_gx::bp::{BpState, PixelFormat, reg};
@@ -205,6 +205,7 @@ pub enum ResolvedTexture<'a> {
 pub struct TextureCache {
     entries: HashMap<TextureKey, CachedTextureEntry>,
     efb_copies: HashMap<u32, EfbTexRecord>,
+    gpu_sampled_efb_addrs: HashSet<u32>,
     next_generation: u64,
     epoch: u64,
     paletted_epoch: u64,
@@ -225,6 +226,7 @@ impl TextureCache {
         Self {
             entries: HashMap::new(),
             efb_copies: HashMap::new(),
+            gpu_sampled_efb_addrs: HashSet::new(),
             next_generation: 0,
             epoch: 1,
             paletted_epoch: 1,
@@ -283,6 +285,7 @@ impl TextureCache {
     pub fn invalidate_all(&mut self) {
         self.entries.clear();
         self.efb_copies.clear();
+        self.gpu_sampled_efb_addrs.clear();
         self.bump_epoch();
         self.bump_paletted_epoch();
     }
@@ -352,6 +355,22 @@ impl TextureCache {
         key
     }
 
+    /// Returns true if an EFB-to-Texture copy at `dest_addr` has already been
+    /// bound and sampled by the GPU as a VRAM render target without CPU overwrite.
+    #[must_use]
+    pub fn is_gpu_sampled_efb(&self, dest_addr: u32) -> bool {
+        self.gpu_sampled_efb_addrs.contains(&dest_addr)
+    }
+
+    /// Refreshes the MEM1 sentinel hash for a registered EFB-to-Texture entry after
+    /// writing block-tiled pixels into `mem1`, so subsequent GPU binds still hit the
+    /// upscaled VRAM image directly without re-uploading from MEM1.
+    pub fn update_efb_sentinel(&mut self, dest_addr: u32, mem1: &[u8]) {
+        if let Some(rec) = self.efb_copies.get_mut(&dest_addr) {
+            rec.sentinel_hash = mem1_sentinel_hash(mem1, dest_addr);
+        }
+    }
+
     /// Resolves texture unit `unit_idx` (`0..8`), checking GPU-resident EFB copies
     /// first, then using the O(1) epoch-validated cache fast path, and falling back
     /// to fast 64-bit word content-hash verification and decoding.
@@ -369,10 +388,12 @@ impl TextureCache {
                 // Verify CPU/DMA did not overwrite MEM1 at `addr` since the EFB copy.
                 let cur_sentinel = mem1_sentinel_hash(mem1, addr);
                 if cur_sentinel == rec.sentinel_hash {
+                    self.gpu_sampled_efb_addrs.insert(addr);
                     self.hits += 1;
                     return Some(ResolvedTexture::GpuEfb(rec.key));
                 }
                 self.efb_copies.remove(&addr);
+                self.gpu_sampled_efb_addrs.remove(&addr);
             }
         }
         // O(1) zero-hash fast path when already validated in the current epoch.

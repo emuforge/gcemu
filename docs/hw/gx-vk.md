@@ -84,6 +84,22 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   HUD). Zero-copy presentation and `>1x`/FXAA runs submit XFB copies asynchronously
   (`CopyXfbGpuOnly`) so GPU rendering overlaps with CPU/JIT and DSP execution, with lazy on-demand
   snapshot readback for screenshots and savestates.
+- **On-Demand EFB CPU Peek, `PE_BBOX`, and Adaptive EFB-to-Texture MEM1 Sync:**
+  - `VulkanGxBackend::read_efb32` and `write_efb32` track per-plane dirty flags
+    (`efb_gpu_color_dirty`, `efb_gpu_depth_dirty`) and sync `efb_color` (`R8G8B8A8_UNORM`) or
+    `efb_depth` (`D32_SFLOAT` converted to 24-bit integer Z) into `PeState` on demand via
+    `GxCmd::SyncEfbRectToCpu` only when the CPU actually reads/pokes a dirty EFB plane. Normal
+    frames without CPU EFB peeks incur zero stalls, and bursts of consecutive peeks sync only once.
+  - When `pe.bbox_active` is enabled (via `BPMEM_CLEARBBOX1/2`), `VkBatchCollector` projects
+    emitted primitive geometry through the active XF position/projection/viewport matrices with
+    Flipper culling and scissor clamping to update `pe.bbox[0..4]` in 2x2 pixel-quad granularity
+    (zero cost when `bbox_active == false`).
+  - EFB-to-Texture copies always execute on GPU VRAM for crisp upscaled texture sampling.
+    Before interactive XFB presentation begins (e.g. bare-metal/headless tests) for targets not yet
+    bound as GPU-only render targets, or whenever `set_efb_copy_to_ram(true)` is enabled, copies
+    also write exact block-tiled pixels back to MEM1 (via `gc_gx::texture::encode_efb_to_texture`
+    plus sentinel refresh); during active 60 Hz XFB frames, default mode matches Dolphin's
+    VRAM-only fast path so multi-copy/frame games remain stall-free.
 
 ## Scaling, Filtering, Texture Cache, and Portability
 
