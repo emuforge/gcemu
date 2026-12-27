@@ -27,6 +27,8 @@ TESTS = [
     "cpu_paired_singles",
     "cpu_int_mmu",
     "gx_tev_efb",
+    "gx_lighting_fog_ind",
+    "bus_vi_exi_dsp",
 ]
 
 PT_LOAD = 1
@@ -233,7 +235,7 @@ def run_suite(dols: list[Path], gcemu_dev: Path, frames: int) -> int:
                 "--frames",
                 str(frames),
                 "--dsp",
-                "hle",
+                "lle",
                 "--osreport",
                 *extra,
             ]
