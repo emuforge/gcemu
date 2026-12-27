@@ -125,9 +125,6 @@ impl CodeParts {
         if self.at + MAX_BLOCK_BYTES <= part_end {
             return None;
         }
-        if !self.around {
-            self.memory.align(self.part_len);
-        }
         self.now += 1;
         if self.now == self.parts.len() {
             self.now = 0;
@@ -149,21 +146,43 @@ impl CodeParts {
     /// Copies a compiled block into the active ring partition at 16-byte alignment.
     pub fn push(&mut self, code: &[u8]) -> Option<*const u8> {
         let aligned = self.at.next_multiple_of(16);
-        if aligned + code.len() > (self.now + 1) * self.part_len {
+        let end = aligned.checked_add(code.len())?;
+        if end > (self.now + 1) * self.part_len {
             return None;
         }
         let target = self.base().wrapping_add(aligned);
-        if self.around {
-            // SAFETY: No compiled code runs while emitting blocks, and the caller has
-            // unlinked all jumps into this reclaimed partition returned by `make_room()`.
+        let used = self.memory.used();
+        if end <= used {
+            // Reusing previously committed code memory after wrap-around or `clear_blocks`.
+            // SAFETY: No compiled code runs while emitting blocks, and every reference to
+            // prior blocks in this region was unlinked by `make_room()` or `clear_blocks()`.
             let ok = unsafe { self.memory.patch(target, code) };
             debug_assert!(ok);
+        } else if aligned < used {
+            // Spans the previous high-water mark `used`: patch the prefix and push the tail.
+            let prefix = used - aligned;
+            // SAFETY: No compiled code runs while emitting blocks, and `[aligned..used)` is
+            // reclaimed space after `clear_blocks()`.
+            let ok = unsafe { self.memory.patch(target, &code[..prefix]) };
+            debug_assert!(ok);
+            let pushed = self.memory.push(&code[prefix..])?;
+            debug_assert_eq!(pushed, self.base().wrapping_add(used));
         } else {
-            self.memory.align(16);
+            // Strictly at or beyond `used`: advance `memory.used()` to `aligned`, then push.
+            let gap = aligned - used;
+            if gap > 0 {
+                const ZEROS: [u8; 256] = [0u8; 256];
+                let mut rem = gap;
+                while rem > 0 {
+                    let chunk = rem.min(ZEROS.len());
+                    let _ = self.memory.push(&ZEROS[..chunk])?;
+                    rem -= chunk;
+                }
+            }
             let pushed = self.memory.push(code)?;
             debug_assert_eq!(pushed, target);
         }
-        self.at = aligned + code.len();
+        self.at = end;
         Some(target)
     }
 

@@ -678,3 +678,36 @@ fn multi_word_stfd_overlapping_data_then_code_invalidates_compiled_block() {
     assert_eq!(bus.get_u32(0x103C), 0xDEAD_BEEF);
     assert_eq!(bus.get_u32(0x1040), replacement_inst);
 }
+
+#[test]
+fn clear_reuses_code_memory_and_crosses_high_water_mark_cleanly() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+
+    // Phase 1: compile and run a small block so `CodeMemory::used()` advances past `kept`.
+    let code_a = [
+        d_form(14, 3, 3, 7),     // addi r3, r3, 7
+        i_form(0, false, false), // b .
+    ];
+    bus.write_code(0x1000, &code_a);
+    let mut cpu = cpu_at(0x1000);
+    jit.run_checked(&mut cpu, &mut bus, 30).expect("phase 1");
+    assert_eq!(cpu.gpr[3], 7);
+
+    // Clear the code cache (as `load_state_bytes` / `reset` does).
+    jit.clear();
+
+    // Phase 2: compile a LARGER block at a new PC so `CodeParts::push` overwrites
+    // previously committed memory AND crosses the old `CodeMemory::used()` high-water mark.
+    let mut code_b = Vec::new();
+    for _ in 0..24 {
+        code_b.push(d_form(14, 4, 4, 3)); // addi r4, r4, 3
+    }
+    code_b.push(i_form(0, false, false)); // b .
+    bus.write_code(0x2000, &code_b);
+
+    let mut cpu2 = cpu_at(0x2000);
+    jit.run_checked(&mut cpu2, &mut bus, 100)
+        .expect("phase 2 after jit.clear() must write at target and match interpreter");
+    assert_eq!(cpu2.gpr[4], 24 * 3);
+}
