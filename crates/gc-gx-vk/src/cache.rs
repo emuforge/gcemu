@@ -17,6 +17,8 @@ pub struct PipelineKey {
     pub alpha_test_enabled: bool,
     /// True if fog is enabled (`fog_type != 0`).
     pub fog_enabled: bool,
+    /// True if fragment shader writes `gl_FragDepth` via Z-texture (`ztex_op != 0 && !early_z`).
+    pub ztex_depth_write: bool,
     /// Depth test enabled (`ZMODE[0]`).
     pub depth_test: bool,
     /// Depth write enabled (`ZMODE[4]`).
@@ -52,6 +54,7 @@ impl PipelineKey {
         let alpha_always = logic == 0 && comp0 == 7 && comp1 == 7;
 
         let fog_type = (bp.regs[reg::FOG_PARAM_3 as usize] >> 21) & 7;
+        let ztex_op = (bp.regs[reg::ZTEX_2 as usize] >> 2) & 3;
         let zmode = bp.regs[reg::ZMODE as usize];
         let blend = bp.regs[reg::BLENDMODE as usize];
         let gen_mode = bp.regs[reg::GENMODE as usize];
@@ -60,6 +63,7 @@ impl PipelineKey {
             num_tev_stages: if is_uber { 16 } else { bp.num_tev_stages() as u8 },
             alpha_test_enabled: is_uber || !alpha_always,
             fog_enabled: is_uber || fog_type != 0,
+            ztex_depth_write: is_uber || (ztex_op != 0 && !bp.early_z()),
             depth_test: (zmode & 1) != 0,
             depth_write: ((zmode >> 4) & 1) != 0,
             depth_func: ((zmode >> 1) & 7) as u8,

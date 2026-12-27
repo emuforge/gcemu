@@ -18,10 +18,15 @@ use crate::shaders::{GpuVertex, PostParams, TevUniforms};
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{Buffer, BufferMem, DeviceInfo, Image2D, UBO_SLOT_STRIDE, VkContext};
 
-/// Initial vertex buffer capacity per frame slot (`65,536` vertices = ~11 MiB).
-const MAX_SLOT_VERTICES: usize = 65_536;
-/// Initial uniform slot count per frame slot (`256` draws x `1024` bytes = 256 KiB).
-const MAX_SLOT_DRAWS: usize = 256;
+/// Vertex buffer capacity per frame slot (`131,072` vertices = ~22 MiB).
+pub(crate) const MAX_SLOT_VERTICES: usize = 131_072;
+/// Uniform slot count per frame slot (`4,096` draws x `1024` bytes = 4 MiB).
+pub(crate) const MAX_SLOT_DRAWS: usize = 4096;
+/// Maximum per-slot distinct texture binding descriptor sets.
+const MAX_SLOT_GFX_SETS: u32 = MAX_SLOT_DRAWS as u32;
+
+/// One bound texture slot: `(TextureKey, wrap_s, wrap_t)`.
+pub(crate) type BoundTexSlot = Option<(TextureKey, u8, u8)>;
 
 /// One decoded texture upload queued for the Vulkan render thread.
 #[derive(Clone, Debug)]
@@ -38,8 +43,9 @@ pub(crate) struct GpuDrawCall {
     pub(crate) first_vertex: u32,
     pub(crate) vertex_count: u32,
     pub(crate) viewport: [f32; 4], // [x, y, w, h] at 1x EFB coordinates
+    pub(crate) depth_range: [f32; 2], // [min_depth, max_depth] in [0.0, 1.0]
     pub(crate) scissor: [i32; 4],  // [x, y, w, h] at 1x EFB coordinates
-    pub(crate) bound_textures: [Option<TextureKey>; 8],
+    pub(crate) bound_textures: [BoundTexSlot; 8],
 }
 
 /// Clear rectangle issued after an EFB copy with `clear = 1`.
@@ -213,7 +219,8 @@ struct FrameSlot {
     ubo_buf: Buffer,
     post_ubo: Buffer,
     readback_buf: Buffer,
-    ds_gfx: vk::DescriptorSet,
+    ds_gfx_pool: vk::DescriptorPool,
+    ds_gfx_cache: HashMap<[BoundTexSlot; 8], vk::DescriptorSet>,
     ds_deint: vk::DescriptorSet,
     ds_fxaa: vk::DescriptorSet,
 }
@@ -226,7 +233,7 @@ struct GpuWorker {
     efb_depth: Image2D,
     efb_fb: vk::Framebuffer,
     fallback_tex: Image2D,
-    sampler: vk::Sampler,
+    samplers: [[vk::Sampler; 3]; 3],
     out_buf_a: Buffer,
     out_buf_b: Buffer,
     prev_field_buf: Buffer,
@@ -271,7 +278,7 @@ impl GpuWorker {
         let efb_fb = ctx.create_framebuffer(&efb_color, &efb_depth)?;
 
         let fallback_tex = ctx.upload_rgba_texture(1, 1, &[255, 255, 255, 255])?;
-        let sampler = ctx.create_sampler(config.texture_filter, config.anisotropy)?;
+        let samplers = create_sampler_grid(&ctx, config.texture_filter, config.anisotropy)?;
 
         let max_out_bytes = (efb_w as u64) * (efb_h as u64) * 4;
         let out_usage = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -281,24 +288,10 @@ impl GpuWorker {
         let out_buf_b = ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
         let prev_field_buf = ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
 
-        let slot0 = create_frame_slot(
-            &ctx,
-            max_out_bytes,
-            &out_buf_a,
-            &out_buf_b,
-            &prev_field_buf,
-            &fallback_tex,
-            sampler,
-        )?;
-        let slot1 = create_frame_slot(
-            &ctx,
-            max_out_bytes,
-            &out_buf_a,
-            &out_buf_b,
-            &prev_field_buf,
-            &fallback_tex,
-            sampler,
-        )?;
+        let slot0 =
+            create_frame_slot(&ctx, max_out_bytes, &out_buf_a, &out_buf_b, &prev_field_buf)?;
+        let slot1 =
+            create_frame_slot(&ctx, max_out_bytes, &out_buf_a, &out_buf_b, &prev_field_buf)?;
 
         // Precompile default Uber pipeline so frame 1 never stalls.
         let mut pipelines = HashMap::new();
@@ -314,7 +307,7 @@ impl GpuWorker {
             efb_depth,
             efb_fb,
             fallback_tex,
-            sampler,
+            samplers,
             out_buf_a,
             out_buf_b,
             prev_field_buf,
@@ -434,10 +427,10 @@ impl GpuWorker {
 
         self.ctx.wait_idle();
         if sampler_changed {
-            let new_sampler = self.ctx.create_sampler(config.texture_filter, config.anisotropy)?;
-            // SAFETY: Device is idle so old sampler is no longer referenced.
-            unsafe { self.ctx.device.destroy_sampler(self.sampler, None) };
-            self.sampler = new_sampler;
+            let new_samplers =
+                create_sampler_grid(&self.ctx, config.texture_filter, config.anisotropy)?;
+            destroy_sampler_grid(&self.ctx, self.samplers);
+            self.samplers = new_samplers;
         }
         if old_scale != new_scale {
             let efb_w = u32::from(EFB_WIDTH) * new_scale;
@@ -531,7 +524,7 @@ impl GpuWorker {
         let idx = self.slot_idx;
         self.slot_idx = (self.slot_idx + 1) % self.slots.len();
         let fence = self.slots[idx].fence;
-        // SAFETY: Waiting on and resetting this slot's fence before reusing its command/staging buffers.
+        // SAFETY: Waiting on and resetting this slot's fence and descriptor pool before reuse.
         unsafe {
             self.ctx
                 .device
@@ -541,7 +534,15 @@ impl GpuWorker {
                 .device
                 .reset_fences(&[fence])
                 .map_err(|e| format!("reset_fences failed: {e}"))?;
+            self.ctx
+                .device
+                .reset_descriptor_pool(
+                    self.slots[idx].ds_gfx_pool,
+                    vk::DescriptorPoolResetFlags::empty(),
+                )
+                .map_err(|e| format!("reset_descriptor_pool failed: {e}"))?;
         }
+        self.slots[idx].ds_gfx_cache.clear();
         Ok(idx)
     }
 
@@ -555,7 +556,13 @@ impl GpuWorker {
         let vtx_count = batch.vertices.len().min(MAX_SLOT_VERTICES);
         self.slots[slot_idx].vtx_buf.write_slice(0, &batch.vertices[..vtx_count]);
 
-        let mut draw_pipes: Vec<(usize, vk::Pipeline)> = Vec::with_capacity(batch.ops.len());
+        let vtx_handle = self.slots[slot_idx].vtx_buf.handle;
+        let vtx_bytes = self.slots[slot_idx].vtx_buf.size;
+        let ubo_handle = self.slots[slot_idx].ubo_buf.handle;
+        let ds_pool = self.slots[slot_idx].ds_gfx_pool;
+
+        let mut draw_pipes: Vec<(usize, vk::Pipeline, vk::DescriptorSet)> =
+            Vec::with_capacity(batch.ops.len());
         let mut draw_slot = 0usize;
         for op in &batch.ops {
             if let GxBatchOp::Draw(d) = op {
@@ -567,38 +574,66 @@ impl GpuWorker {
                     .ubo_buf
                     .write_slice(ubo_off, std::slice::from_ref(&d.uniforms));
                 let pipe = self.get_or_create_pipeline(d.key)?;
-                draw_pipes.push((draw_slot, pipe));
+
+                let ds_gfx = if let Some(&cached) =
+                    self.slots[slot_idx].ds_gfx_cache.get(&d.bound_textures)
+                {
+                    cached
+                } else {
+                    let ds = self.ctx.alloc_desc_set_from(ds_pool, self.ctx.ds_layout_gfx)?;
+                    let vtx_info = vk::DescriptorBufferInfo {
+                        buffer: vtx_handle,
+                        offset: 0,
+                        range: vtx_bytes,
+                    };
+                    let ubo_info = vk::DescriptorBufferInfo {
+                        buffer: ubo_handle,
+                        offset: 0,
+                        range: std::mem::size_of::<TevUniforms>() as u64,
+                    };
+                    let mut img_infos = [vk::DescriptorImageInfo {
+                        sampler: self.samplers[1][1],
+                        image_view: self.fallback_tex.view,
+                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    }; 8];
+                    for (i, tex_slot) in d.bound_textures.iter().enumerate() {
+                        if let Some((k, ws, wt)) = tex_slot {
+                            img_infos[i].sampler =
+                                self.samplers[(*ws).min(2) as usize][(*wt).min(2) as usize];
+                            if let Some(img) = self.gpu_textures.get(k) {
+                                img_infos[i].image_view = img.view;
+                            }
+                        }
+                    }
+                    let writes = [
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                            .buffer_info(std::slice::from_ref(&vtx_info)),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                            .buffer_info(std::slice::from_ref(&ubo_info)),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(ds)
+                            .dst_binding(2)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(&img_infos),
+                    ];
+                    // SAFETY: `ds` is freshly allocated for this idle slot and all handles are valid.
+                    unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
+                    self.slots[slot_idx].ds_gfx_cache.insert(d.bound_textures, ds);
+                    ds
+                };
+
+                draw_pipes.push((draw_slot, pipe, ds_gfx));
                 draw_slot += 1;
             }
         }
 
-        // Bind latest draw's textures (up to 8 units) into slot's descriptor set
-        let mut img_infos = [vk::DescriptorImageInfo {
-            sampler: self.sampler,
-            image_view: self.fallback_tex.view,
-            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-        }; 8];
-        for op in &batch.ops {
-            if let GxBatchOp::Draw(d) = op {
-                for (i, tex_key) in d.bound_textures.iter().enumerate() {
-                    if let Some(k) = tex_key
-                        && let Some(img) = self.gpu_textures.get(k)
-                    {
-                        img_infos[i].image_view = img.view;
-                    }
-                }
-            }
-        }
-        let write_tex = vk::WriteDescriptorSet::default()
-            .dst_set(self.slots[slot_idx].ds_gfx)
-            .dst_binding(2)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_infos);
-        // SAFETY: `ds_gfx` is idle (fence waited) and all `image_view` handles are valid.
-        unsafe { self.ctx.device.update_descriptor_sets(&[write_tex], &[]) };
-
         let cmd = self.slots[slot_idx].cmd;
-        let ds_gfx = self.slots[slot_idx].ds_gfx;
         let rp_begin = vk::RenderPassBeginInfo::default()
             .render_pass(self.ctx.render_pass)
             .framebuffer(self.efb_fb)
@@ -619,15 +654,15 @@ impl GpuWorker {
                     if pipe_cursor >= draw_pipes.len() {
                         break;
                     }
-                    let (d_idx, pipe) = draw_pipes[pipe_cursor];
+                    let (d_idx, pipe, ds_gfx) = draw_pipes[pipe_cursor];
                     pipe_cursor += 1;
                     let vp = vk::Viewport {
                         x: d.viewport[0] * scale,
                         y: d.viewport[1] * scale,
                         width: (d.viewport[2] * scale).max(1.0),
                         height: (d.viewport[3] * scale).max(1.0),
-                        min_depth: 0.0,
-                        max_depth: 1.0,
+                        min_depth: d.depth_range[0],
+                        max_depth: d.depth_range[1],
                     };
                     let sc_x = ((d.scissor[0] as f32 * scale) as i32)
                         .clamp(0, self.efb_color.width as i32);
@@ -1137,14 +1172,17 @@ impl GpuWorker {
         for (_, img) in self.gpu_textures.drain() {
             self.ctx.destroy_image_2d(img);
         }
-        // SAFETY: Device is idle; destroying owned framebuffer, sampler, fences, and buffers.
+        // SAFETY: Device is idle; destroying owned framebuffer, samplers, fences, pools, and buffers.
         unsafe {
             self.ctx.device.destroy_framebuffer(self.efb_fb, None);
-            self.ctx.device.destroy_sampler(self.sampler, None);
         }
+        destroy_sampler_grid(&self.ctx, self.samplers);
         for slot in self.slots {
-            // SAFETY: Device is idle; destroying slot fence.
-            unsafe { self.ctx.device.destroy_fence(slot.fence, None) };
+            // SAFETY: Device is idle; destroying slot fence and per-slot descriptor pool.
+            unsafe {
+                self.ctx.device.destroy_fence(slot.fence, None);
+                self.ctx.device.destroy_descriptor_pool(slot.ds_gfx_pool, None);
+            }
             self.ctx.destroy_buffer(slot.vtx_buf);
             self.ctx.destroy_buffer(slot.ubo_buf);
             self.ctx.destroy_buffer(slot.post_ubo);
@@ -1262,14 +1300,37 @@ fn init_efb_images(
     Ok(())
 }
 
+fn create_sampler_grid(
+    ctx: &VkContext,
+    filter: gc_types::TextureFilter,
+    anisotropy: u32,
+) -> Result<[[vk::Sampler; 3]; 3], String> {
+    let mut grid = [[vk::Sampler::null(); 3]; 3];
+    for (ws, row) in grid.iter_mut().enumerate() {
+        for (wt, slot) in row.iter_mut().enumerate() {
+            *slot = ctx.create_sampler_with_wrap(filter, anisotropy, ws as u8, wt as u8)?;
+        }
+    }
+    Ok(grid)
+}
+
+fn destroy_sampler_grid(ctx: &VkContext, samplers: [[vk::Sampler; 3]; 3]) {
+    for row in samplers {
+        for s in row {
+            if s != vk::Sampler::null() {
+                // SAFETY: Device is idle and worker owns every sampler in the grid.
+                unsafe { ctx.device.destroy_sampler(s, None) };
+            }
+        }
+    }
+}
+
 fn create_frame_slot(
     ctx: &VkContext,
     max_out_bytes: u64,
     out_a: &Buffer,
     out_b: &Buffer,
     prev_field: &Buffer,
-    fallback_tex: &Image2D,
-    sampler: vk::Sampler,
 ) -> Result<FrameSlot, String> {
     let cmd = ctx.alloc_cmd_buf()?;
     let fence = ctx.create_fence(true)?;
@@ -1288,40 +1349,9 @@ fn create_frame_slot(
         BufferMem::HostReadback,
     )?;
 
-    let ds_gfx = ctx.alloc_desc_set(ctx.ds_layout_gfx)?;
+    let ds_gfx_pool = ctx.create_gfx_desc_pool(MAX_SLOT_GFX_SETS)?;
     let ds_deint = ctx.alloc_desc_set(ctx.cp_deint.ds_layout)?;
     let ds_fxaa = ctx.alloc_desc_set(ctx.cp_fxaa.ds_layout)?;
-
-    let vtx_info = vk::DescriptorBufferInfo { buffer: vtx_buf.handle, offset: 0, range: vtx_bytes };
-    let ubo_info = vk::DescriptorBufferInfo {
-        buffer: ubo_buf.handle,
-        offset: 0,
-        range: std::mem::size_of::<TevUniforms>() as u64,
-    };
-    let img_infos = [vk::DescriptorImageInfo {
-        sampler,
-        image_view: fallback_tex.view,
-        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    }; 8];
-    let gfx_writes = [
-        vk::WriteDescriptorSet::default()
-            .dst_set(ds_gfx)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(std::slice::from_ref(&vtx_info)),
-        vk::WriteDescriptorSet::default()
-            .dst_set(ds_gfx)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-            .buffer_info(std::slice::from_ref(&ubo_info)),
-        vk::WriteDescriptorSet::default()
-            .dst_set(ds_gfx)
-            .dst_binding(2)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&img_infos),
-    ];
-    // SAFETY: Updating newly allocated descriptor set with valid buffer and image handles.
-    unsafe { ctx.device.update_descriptor_sets(&gfx_writes, &[]) };
 
     let slot = FrameSlot {
         cmd,
@@ -1330,7 +1360,8 @@ fn create_frame_slot(
         ubo_buf,
         post_ubo,
         readback_buf,
-        ds_gfx,
+        ds_gfx_pool,
+        ds_gfx_cache: HashMap::with_capacity(64),
         ds_deint,
         ds_fxaa,
     };

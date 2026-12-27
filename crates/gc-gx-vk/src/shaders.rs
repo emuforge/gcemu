@@ -49,6 +49,8 @@ pub struct TevUniforms {
     pub ind_mtx: [[f32; 4]; 6],
     /// Per-texture-unit inverse dimensions `[1/w, 1/h, 0, 0]` for normalized sampling.
     pub tex_inv_size: [[f32; 4]; 8],
+    /// Z-texture parameters `[ztex_bias, ztex_fmt, ztex_op, early_z]` (offset 976).
+    pub ztex: [u32; 4],
 }
 
 impl Default for TevUniforms {
@@ -64,6 +66,7 @@ impl Default for TevUniforms {
             ind_stages: [[0; 4]; 16],
             ind_mtx: [[0.0; 4]; 6],
             tex_inv_size: [[1.0, 1.0, 0.0, 0.0]; 8],
+            ztex: [0; 4],
         }
     }
 }
@@ -262,9 +265,10 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
         arr16_uvec4, // 7: ind_stages[16] (496)
         arr6_vec4,   // 8: ind_mtx[6] (752)
         arr8_vec4,   // 9: tex_inv_size[8] (848)
+        uvec4_ty,    // 10: ztex (976)
     ]);
     b.decorate(ubo_ty, enums::DEC_BLOCK, &[]);
-    let offsets = [0u32, 16, 32, 48, 112, 176, 240, 496, 752, 848];
+    let offsets = [0u32, 16, 32, 48, 112, 176, 240, 496, 752, 848, 976];
     for (idx, &off) in offsets.iter().enumerate() {
         b.member_decorate(ubo_ty, idx as u32, enums::DEC_OFFSET, &[off]);
     }
@@ -296,6 +300,15 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
     let out_col = b.global_var(enums::SC_OUTPUT, vec4_ty);
     b.decorate(out_col, enums::DEC_LOCATION, &[0]);
 
+    let need_ztex_depth = spec.is_none_or(|pk| pk.ztex_depth_write);
+    let frag_depth_var = if need_ztex_depth {
+        let fd = b.global_var(enums::SC_OUTPUT, f32_ty);
+        b.decorate(fd, enums::DEC_BUILT_IN, &[enums::BUILTIN_FRAG_DEPTH]);
+        Some(fd)
+    } else {
+        None
+    };
+
     let c0_u = b.const_u32(0);
     let c1_u = b.const_u32(1);
     let c2_u = b.const_u32(2);
@@ -307,8 +320,10 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
     let c2_i = b.const_i32(2);
     let c3_i = b.const_i32(3);
     let c4_i = b.const_i32(4);
+    let c5_i = b.const_i32(5);
     let c6_i = b.const_i32(6);
     let c9_i = b.const_i32(9);
+    let c10_i = b.const_i32(10);
 
     let f0 = b.const_f32(0.0);
     let f0_5 = b.const_f32(0.5);
@@ -334,8 +349,10 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
     let reg_vars =
         [b.local_var(vec4_ty), b.local_var(vec4_ty), b.local_var(vec4_ty), b.local_var(vec4_ty)];
     let tex_var_loc = b.local_var(vec4_ty);
+    let raw_tex_var_loc = b.local_var(vec4_ty);
     let out_dest_var = b.local_var(vec4_ty);
     b.store(tex_var_loc, v4_zero);
+    b.store(raw_tex_var_loc, v4_zero);
     b.store(out_dest_var, v4_zero);
 
     for (i, &rv) in reg_vars.iter().enumerate() {
@@ -367,6 +384,16 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
     let k_ptr3 = b.access_chain(ptr_ubo_vec4, ubo_var, &[c4_i, c3_i]);
     let k3 = b.load(vec4_ty, k_ptr3);
     let konst_regs = [k0, k1, k2, k3];
+
+    let sw_ptr0 = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c5_i, c0_i]);
+    let sw0 = b.load(uvec4_ty, sw_ptr0);
+    let sw_ptr1 = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c5_i, c1_i]);
+    let sw1 = b.load(uvec4_ty, sw_ptr1);
+    let sw_ptr2 = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c5_i, c2_i]);
+    let sw2 = b.load(uvec4_ty, sw_ptr2);
+    let sw_ptr3 = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c5_i, c3_i]);
+    let sw3 = b.load(uvec4_ty, sw_ptr3);
+    let swap_tables = [sw0, sw1, sw2, sw3];
 
     let max_stages = match spec {
         Some(pk) => usize::from(pk.num_tev_stages).clamp(1, 16),
@@ -437,7 +464,10 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
                 let eq = b.emit_res(op::I_EQUAL, bool_ty, &[texmap, cu]);
                 sampled = select_vec(&mut b, 4, eq, smp, sampled);
             }
-            b.store(tex_var_loc, sampled);
+            b.store(raw_tex_var_loc, sampled);
+            let tswap_id = bitfield_u32(&mut b, ac, 2, 3);
+            let swapped_tex = emit_apply_swap(&mut b, sampled, tswap_id, &swap_tables);
+            b.store(tex_var_loc, swapped_tex);
             b.emit(op::BRANCH, &[after_sample_lbl]);
         }
         b.label(after_sample_lbl);
@@ -447,7 +477,9 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
         let is_c0 = b.emit_res(op::I_EQUAL, bool_ty, &[chan, c0_u]);
         let is_c1 = b.emit_res(op::I_EQUAL, bool_ty, &[chan, c1_u]);
         let ras_sel1 = select_vec(&mut b, 4, is_c1, ras1, v4_zero);
-        let ras_val = select_vec(&mut b, 4, is_c0, ras0, ras_sel1);
+        let ras_unswapped = select_vec(&mut b, 4, is_c0, ras0, ras_sel1);
+        let rswap_id = bitfield_u32(&mut b, ac, 0, 3);
+        let ras_val = emit_apply_swap(&mut b, ras_unswapped, rswap_id, &swap_tables);
 
         let kc_sel = bitfield_u32(&mut b, ksel, 0, 31);
         let ka_sel = bitfield_u32(&mut b, ksel, 8, 31);
@@ -612,6 +644,74 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
         b.label(keep_lbl);
     }
 
+    // Z-texture (BPMEM_ZTEX1 / BPMEM_ZTEX2): compute 24-bit depth and optionally write FragDepth
+    let fc_val = b.load(vec4_ty, frag_coord_var);
+    let fc_z = b.extract(f32_ty, fc_val, 2);
+    let mut final_z_f = fc_z;
+    if need_ztex_depth || spec.is_none_or(|pk| pk.fog_enabled) {
+        let ztex_ptr = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c10_i]);
+        let ztex_v = b.load(uvec4_ty, ztex_ptr);
+        let ztex_bias = b.extract(u32_ty, ztex_v, 0);
+        let ztex_fmt = b.extract(u32_ty, ztex_v, 1);
+        let ztex_op = b.extract(u32_ty, ztex_v, 2);
+        let early_z_u = b.extract(u32_ty, ztex_v, 3);
+
+        let f_zmax = b.const_f32(16_777_215.0);
+        let f_inv_zmax = b.const_f32(1.0 / 16_777_215.0);
+        let u_mask24 = b.const_u32(0x00FF_FFFF);
+        let u_s8 = b.const_u32(8);
+        let u_s16 = b.const_u32(16);
+
+        let fc_z_clamped = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[fc_z, f0, f1]);
+        let fc_z_scaled = b.emit_res(op::F_MUL, f32_ty, &[fc_z_clamped, f_zmax]);
+        let fc_z_round = b.emit_res(op::F_ADD, f32_ty, &[fc_z_scaled, f0_5]);
+        let base_z24 = b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[fc_z_round]);
+
+        let raw_tex = b.load(vec4_ty, raw_tex_var_loc);
+        let to_u8 = |b: &mut SpvBuilder, comp: u32| -> u32 {
+            let v = b.extract(f32_ty, raw_tex, comp);
+            let cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[v, f0, f1]);
+            let sc = b.emit_res(op::F_MUL, f32_ty, &[cl, f255]);
+            let rd = b.emit_res(op::F_ADD, f32_ty, &[sc, f0_5]);
+            b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[rd])
+        };
+        let tr = to_u8(&mut b, 0);
+        let tg = to_u8(&mut b, 1);
+        let tb = to_u8(&mut b, 2);
+        let ta = to_u8(&mut b, 3);
+
+        // U8: A, U16: (A << 8) | R, U24: (R << 16) | (G << 8) | B
+        let a_sh8 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ta, u_s8]);
+        let z_u16 = b.emit_res(op::BITWISE_OR, u32_ty, &[a_sh8, tr]);
+        let r_sh16 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[tr, u_s16]);
+        let g_sh8 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[tg, u_s8]);
+        let rg24 = b.emit_res(op::BITWISE_OR, u32_ty, &[r_sh16, g_sh8]);
+        let z_u24 = b.emit_res(op::BITWISE_OR, u32_ty, &[rg24, tb]);
+
+        let is_u8 = b.emit_res(op::I_EQUAL, bool_ty, &[ztex_fmt, c0_u]);
+        let is_u16 = b.emit_res(op::I_EQUAL, bool_ty, &[ztex_fmt, c1_u]);
+        let z_sel1 = b.emit_res(op::SELECT, u32_ty, &[is_u16, z_u16, z_u24]);
+        let z_tex_val = b.emit_res(op::SELECT, u32_ty, &[is_u8, ta, z_sel1]);
+
+        let z_rep_sum = b.emit_res(op::I_ADD, u32_ty, &[ztex_bias, z_tex_val]);
+        let z_add_sum = b.emit_res(op::I_ADD, u32_ty, &[z_rep_sum, base_z24]);
+        let is_add = b.emit_res(op::I_EQUAL, bool_ty, &[ztex_op, c1_u]);
+        let z_comb = b.emit_res(op::SELECT, u32_ty, &[is_add, z_add_sum, z_rep_sum]);
+        let z_masked = b.emit_res(op::BITWISE_AND, u32_ty, &[z_comb, u_mask24]);
+        let z_mod_f_raw = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[z_masked]);
+        let z_mod_f = b.emit_res(op::F_MUL, f32_ty, &[z_mod_f_raw, f_inv_zmax]);
+
+        let is_ztex = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[ztex_op, c0_u]);
+        final_z_f = b.emit_res(op::SELECT, f32_ty, &[is_ztex, z_mod_f, fc_z]);
+
+        if let Some(fd_var) = frag_depth_var {
+            let not_early = b.emit_res(op::I_EQUAL, bool_ty, &[early_z_u, c0_u]);
+            let write_mod = b.emit_res(op::LOGICAL_AND, bool_ty, &[is_ztex, not_early]);
+            let out_depth = b.emit_res(op::SELECT, f32_ty, &[write_mod, z_mod_f, fc_z]);
+            b.store(fd_var, out_depth);
+        }
+    }
+
     // Fog
     let need_fog = spec.is_none_or(|pk| pk.fog_enabled);
     if need_fog {
@@ -624,8 +724,7 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
         b.branch_if(fog_on, fog_lbl, after_fog_lbl, after_fog_lbl);
         b.label(fog_lbl);
         {
-            let fc = b.load(vec4_ty, frag_coord_var);
-            let z = b.extract(f32_ty, fc, 2);
+            let z = final_z_f;
             let vf_ptr = b.access_chain(ptr_ubo_vec4, ubo_var, &[c1_i]);
             let vf = b.load(vec4_ty, vf_ptr);
             let fog_a = b.extract(f32_ty, vf, 1);
@@ -662,9 +761,15 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
     b.store(out_col, final_col);
 
     let mut iface = vec![in_c0, in_c1, frag_coord_var, out_col];
+    if let Some(fd_var) = frag_depth_var {
+        iface.push(fd_var);
+    }
     iface.extend_from_slice(&in_uvs);
     b.entry_point(enums::EXEC_FRAGMENT, main_id, "main", &iface);
     b.exec_mode(main_id, enums::MODE_ORIGIN_UPPER_LEFT, &[]);
+    if frag_depth_var.is_some() {
+        b.exec_mode(main_id, enums::MODE_DEPTH_REPLACING, &[]);
+    }
     b.finish()
 }
 
@@ -888,7 +993,10 @@ fn build_post_compute_spirv(is_fxaa: bool) -> Vec<u32> {
     let dst_row = b.emit_res(op::I_MUL, u32_ty, &[gy, dst_w]);
     let dst_idx = b.emit_res(op::I_ADD, u32_ty, &[dst_row, gx]);
     let dst_ptr = b.access_chain(ptr_ssbo_u32, dst_buf, &[c0_i, dst_idx]);
-    b.store(dst_ptr, out_packed);
+    // XFB presentation is opaque RGB (YUYV scanout has no alpha channel); force A = 0xFF.
+    let alpha_ff = b.const_u32(0xFF00_0000);
+    let out_opaque = b.emit_res(op::BITWISE_OR, u32_ty, &[out_packed, alpha_ff]);
+    b.store(dst_ptr, out_opaque);
 
     b.emit(op::BRANCH, &[done_lbl]);
     b.label(done_lbl);
@@ -896,6 +1004,47 @@ fn build_post_compute_spirv(is_fxaa: bool) -> Vec<u32> {
     b.entry_point(enums::EXEC_GL_COMPUTE, main_id, "main", &[gid_var]);
     b.exec_mode(main_id, enums::MODE_LOCAL_SIZE, &[8, 8, 1]);
     b.finish()
+}
+
+fn emit_apply_swap(b: &mut SpvBuilder, color: u32, table_id: u32, tables: &[u32; 4]) -> u32 {
+    let f32_ty = b.ty_f32();
+    let u32_ty = b.ty_u32();
+    let bool_ty = b.ty_bool();
+    let vec4_ty = b.ty_vec4();
+    let uvec4_ty = b.ty_uvec4();
+
+    let c1 = b.const_u32(1);
+    let c2 = b.const_u32(2);
+    let c3 = b.const_u32(3);
+    let bvec4_ty = b.ty_vec(bool_ty, 4);
+    let select_uvec4 = |b: &mut SpvBuilder, cond: u32, t_v: u32, f_v: u32| -> u32 {
+        let cv = b.construct(bvec4_ty, &[cond, cond, cond, cond]);
+        b.emit_res(op::SELECT, uvec4_ty, &[cv, t_v, f_v])
+    };
+
+    let eq1 = b.emit_res(op::I_EQUAL, bool_ty, &[table_id, c1]);
+    let eq2 = b.emit_res(op::I_EQUAL, bool_ty, &[table_id, c2]);
+    let eq3 = b.emit_res(op::I_EQUAL, bool_ty, &[table_id, c3]);
+    let mut sw = select_uvec4(b, eq1, tables[1], tables[0]);
+    sw = select_uvec4(b, eq2, tables[2], sw);
+    sw = select_uvec4(b, eq3, tables[3], sw);
+
+    let r = b.extract(f32_ty, color, 0);
+    let g = b.extract(f32_ty, color, 1);
+    let bl = b.extract(f32_ty, color, 2);
+    let a = b.extract(f32_ty, color, 3);
+
+    let mut out = [0u32; 4];
+    for (ch, slot) in out.iter_mut().enumerate() {
+        let sel = b.extract(u32_ty, sw, ch as u32);
+        let s1 = b.emit_res(op::I_EQUAL, bool_ty, &[sel, c1]);
+        let s2 = b.emit_res(op::I_EQUAL, bool_ty, &[sel, c2]);
+        let s3 = b.emit_res(op::I_EQUAL, bool_ty, &[sel, c3]);
+        let v1 = b.emit_res(op::SELECT, f32_ty, &[s1, g, r]);
+        let v2 = b.emit_res(op::SELECT, f32_ty, &[s2, bl, v1]);
+        *slot = b.emit_res(op::SELECT, f32_ty, &[s3, a, v2]);
+    }
+    b.construct(vec4_ty, &out)
 }
 
 fn emit_scale_factor(b: &mut SpvBuilder, scale: u32, f1: u32, f2: u32, f4: u32, f0_5: u32) -> u32 {

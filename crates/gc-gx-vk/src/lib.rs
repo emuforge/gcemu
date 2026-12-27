@@ -29,14 +29,15 @@ use gc_gx::xf::{OutputVertex, XfState};
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
 
-use crate::cache::{PipelineKey, TextureCache, TextureKey};
+use crate::cache::{PipelineKey, TextureCache};
 use crate::shaders::{GpuVertex, TevUniforms};
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 pub use crate::worker::WorkerInitInfo;
 use crate::worker::{
-    EfbClearCmd, GpuDrawCall, GxBatchOp, GxCmd, GxFrameBatch, TextureUpload, spawn_worker,
+    BoundTexSlot, EfbClearCmd, GpuDrawCall, GxBatchOp, GxCmd, GxFrameBatch, MAX_SLOT_DRAWS,
+    MAX_SLOT_VERTICES, TextureUpload, spawn_worker,
 };
 
 /// Dedicated-thread Vulkan 1.1+ Flipper GX hardware backend implementing
@@ -163,10 +164,6 @@ impl VulkanGxBackend {
             use_specialized: self.use_specialized,
         };
         self.frontend.submit_fifo_to(bytes, mem1, &mut collector);
-        if !self.active_batch.is_empty() {
-            let batch = self.take_active_batch();
-            let _ = self.cmd_tx.send(GxCmd::SubmitBatch { batch });
-        }
     }
 
     /// Drains the MEM1 GP FIFO ring buffer (`CPReadPointer` -> `CPWritePointer` /
@@ -186,10 +183,6 @@ impl VulkanGxBackend {
             use_specialized: self.use_specialized,
         };
         self.frontend.process_gp_fifo_to(mem1, &mut collector);
-        if !self.active_batch.is_empty() {
-            let batch = self.take_active_batch();
-            let _ = self.cmd_tx.send(GxCmd::SubmitBatch { batch });
-        }
     }
 
     /// Reads a 16-bit CP MMIO register (`0x0C00_0000`).
@@ -394,6 +387,16 @@ impl GxEventSink for VkBatchCollector<'_> {
         let transformed: Vec<OutputVertex> =
             packet.vertices.iter().map(|v| xf.transform_vertex(v, bp)).collect();
 
+        // Flush batch early if approaching per-slot draw or vertex limits.
+        let est_verts = transformed.len().saturating_mul(6);
+        if self.batch.ops.len() >= MAX_SLOT_DRAWS
+            || self.batch.vertices.len().saturating_add(est_verts) >= MAX_SLOT_VERTICES
+        {
+            let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
+            let flushed = std::mem::replace(self.batch, replacement);
+            let _ = self.cmd_tx.send(GxCmd::SubmitBatch { batch: flushed });
+        }
+
         let first_vertex = self.batch.vertices.len() as u32;
         emit_topology_triangles(packet.primitive, &transformed, bp, &mut self.batch.vertices);
         let vertex_count = (self.batch.vertices.len() as u32) - first_vertex;
@@ -402,7 +405,7 @@ impl GxEventSink for VkBatchCollector<'_> {
         }
 
         // Resolve any textures bound by active TEV stages
-        let mut bound_textures: [Option<TextureKey>; 8] = [None; 8];
+        let mut bound_textures: [BoundTexSlot; 8] = [None; 8];
         let num_tev = bp.num_tev_stages();
         for stage in 0..num_tev {
             let tref = bp.regs[reg::TREF as usize + (stage >> 1)];
@@ -413,7 +416,10 @@ impl GxEventSink for VkBatchCollector<'_> {
                     && let Some((entry, newly_updated)) =
                         self.tex_cache.resolve_unit(bp, mem1, unit)
                 {
-                    bound_textures[unit] = Some(entry.key);
+                    let mode0 = bp.tex_units[unit].mode0;
+                    let wrap_s = (mode0 & 3) as u8;
+                    let wrap_t = ((mode0 >> 2) & 3) as u8;
+                    bound_textures[unit] = Some((entry.key, wrap_s, wrap_t));
                     if newly_updated {
                         self.batch
                             .texture_uploads
@@ -431,6 +437,8 @@ impl GxEventSink for VkBatchCollector<'_> {
         let vp_h = xf.viewport.ht.abs() * 2.0;
         let vp_x = xf.viewport.x_orig - x_off as f32 - xf.viewport.wd.abs();
         let vp_y = xf.viewport.y_orig - y_off as f32 - xf.viewport.ht.abs();
+        let near_z = ((xf.viewport.far_z - xf.viewport.z_range) / 16_777_215.0).clamp(0.0, 1.0);
+        let far_z = (xf.viewport.far_z / 16_777_215.0).clamp(0.0, 1.0);
         let (sc_l, sc_t, sc_r, sc_b) = bp.scissor_rect();
 
         self.batch.ops.push(GxBatchOp::Draw(Box::new(GpuDrawCall {
@@ -439,6 +447,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             first_vertex,
             vertex_count,
             viewport: [vp_x, vp_y, vp_w, vp_h],
+            depth_range: [near_z, far_z],
             scissor: [sc_l, sc_t, (sc_r - sc_l).max(1), (sc_b - sc_t).max(1)],
             bound_textures,
         })));
@@ -553,7 +562,8 @@ impl GxEventSink for VkBatchCollector<'_> {
     }
 
     fn on_tex_invalidate(&mut self, _bp: &BpState) {
-        self.tex_cache.invalidate_all();
+        // Content-hashed MEM1 textures are verified per lookup in `TextureCache::resolve_unit`;
+        // avoiding full-cache eviction on `GXInvalidateTexAll` prevents redundant per-frame GPU uploads.
     }
 }
 
@@ -736,6 +746,10 @@ fn build_tev_uniforms(xf: &XfState, bp: &BpState) -> TevUniforms {
         let tu = &bp.tex_units[i];
         u.tex_inv_size[i] = [1.0 / (tu.width() as f32), 1.0 / (tu.height() as f32), 0.0, 0.0];
     }
+
+    let ztex1 = bp.regs[reg::ZTEX_1 as usize] & 0x00FF_FFFF;
+    let ztex2 = bp.regs[reg::ZTEX_2 as usize];
+    u.ztex = [ztex1, ztex2 & 3, (ztex2 >> 2) & 3, u32::from(bp.early_z())];
     u
 }
 
@@ -817,6 +831,14 @@ mod tests {
         let spec_frag = build_specialized_fragment_spirv(&spec_key);
         validate_spirv_words(&spec_frag).expect("specialized fragment SPIR-V invalid");
         run_external_spirv_val("spec_frag", &spec_frag);
+
+        let mut bp_ztex = BpState::default();
+        bp_ztex.write_reg(bp::reg::ZTEX_2, (2 << 2) | 2); // U24 Replace, early_z = false
+        let ztex_key = PipelineKey::from_bp(&bp_ztex, false);
+        assert!(ztex_key.ztex_depth_write);
+        let ztex_frag = build_specialized_fragment_spirv(&ztex_key);
+        validate_spirv_words(&ztex_frag).expect("ztex fragment SPIR-V invalid");
+        run_external_spirv_val("ztex_frag", &ztex_frag);
 
         let fxaa = build_fxaa_compute_spirv();
         validate_spirv_words(&fxaa).expect("FXAA compute SPIR-V invalid");
@@ -1165,5 +1187,210 @@ mod tests {
             assert_eq!(present.new_buffers.len(), 4);
             assert_eq!(present.frame.size, (640, 480));
         }
+    }
+
+    #[test]
+    fn headless_vulkan_ztex_replace_clear_swap_tables_and_per_draw_textures() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let mut mem1 = vec![0u8; 0x20_0000];
+        // Texture 0 at 0x4000: 4x4 RGBA8 Z-texture = 0xFFFFFF (R=255, G=255, B=255, A=0)
+        for i in 0..16 {
+            mem1[0x4000 + i * 2] = 0; // A
+            mem1[0x4000 + i * 2 + 1] = 255; // R
+            mem1[0x4000 + 32 + i * 2] = 255; // G
+            mem1[0x4000 + 32 + i * 2 + 1] = 255; // B
+        }
+        // Texture A at 0x5000: 4x4 RGBA8 solid RED (A=255, R=255, G=0, B=0)
+        for i in 0..16 {
+            mem1[0x5000 + i * 2] = 255; // A
+            mem1[0x5000 + i * 2 + 1] = 255; // R
+            mem1[0x5000 + 32 + i * 2] = 0; // G
+            mem1[0x5000 + 32 + i * 2 + 1] = 0; // B
+        }
+        // Texture B at 0x6000: 4x4 RGBA8 solid GREEN (A=255, R=0, G=255, B=0)
+        for i in 0..16 {
+            mem1[0x6000 + i * 2] = 255; // A
+            mem1[0x6000 + i * 2 + 1] = 0; // R
+            mem1[0x6000 + 32 + i * 2] = 255; // G
+            mem1[0x6000 + 32 + i * 2 + 1] = 0; // B
+        }
+
+        let mut fifo = Vec::new();
+        let push_cp = |buf: &mut Vec<u8>, sub: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(sub);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val24: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.push(reg);
+            buf.push(((val24 >> 16) & 0xFF) as u8);
+            buf.push(((val24 >> 8) & 0xFF) as u8);
+            buf.push((val24 & 0xFF) as u8);
+        };
+        let push_xf = |buf: &mut Vec<u8>, base: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            let hdr = (((words.len() as u32) - 1) << 16) | u32::from(base);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let push_quad = |buf: &mut Vec<u8>, x0: f32, x1: f32, y0: f32, y1: f32, z: f32| {
+            buf.push(0x80); // GX_DRAW_QUADS
+            buf.extend_from_slice(&4u16.to_be_bytes());
+            for (p, uv) in [
+                ([x0, y1, z], [0.0f32, 0.0]),
+                ([x1, y1, z], [1.0, 0.0]),
+                ([x1, y0, z], [1.0, 1.0]),
+                ([x0, y0, z], [0.0, 1.0]),
+            ] {
+                for f in p {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+                for f in uv {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+            }
+        };
+
+        // XF: 1 texgen, identity ortho projection (clip_z = z)
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[0]);
+        push_xf(&mut fifo, xf::addr::NUM_TEX_GENS, &[1]);
+        push_xf(&mut fifo, xf::addr::TEX_MTX_INFO, &[5 << 7]);
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1,
+            ],
+        );
+        push_cp(&mut fifo, 0x50, 1 << 9);
+        push_cp(&mut fifo, 0x60, 1);
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (1 << 21) | (4 << 22));
+
+        // Swap table 1: swap R <-> B (R=2, G=1, B=0, A=3)
+        push_bp(&mut fifo, bp::reg::TEV_KSEL + 2, 2 | (1 << 2));
+        push_bp(&mut fifo, bp::reg::TEV_KSEL + 3, 3 << 2);
+
+        // Draw 0: Full-screen Z-texture clear at clip_z = -1.0 (near plane!) writing Z = 0xFFFFFF
+        // via ZTexOp::Replace + ZTexFormat::U24 (late Z, early_z = false), color = (0,0,0,0).
+        push_bp(&mut fifo, bp::reg::GENMODE, 1);
+        push_bp(&mut fifo, bp::reg::SU_SSIZE, 3);
+        push_bp(&mut fifo, bp::reg::SU_SSIZE + 1, 3);
+        push_bp(&mut fifo, 0x88, 3 | (3 << 10) | (6 << 20)); // 4x4 RGBA8
+        push_bp(&mut fifo, 0x94, 0x4000 >> 5);
+        push_bp(&mut fifo, bp::reg::TREF, 1 << 6);
+        push_bp(&mut fifo, bp::reg::ZCONTROL, 1); // Rgba6Z24, early_z = false
+        push_bp(&mut fifo, bp::reg::ZMODE, 1 | (7 << 1) | (1 << 4)); // test=on, Always, write=on
+        push_bp(&mut fifo, bp::reg::ZTEX_1, 0);
+        push_bp(&mut fifo, bp::reg::ZTEX_2, (2 << 2) | 2); // U24 Replace
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            15 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (7 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        push_quad(&mut fifo, -1.0, 1.0, -1.0, 1.0, -1.0);
+
+        // Draw 1: Left quad at clip_z = -0.5 (mid depth, fails LEqual if Draw 0 wrote Z=0!),
+        // sampling RED texture A through swap table 1 (R <-> B -> BLUE!).
+        push_bp(&mut fifo, bp::reg::ZCONTROL, 1 | (1 << 6)); // early_z = true
+        push_bp(&mut fifo, bp::reg::ZMODE, 1 | (3 << 1) | (1 << 4)); // test=on, LEqual, write=on
+        push_bp(&mut fifo, bp::reg::ZTEX_2, 0); // ZTex disabled
+        push_bp(&mut fifo, 0x94, 0x5000 >> 5); // Texture A (RED)
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            8 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (1 << 2) | (4 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19), // tswap = 1
+        );
+        push_quad(&mut fifo, -0.8, -0.1, -0.5, 0.5, -0.5);
+
+        // Draw 2 (same batch!): Right quad at clip_z = -0.5 sampling GREEN texture B (tswap = 0).
+        push_bp(&mut fifo, 0x94, 0x6000 >> 5); // Texture B (GREEN)
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (4 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19), // tswap = 0
+        );
+        push_quad(&mut fifo, 0.1, 0.8, -0.5, 0.5, -0.5);
+
+        // EFB-to-XFB copy
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, (479 << 10) | 639);
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0001_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo, bp::reg::COPY_Y_SCALE, 256);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | 3);
+
+        let mut sw = SoftwareGx::new(GxRenderConfig::default());
+        let mut sw_mem1 = mem1.clone();
+        sw.submit_fifo_with_mem(&fifo, &mut sw_mem1);
+        let mut sw_rgba = Vec::new();
+        sw.readout_rgba(&mut sw_rgba);
+
+        let mut vk_gx =
+            VulkanGxBackend::new(GxRenderConfig::default()).expect("Vulkan init failed");
+        let mut vk_mem1 = mem1;
+        vk_gx.submit_fifo_with_mem(&fifo, &mut vk_mem1);
+        let mut vk_rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut vk_rgba);
+        assert_eq!((w, h), (640, 480));
+
+        // Left pixel (160, 240): BLUE (RED texture swapped via TEV_KSEL table 1)
+        let left = (240 * 640 + 160) * 4;
+        assert!(
+            sw_rgba[left] < 20 && sw_rgba[left + 1] < 20 && sw_rgba[left + 2] > 235,
+            "SoftwareGx left pixel mismatch: {:?}",
+            &sw_rgba[left..left + 4]
+        );
+        assert!(
+            vk_rgba[left] < 20
+                && vk_rgba[left + 1] < 20
+                && vk_rgba[left + 2] > 235
+                && vk_rgba[left + 3] == 255,
+            "Vulkan left pixel mismatch: {:?}",
+            &vk_rgba[left..left + 4]
+        );
+
+        // Right pixel (480, 240): GREEN (distinct texture B bound in same batch)
+        let right = (240 * 640 + 480) * 4;
+        assert!(
+            sw_rgba[right] < 20 && sw_rgba[right + 1] > 235 && sw_rgba[right + 2] < 20,
+            "SoftwareGx right pixel mismatch: {:?}",
+            &sw_rgba[right..right + 4]
+        );
+        assert!(
+            vk_rgba[right] < 20
+                && vk_rgba[right + 1] > 235
+                && vk_rgba[right + 2] < 20
+                && vk_rgba[right + 3] == 255,
+            "Vulkan right pixel mismatch: {:?}",
+            &vk_rgba[right..right + 4]
+        );
+
+        // Corner pixel (0, 0): opaque black (A=255 forced on XFB blit despite A=0 clear)
+        assert_eq!(&vk_rgba[0..4], &[0, 0, 0, 255]);
     }
 }

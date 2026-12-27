@@ -202,6 +202,8 @@ pub mod enums {
 
     /// ExecutionMode `OriginUpperLeft` (`7`).
     pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+    /// ExecutionMode `DepthReplacing` (`12`).
+    pub const MODE_DEPTH_REPLACING: u32 = 12;
     /// ExecutionMode `LocalSize` (`17`).
     pub const MODE_LOCAL_SIZE: u32 = 17;
 
@@ -241,6 +243,8 @@ pub mod enums {
     pub const BUILTIN_POSITION: u32 = 0;
     /// BuiltIn `FragCoord` (`15`).
     pub const BUILTIN_FRAG_COORD: u32 = 15;
+    /// BuiltIn `FragDepth` (`22`).
+    pub const BUILTIN_FRAG_DEPTH: u32 = 22;
     /// BuiltIn `GlobalInvocationId` (`28`).
     pub const BUILTIN_GLOBAL_INVOCATION_ID: u32 = 28;
     /// BuiltIn `VertexIndex` (`42`).

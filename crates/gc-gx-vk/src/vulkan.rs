@@ -915,15 +915,23 @@ impl VkContext {
             .map_err(|e| format!("vkCreateFramebuffer failed: {e}"))
     }
 
-    /// Creates a texture sampler honoring `filter` and `anisotropy` (`1..=16`).
-    pub fn create_sampler(
+    /// Creates a texture sampler honoring `filter`, `anisotropy` (`1..=16`), and
+    /// Flipper wrap modes (`0 = Clamp`, `1 = Repeat`, `2 = Mirror`).
+    pub fn create_sampler_with_wrap(
         &self,
         filter: TextureFilter,
         anisotropy: u32,
+        wrap_s: u8,
+        wrap_t: u8,
     ) -> Result<vk::Sampler, String> {
         let vk_filter = match filter {
             TextureFilter::Nearest => vk::Filter::NEAREST,
             TextureFilter::Native | TextureFilter::Bilinear => vk::Filter::LINEAR,
+        };
+        let map_wrap = |w: u8| match w & 3 {
+            0 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            1 => vk::SamplerAddressMode::REPEAT,
+            _ => vk::SamplerAddressMode::MIRRORED_REPEAT,
         };
         let aniso_level = (anisotropy.clamp(1, 16) as f32).min(self.max_anisotropy);
         let enable_aniso = aniso_level > 1.0 && self.max_anisotropy > 1.0;
@@ -931,8 +939,8 @@ impl VkContext {
             .mag_filter(vk_filter)
             .min_filter(vk_filter)
             .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
-            .address_mode_u(vk::SamplerAddressMode::REPEAT)
-            .address_mode_v(vk::SamplerAddressMode::REPEAT)
+            .address_mode_u(map_wrap(wrap_s))
+            .address_mode_v(map_wrap(wrap_t))
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
             .anisotropy_enable(enable_aniso)
             .max_anisotropy(aniso_level)
@@ -940,6 +948,43 @@ impl VkContext {
         // SAFETY: `device` is valid.
         unsafe { self.device.create_sampler(&info, None) }
             .map_err(|e| format!("vkCreateSampler failed: {e}"))
+    }
+
+    /// Creates a descriptor pool sized for per-draw graphics texture binding sets.
+    pub fn create_gfx_desc_pool(&self, max_sets: u32) -> Result<vk::DescriptorPool, String> {
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: max_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                descriptor_count: max_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: max_sets * 8,
+            },
+        ];
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(max_sets).pool_sizes(&sizes);
+        // SAFETY: `device` is valid.
+        unsafe { self.device.create_descriptor_pool(&info, None) }
+            .map_err(|e| format!("vkCreateDescriptorPool(gfx) failed: {e}"))
+    }
+
+    /// Allocates one descriptor set from `pool` matching `layout`.
+    pub fn alloc_desc_set_from(
+        &self,
+        pool: vk::DescriptorPool,
+        layout: vk::DescriptorSetLayout,
+    ) -> Result<vk::DescriptorSet, String> {
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(std::slice::from_ref(&layout));
+        // SAFETY: `pool` and `layout` are valid.
+        let mut list = unsafe { self.device.allocate_descriptor_sets(&info) }
+            .map_err(|e| format!("vkAllocateDescriptorSets(pool) failed: {e}"))?;
+        Ok(list.remove(0))
     }
 
     /// Compiles a Vulkan graphics pipeline for `key` (using either the precompiled

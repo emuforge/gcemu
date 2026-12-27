@@ -22,15 +22,19 @@ structural validator. `shaders.rs` generates five shader families, all verified 
    channels and eight texture coordinates.
 2. **Uber-Fragment (`build_uber_fragment_spirv`):** Precompiled at context creation so frame 1
    never stalls on shader compilation. Evaluates up to 16 Flipper TEV combiner stages, `KONST`
-   constants, `TEV_REGISTER 0..3`, 8 bound `sampler2D` texture units, two-clause alpha test
-   (`OpKill`), and fog from `TevUniforms` (`set = 0, binding = 1`).
+   constants, `TEV_REGISTER 0..3`, `TEV_KSEL` RGBA channel swap tables, 8 bound `sampler2D`
+   texture units, two-clause alpha test (`OpKill`), Z-texture depth replacement/addition
+   (`BPMEM_ZTEX1` / `BPMEM_ZTEX2`, `U8`/`U16`/`U24`, `OpExecutionMode DepthReplacing` +
+   `BuiltIn FragDepth`), and fog from `TevUniforms` (`set = 0, binding = 1`).
 3. **Specialized TEV Fragment (`build_specialized_fragment_spirv`):** Emits streamlined unrolled
    SPIR-V fragment shaders keyed by `PipelineKey` (exact active stage count, dead-code elimination
-   of disabled alpha test and fog), cached in memory and backed by a disk-persisted
-   `VkPipelineCache` at `<cache_dir>/vk-pipeline-cache.bin`.
+   of disabled alpha test and fog, and conditional `DepthReplacing` emission only when
+   `ztex_op != 0 && !early_z` so normal 3D draws preserve hardware Early-Z), cached in memory and
+   backed by a disk-persisted `VkPipelineCache` at `<cache_dir>/vk-pipeline-cache.bin`.
 4. **Deinterlace and EFB-to-XFB Blit Compute (`build_deinterlace_blit_spirv`):** `8x8` compute
    pass supporting progressive copy, `Bob`, `Blend` (vertical 50/50 scanline blend), and `Weave`
-   (interleaving current and previous field buffers).
+   (interleaving current and previous field buffers), forcing opaque alpha (`0xFF`) to match
+   Flipper's alpha-less YUV422 XFB scanout.
 5. **Post-Process FXAA Compute (`build_fxaa_compute_spirv`):** `8x8` compute pass performing
    4-neighbor luma contrast edge detection and directional anti-aliasing.
 
@@ -43,8 +47,11 @@ Following emuforge's `MTGS` worker pattern (`worker.rs`):
 - The CPU/bus thread collects parsed draws, EFB clears, and dirty texture uploads into recycled
   `GxFrameBatch` buffers sent over a bounded channel (`SyncSender<GxCmd>`) and returned via
   `Receiver<GxFrameBatch>`, avoiding steady-state per-frame allocations.
-- Dual `FrameSlot`s with per-slot fences enable 1-frame CPU/GPU overlap, while EFB-to-XFB and
-  EFB-to-Texture copies synchronize cleanly when MEM1 readback is requested.
+- Dual `FrameSlot`s with per-slot fences, 4,096-draw dynamic UBO rings, and per-slot resettable
+  descriptor pools (`ds_gfx_pool` + cached binding sets per distinct `[Option<(TextureKey, wrap_s, wrap_t)>; 8]`)
+  batch all draws between EFB copies into a single render pass with exact per-draw texture and
+  3x3 wrap-mode (`Clamp`/`Repeat`/`Mirror`) sampler bindings. EFB-to-XFB and EFB-to-Texture copies
+  synchronize cleanly when MEM1 readback is requested.
 
 ## Scaling, Filtering, Texture Cache, and Portability
 
