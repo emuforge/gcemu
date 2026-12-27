@@ -140,7 +140,8 @@ Default data directory per platform (override with `--data-dir DIR`):
   settings.txt                  # flat app and GameCube settings
   controls.txt                  # GameCube controller gamepad and keyboard mappings
   hotkeys.txt                   # keyboard hotkeys and gamepad hotkey chords
-  vk-pipeline-cache.bin         # persisted Vulkan pipeline cache
+  shaders/
+    vk-pipeline-cache.bin       # persisted Vulkan pipeline cache
   cards/
     slot_a.sav                  # 16 MiB (2043-block) Memory Card in Slot A
     slot_b.sav                  # 16 MiB (2043-block) Memory Card in Slot B
@@ -157,13 +158,24 @@ stored outside savestates so loading an older savestate never overwrites player 
 
 ## Platform notes and `forge-c` live core
 
-- **Linux:** Native `x86_64` and `AArch64` (+ NEON) Gekko JITs, Vulkan 1.1+ threaded Flipper GX
-  rendering with zero-copy Unix `Screen::share` and Linux DMA-BUF presentation, and automatic
-  fallback to the exact 1x software GX renderer. Run `gcemu --install-desktop` to install the
-  desktop entry and icon into `~/.local/share`.
-- **macOS (Apple Silicon) & Windows:** `gc-gx-vk` includes MoltenVK portability support
-  (`VK_KHR_portability_enumeration` and `VK_KHR_portability_subset`), and `gc-jit` emits native
-  `x86_64` (System V + Win64) and `AArch64` (`MAP_JIT` / AAPCS64) code on `forge-jit-memory`.
+- **Linux:** Native `x86_64` Gekko and DSP JITs (with native AArch64 backends in progress),
+  Vulkan 1.1+ threaded Flipper GX rendering with zero-copy Unix `Screen::share` and Linux DMA-BUF
+  presentation, and automatic fallback to the exact 1x software GX renderer. Run
+  `gcemu --install-desktop` to install the desktop entry and icon into `~/.local/share`.
+- **macOS (Apple Silicon):** Packaged as `gcemu.app` with bundled `libMoltenVK.dylib`,
+  `LSSupportsGameMode`, and `packaging/macos/gcemu.entitlements`
+  (`com.apple.security.cs.allow-jit` for hardened-runtime signing). `gc-gx-vk` loads bundled or
+  Homebrew MoltenVK with `VK_KHR_portability_enumeration` and `VK_KHR_portability_subset`.
+  `forge-jit-memory` provides `MAP_JIT` and 16 KiB `mach_vm_remap` fastmem support; the native
+  AArch64 Gekko and DSP JIT backends are in progress, so ARM64 currently executes through the
+  interpreters for unsupported instructions.
+- **Android (`arm64-v8a`):** Packaged as `org.emuforge.gcemu` (`ForgeActivity` NativeActivity)
+  with an adaptive indigo launcher icon (`packaging/android/`), built-in `"gc"` octagonal-stick
+  touch controls, and Mali/Adreno Vulkan 1.1+ rendering. `forge-jit-memory` provides dual-mapped
+  `memfd` code memory and 4 KiB fastmem support while the native AArch64 Gekko and DSP JIT
+  backends are being completed.
+- **Windows (`x86_64`):** `gc-jit` and `gc-dsp-jit` support Win64 ABI on `forge-jit-memory` with
+  Vulkan 1.1+ rendering and automatic software fallback.
 - **`forge-c` v0.2 live core (`apps/gcemu-core`):** Exports `emuforge_*` symbols via
   `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`libgcemu_core.so`, `libgcemu_core.dylib`, or
   `gcemu_core.dll`) with embedded indigo GameCube controller SVG, 20-control octagonal-stick

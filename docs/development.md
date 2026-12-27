@@ -32,6 +32,19 @@ Build the pure `forge-c` v0.2 live core shared library (`apps/gcemu-core`, outpu
 cargo build --release -p gcemu-core
 ```
 
+Cross-check Android (`arm64-v8a`) and build a local APK using the isolated `../gcemu-forge` scripts:
+
+```text
+ANDROID_HOME=~/Android/Sdk cargo ndk -t arm64-v8a -P 30 clippy -p gcemu -p gcemu-core --lib -- -D warnings
+ANDROID_HOME=~/Android/Sdk ../gcemu-forge/tools/android-apk.sh gcemu org.emuforge.gcemu gcemu target/android/gcemu.apk
+```
+
+On an Apple Silicon Mac with Homebrew `molten-vk`, build and sign a local `gcemu.app` bundle:
+
+```text
+ARCHS=arm64 MOLTENVK=brew ../gcemu-forge/release/build-macos.sh . maclocal
+```
+
 See [Using gcemu](using.md) for all standalone CLI options, controls, and settings, and
 [Performance](performance.md) for verified headless benchmarks and optimization passes.
 

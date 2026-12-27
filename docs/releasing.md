@@ -31,6 +31,27 @@ Verify exported `forge-c` symbols on Linux:
 nm -D target/release/libgcemu_core.so | grep ' T emuforge_'
 ```
 
+### Local macOS (`.app`) and Android (`.apk`) packaging
+
+Packaging assets live under `packaging/`:
+
+- `packaging/macos/gcemu.entitlements`: `com.apple.security.cs.allow-jit` for hardened-runtime
+  signing of `MAP_JIT` code memory (`forge-jit-memory`) as the native AArch64 JIT backends come
+  online.
+- `packaging/android/icon.png` and `packaging/android/background`: adaptive indigo launcher icon
+  (`#0D0E1B`, generated from `assets/logo/gcemu-icon.svg` via
+  `../gcemu-forge/tools/android-icon.sh`).
+
+Build signed local packages with the `../gcemu-forge/release/` scripts:
+
+```text
+# On Apple Silicon macOS (bundles Homebrew libMoltenVK.dylib + gcemu-core .dylib zip)
+ARCHS=arm64 MOLTENVK=brew ../gcemu-forge/release/build-macos.sh . maclocal
+
+# On Linux with Android SDK/NDK installed (produces arm64-v8a APK + libgcemu_core.so zip)
+ANDROID_HOME=~/Android/Sdk ../gcemu-forge/release/build-android.sh . androidlocal
+```
+
 ## Planned CI workflows and published targets
 
 Once `gcemu` moves to upstream `emuforge/forge` and launches on GitHub, `.github/workflows/ci.yml`
