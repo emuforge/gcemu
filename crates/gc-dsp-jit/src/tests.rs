@@ -61,8 +61,8 @@ fn run_lockstep(lle: &mut DspLle, slices: &[u64], mem: &mut TestMem) -> DspJit {
     let mut ref_lle = lle.clone();
     let mut ref_mem = TestMem { mem1: mem.mem1.clone(), aram: mem.aram.clone() };
     let mut jit = DspJit::new();
-    #[cfg(target_arch = "x86_64")]
-    assert!(jit.is_native(), "x86_64 host should activate native DspJit");
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    assert!(jit.is_native(), "x86_64/aarch64 host should activate native DspJit");
 
     for &slice in slices {
         for _ in 0..slice {
@@ -763,4 +763,80 @@ fn round3_inline_ifx_chaining_sr_st_si_and_dram_ar3_burst_match_interpreter() {
             );
         }
     }
+}
+
+#[test]
+fn variant_chain_overflow_to_generic_and_iram_invalidation_match_interpreter() {
+    let mut mem = TestMem::new();
+    let mut lle = setup_base_lle();
+    lle.pc = 0x0180;
+    let prog: &[u16] = &[
+        0xf2c3, // 0180: MADD'LDAX (sensitive to M2/M0, WR, 40-bit mode)
+        0xae00, // 0181: MULXMVZ $AC0, $AX0.L, $AX1.H (sensitive to MUL_UNSIGNED + M2 + 40-bit)
+        0x1b3e, // 0182: SRRI @$AR1, $ACM0 (sensitive to 40-bit saturation + WR1)
+        0x0021, // 0183: HALT
+    ];
+    for (i, &w) in prog.iter().enumerate() {
+        lle.iram[0x0180 + i] = w;
+    }
+    lle.invalidate_iram_cache();
+
+    let mut ref_lle = lle.clone();
+    let mut jit = DspJit::new();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    assert!(jit.is_native());
+
+    // Execute the SAME block PC across 6 distinct `(SR & 0xE000, WR)` combinations to
+    // overflow `MAX_VARIANTS = 4` into the generic tail variant, then re-execute earlier
+    // modes and confirm every variant in the chain stays 100% bit-exact.
+    let configs: [(u16, [u16; 4]); 8] = [
+        (SR_40_MODE_BIT | SR_INT_ENABLE, [0xffff; 4]),
+        (SR_INT_ENABLE, [0xffff; 4]),
+        (SR_40_MODE_BIT | 0x2000 | SR_INT_ENABLE, [0xffff; 4]),
+        (SR_40_MODE_BIT | 0x8000 | SR_INT_ENABLE, [0xffff; 4]),
+        (SR_40_MODE_BIT | 0xa000 | SR_INT_ENABLE, [0x000f, 0x000f, 0xffff, 0xffff]),
+        (0xa000 | SR_INT_ENABLE, [0x0007, 0x0007, 0xffff, 0xffff]),
+        (SR_40_MODE_BIT | SR_INT_ENABLE, [0xffff; 4]),
+        (SR_INT_ENABLE, [0x001f, 0x001f, 0xffff, 0xffff]),
+    ];
+
+    for (idx, &(sr, wr)) in configs.iter().enumerate() {
+        for state in [&mut lle, &mut ref_lle] {
+            state.control_reg = CR_INIT;
+            state.pc = 0x0180;
+            state.sr = sr;
+            state.wr = wr;
+            state.ar = [0x0010, 0x0020, 0x0030, 0x1004];
+            state.ax_l = [0x8123, 0xfedc];
+            state.ax_h = [0x7654, 0x0123];
+            state.ac = [0x0001_8000_1234, -0x0001_0000_5678];
+        }
+        for _ in 0..16 {
+            if ref_lle.is_halted() {
+                break;
+            }
+            ref_lle.step(&mut mem);
+        }
+        jit.run_cycles(&mut lle, 16, &mut mem);
+        assert_eq!(lle, ref_lle, "variant chain mismatch at config #{idx} sr=0x{sr:04x}");
+        assert!(lle.is_halted());
+    }
+
+    // Invalidate IRAM and confirm recompiled variant chain remains exact.
+    lle.control_reg = CR_INIT;
+    ref_lle.control_reg = CR_INIT;
+    lle.pc = 0x0180;
+    ref_lle.pc = 0x0180;
+    lle.iram[0x0181] = 0x7400; // INCM $AC0
+    ref_lle.iram[0x0181] = 0x7400;
+    lle.invalidate_iram_cache();
+    ref_lle.invalidate_iram_cache();
+    for _ in 0..16 {
+        if ref_lle.is_halted() {
+            break;
+        }
+        ref_lle.step(&mut mem);
+    }
+    jit.run_cycles(&mut lle, 16, &mut mem);
+    assert_eq!(lle, ref_lle, "post-invalidation variant mismatch");
 }

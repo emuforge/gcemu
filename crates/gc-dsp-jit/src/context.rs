@@ -1,12 +1,13 @@
-//! Flat `#[repr(C)]` execution context pinned in `RBP` during native DSP JIT execution.
+//! Flat `#[repr(C)]` execution context pinned in `RBP` (`x86_64`) or `x19`
+//! (`aarch64`) during native DSP JIT execution.
 //!
 //! All hot registers (`ar`, `ix`, `wr`, `st`, `ax_l`, `ax_h`, `ac`, `prod`,
 //! `cycles_left`, `cr`, `sr`, `pc`, `control_reg`, `exceptions`, `ifx_event`,
 //! `dram_ptr`, `coef_ptr`, `blocks_ptr`, `reg_stacks_ptr`) sit within signed
-//! `disp8` (`0..128`) of `RBP`, and `reg_stacks` is referenced in place via
+//! `disp8` (`0..128`) of the context base, and `reg_stacks` is referenced in place via
 //! `reg_stacks_ptr` (zero 256-byte stack copying on entry/exit).
 
-#![cfg(target_arch = "x86_64")]
+#![cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #![allow(dead_code)]
 
 use std::mem::offset_of;
@@ -25,6 +26,9 @@ pub const EXIT_FALLBACK: u32 = 3;
 pub const EXIT_WAIT_CHECK: u32 = 4;
 /// Direct IFX helper raised an exception or invalidated IRAM; re-check without re-stepping.
 pub const EXIT_EVENT: u32 = 5;
+/// AArch64 only: a specialized block variant's `SR`-mode / `WR` guard missed, so a
+/// new variant must be compiled for `ctx.pc` and linked behind the missing one.
+pub const EXIT_VARIANT: u32 = 6;
 
 /// C-ABI callback signature for direct IFX reads (`addr >= 0xF000`).
 pub type ReadIfxFn = extern "C" fn(*mut JitContext, u16) -> u32;

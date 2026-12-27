@@ -1,21 +1,27 @@
-//! Native `x86_64` dynamic recompiler for the Nintendo GameCube Macronix 16-bit DSP
-//! built on `forge-jit-memory`.
+//! Native `x86_64` and AArch64 dynamic recompilers for the Nintendo GameCube
+//! Macronix 16-bit DSP built on `forge-jit-memory`.
 //!
-//! Ported from Dolphin's `Core/DSP/Jit/x64/` (`DSPEmitter`, `DSPJitTables`,
-//! `DSPJitArithmetic`, `DSPJitBranch`, `DSPJitExtOps`, `DSPJitLoadStore`,
-//! `DSPJitMultiplier`, `DSPJitCCUtil`; `GPL-2.0-or-later` -> `GPL-3.0-or-later`).
+//! The `x86_64` backend is ported from Dolphin's `Core/DSP/Jit/x64/` (`DSPEmitter`,
+//! `DSPJitTables`, `DSPJitArithmetic`, `DSPJitBranch`, `DSPJitExtOps`,
+//! `DSPJitLoadStore`, `DSPJitMultiplier`, `DSPJitCCUtil`; `GPL-2.0-or-later` ->
+//! `GPL-3.0-or-later`). Dolphin has no AArch64 DSP JIT; the AArch64 backend
+//! (`emit_a64.rs`) reimplements the same bit-exact semantics natively.
 //!
 //! Keeps `crates/gc-dsp` `#![forbid(unsafe_code)]` while accelerating default
-//! hardware-accurate DSP LLE execution on `x86_64` hosts and falling back
-//! transparently to `DspLle::run_cycles` on non-`x86_64` hosts or when executable
+//! hardware-accurate DSP LLE execution on `x86_64` and `aarch64` hosts and falling
+//! back transparently to `DspLle::run_cycles` on other hosts or when executable
 //! code memory is unavailable.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(test, target_arch = "aarch64"))]
+mod a64;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod context;
 #[cfg(target_arch = "x86_64")]
 mod emit;
+#[cfg(any(test, target_arch = "aarch64"))]
+mod emit_a64;
 #[cfg(target_arch = "x86_64")]
 mod x64;
 
@@ -28,7 +34,7 @@ use gc_types::DmaMemory;
 /// Execution statistics collected by [`DspJit`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DspJitStats {
-    /// Total basic blocks compiled into native `x86_64` code.
+    /// Total basic blocks (and block variants) compiled into native code.
     pub compiled_blocks: u64,
     /// Total interpreter fallback single steps (`EXIT_FALLBACK` + `EXIT_SHORT_SLICE`).
     pub fallback_steps: u64,
@@ -36,7 +42,99 @@ pub struct DspJitStats {
     pub cache_resets: u64,
 }
 
+/// Backend shim giving `native` one interface over the `x86_64` and AArch64 emitters.
 #[cfg(target_arch = "x86_64")]
+mod backend {
+    use forge_jit_memory::CodeMemory;
+    use gc_dsp::lle::DspLle;
+
+    pub use crate::emit::{Trampolines, analyze_loop_ends, emit_trampolines};
+
+    /// Maximum specialized variants per block before a generic one ends the chain.
+    pub const MAX_VARIANTS: usize = 1;
+
+    pub struct Compiled {
+        pub ptr: *const u8,
+        pub miss_site: Option<usize>,
+    }
+
+    pub struct Patch {
+        pub site: usize,
+        pub slot: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile(
+        dsp: &DspLle,
+        pc: u16,
+        loop_ends: &[bool; 4096],
+        tramp: &Trampolines,
+        blocks: &[*const u8; 8192],
+        code_base: *const u8,
+        stub: *const u8,
+        code_mem: &mut CodeMemory,
+        out: &mut Vec<Patch>,
+        _generic: bool,
+    ) -> Option<Compiled> {
+        let mut p = Vec::new();
+        let ptr = crate::emit::compile_block(
+            dsp, pc, loop_ends, tramp, blocks, code_base, stub, code_mem, &mut p,
+        )?;
+        out.extend(p.into_iter().map(|s| Patch { site: s.disp_buf_off, slot: s.target_slot }));
+        Some(Compiled { ptr, miss_site: None })
+    }
+
+    /// Bytes re-linking the `jmp rel32` displacement at `site` to `target`.
+    pub fn link_bytes(site: usize, target: usize) -> [u8; 4] {
+        let rel = (target as isize) - ((site + 4) as isize);
+        i32::try_from(rel).expect("DSP JIT CodeMemory fits in rel32").to_le_bytes()
+    }
+}
+
+/// Backend shim giving `native` one interface over the `x86_64` and AArch64 emitters.
+#[cfg(target_arch = "aarch64")]
+mod backend {
+    use forge_jit_memory::CodeMemory;
+    use gc_dsp::lle::DspLle;
+
+    pub use crate::emit_a64::{Compiled, Trampolines, analyze_loop_ends, emit_trampolines};
+
+    /// Maximum specialized variants per block before a generic one ends the chain.
+    pub const MAX_VARIANTS: usize = 4;
+
+    pub struct Patch {
+        pub site: usize,
+        pub slot: usize,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile(
+        dsp: &DspLle,
+        pc: u16,
+        loop_ends: &[bool; 4096],
+        tramp: &Trampolines,
+        blocks: &[*const u8; 8192],
+        code_base: *const u8,
+        stub: *const u8,
+        code_mem: &mut CodeMemory,
+        out: &mut Vec<Patch>,
+        generic: bool,
+    ) -> Option<Compiled> {
+        let mut p = Vec::new();
+        let r = crate::emit_a64::compile_block(
+            dsp, pc, loop_ends, tramp, blocks, code_base, stub, code_mem, &mut p, generic,
+        )?;
+        out.extend(p.into_iter().map(|s| Patch { site: s.site_off, slot: s.target_slot }));
+        Some(r)
+    }
+
+    /// Bytes re-linking the `b` instruction at `site` to `target`.
+    pub fn link_bytes(site: usize, target: usize) -> [u8; 4] {
+        crate::emit_a64::link_bytes(site, target)
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod native {
     use std::collections::HashMap;
 
@@ -45,11 +143,13 @@ mod native {
     use gc_types::DmaMemory;
 
     use crate::DspJitStats;
-    use crate::context::{
-        EXIT_COMPILE, EXIT_DONE, EXIT_EVENT, EXIT_FALLBACK, EXIT_SHORT_SLICE, EXIT_WAIT_CHECK,
-        JitContext,
+    use crate::backend::{
+        MAX_VARIANTS, Patch, Trampolines, analyze_loop_ends, compile, emit_trampolines, link_bytes,
     };
-    use crate::emit::{PatchSite, Trampolines, analyze_loop_ends, compile_block, emit_trampolines};
+    use crate::context::{
+        EXIT_COMPILE, EXIT_DONE, EXIT_EVENT, EXIT_FALLBACK, EXIT_SHORT_SLICE, EXIT_VARIANT,
+        EXIT_WAIT_CHECK, JitContext,
+    };
 
     /// Default executable code cache size (2 MiB, matching Dolphin `COMPILED_CODE_SIZE`).
     const CODE_MEM_BYTES: usize = 2 * 1024 * 1024;
@@ -102,7 +202,7 @@ mod native {
         }
     }
 
-    /// Active `x86_64` native Macronix DSP JIT engine.
+    /// Active native Macronix DSP JIT engine.
     pub struct NativeDspJit {
         code_mem: CodeMemory,
         tramp: Trampolines,
@@ -111,6 +211,8 @@ mod native {
         compile_stub_ptr: *const u8,
         blocks: Box<[*const u8; BLOCK_SLOTS]>,
         pending_links: HashMap<usize, Vec<usize>>,
+        /// Per-slot chain of compiled variants' guard-miss sites (`None` = generic, chain end).
+        variants: HashMap<usize, Vec<Option<usize>>>,
         iram_loop_ends: Box<[bool; 4096]>,
         irom_loop_ends: Box<[bool; 4096]>,
         irom_analyzed: bool,
@@ -157,6 +259,7 @@ mod native {
                 compile_stub_ptr,
                 blocks,
                 pending_links: HashMap::new(),
+                variants: HashMap::new(),
                 iram_loop_ends: Box::new([false; 4096]),
                 irom_loop_ends: Box::new([false; 4096]),
                 irom_analyzed: false,
@@ -174,6 +277,7 @@ mod native {
             self.compile_stub_ptr = self.code_base.wrapping_add(self.tramp.compile_exit_stub);
             self.blocks.fill(self.compile_stub_ptr);
             self.pending_links.clear();
+            self.variants.clear();
             self.last_iram_gen = u32::MAX;
             self.stats.cache_resets = self.stats.cache_resets.wrapping_add(1);
         }
@@ -181,6 +285,7 @@ mod native {
         pub fn invalidate_iram(&mut self) {
             self.blocks[..4096].fill(self.compile_stub_ptr);
             self.pending_links.retain(|&slot, _| slot >= 4096);
+            self.variants.retain(|&slot, _| slot >= 4096);
             self.last_iram_gen = u32::MAX;
             if self.code_mem.used() > self.code_mem.capacity() - 128 * 1024 {
                 self.clear();
@@ -199,10 +304,81 @@ mod native {
                 } else {
                     self.blocks[..4096].fill(self.compile_stub_ptr);
                     self.pending_links.retain(|&slot, _| slot >= 4096);
+                    self.variants.retain(|&slot, _| slot >= 4096);
                 }
                 analyze_loop_ends(dsp, 0x0000, &mut self.iram_loop_ends);
                 self.last_iram_gen = iram_gen;
             }
+        }
+
+        fn compile_variant(
+            &mut self,
+            dsp: &DspLle,
+            pc: u16,
+            generic: bool,
+            patches: &mut Vec<Patch>,
+        ) -> Option<crate::backend::Compiled> {
+            let loop_ends = if pc < 0x1000 { &self.iram_loop_ends } else { &self.irom_loop_ends };
+            compile(
+                dsp,
+                pc,
+                loop_ends,
+                &self.tramp,
+                &self.blocks,
+                self.code_base,
+                self.compile_stub_ptr,
+                &mut self.code_mem,
+                patches,
+                generic,
+            )
+        }
+
+        fn patch_branch(&mut self, site: usize, target_off: usize) {
+            let bytes = link_bytes(site, target_off);
+            let at = self.code_base.wrapping_add(site);
+            // SAFETY: `NativeDspJit` holds exclusive `&mut self` (no code in `self.code_mem`
+            // is executing), `at` points to the 4-byte branch displacement (`x86_64`) or `b`
+            // instruction (AArch64) emitted by our own backend inside `self.code_mem`, and
+            // `target_off` is the offset of a valid compiled block entry.
+            unsafe {
+                self.code_mem.patch(at, &bytes);
+            }
+        }
+
+        /// Compiles a block (or, when `slot` already has a variant chain, the next
+        /// variant) for `pc` and links it into the block table and pending chains.
+        fn compile_at(&mut self, dsp: &DspLle, slot: usize, pc: u16) {
+            let chain_len = self.variants.get(&slot).map_or(0, Vec::len);
+            let generic = chain_len >= MAX_VARIANTS;
+            let mut patches: Vec<Patch> = Vec::new();
+            let compiled = if let Some(c) = self.compile_variant(dsp, pc, generic, &mut patches) {
+                c
+            } else {
+                self.clear();
+                self.ensure_analyzed(dsp);
+                patches.clear();
+                self.compile_variant(dsp, pc, false, &mut patches)
+                    .expect("block must fit after fresh CodeMemory reset")
+            };
+            let target_off = (compiled.ptr as usize) - (self.code_base as usize);
+            let prev_miss = self.variants.get(&slot).and_then(|v| v.last().copied().flatten());
+            if let Some(site) = prev_miss {
+                // Link the previous variant's guard miss straight to the new variant.
+                self.patch_branch(site, target_off);
+            } else {
+                self.blocks[slot] = compiled.ptr;
+            }
+            self.variants.entry(slot).or_default().push(compiled.miss_site);
+            for patch in patches {
+                self.pending_links.entry(patch.slot).or_default().push(patch.site);
+            }
+            if let Some(sites) = self.pending_links.remove(&slot) {
+                let first_off = (self.blocks[slot] as usize) - (self.code_base as usize);
+                for site in sites {
+                    self.patch_branch(site, first_off);
+                }
+            }
+            self.stats.compiled_blocks += 1;
         }
 
         pub fn run_cycles(&mut self, dsp: &mut DspLle, mut cycles: u64, dma: &mut dyn DmaMemory) {
@@ -289,73 +465,10 @@ mod native {
                     EXIT_EVENT => {
                         self.ensure_analyzed(dsp);
                     }
-                    EXIT_COMPILE => {
+                    EXIT_COMPILE | EXIT_VARIANT => {
                         let pc = dsp.pc;
                         if let Some(slot) = pc_to_slot(pc) {
-                            let mut new_patches: Vec<PatchSite> = Vec::new();
-                            let loop_ends = if pc < 0x1000 {
-                                &self.iram_loop_ends
-                            } else {
-                                &self.irom_loop_ends
-                            };
-                            let ptr = if let Some(p) = compile_block(
-                                dsp,
-                                pc,
-                                loop_ends,
-                                &self.tramp,
-                                &self.blocks,
-                                self.code_base,
-                                self.compile_stub_ptr,
-                                &mut self.code_mem,
-                                &mut new_patches,
-                            ) {
-                                p
-                            } else {
-                                self.clear();
-                                self.ensure_analyzed(dsp);
-                                new_patches.clear();
-                                let loop_ends = if pc < 0x1000 {
-                                    &self.iram_loop_ends
-                                } else {
-                                    &self.irom_loop_ends
-                                };
-                                compile_block(
-                                    dsp,
-                                    pc,
-                                    loop_ends,
-                                    &self.tramp,
-                                    &self.blocks,
-                                    self.code_base,
-                                    self.compile_stub_ptr,
-                                    &mut self.code_mem,
-                                    &mut new_patches,
-                                )
-                                .expect("block must fit after fresh CodeMemory reset")
-                            };
-                            self.blocks[slot] = ptr;
-                            for patch in new_patches {
-                                self.pending_links
-                                    .entry(patch.target_slot)
-                                    .or_default()
-                                    .push(patch.disp_buf_off);
-                            }
-                            if let Some(sites) = self.pending_links.remove(&slot) {
-                                let target_off = (ptr as usize) - (self.code_base as usize);
-                                for disp_buf_off in sites {
-                                    let rel = (target_off as isize) - ((disp_buf_off + 4) as isize);
-                                    let disp = i32::try_from(rel)
-                                        .expect("DSP JIT CodeMemory fits in rel32");
-                                    let at = self.code_base.wrapping_add(disp_buf_off);
-                                    // SAFETY: `NativeDspJit` holds exclusive `&mut self` (no code
-                                    // in `self.code_mem` is executing), `at` points to the 4-byte
-                                    // `rel32` displacement of an emitted `jmp rel32` inside
-                                    // `self.code_mem`, and `ptr` is a valid compiled block entry.
-                                    unsafe {
-                                        self.code_mem.patch(at, &disp.to_le_bytes());
-                                    }
-                                }
-                            }
-                            self.stats.compiled_blocks += 1;
+                            self.compile_at(dsp, slot, pc);
                         } else {
                             dsp.step(dma);
                             cycles = cycles.saturating_sub(1);
@@ -402,7 +515,7 @@ mod native {
 /// `CodeMemory` allocation is unsupported.
 #[derive(Debug)]
 pub struct DspJit {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     inner: Option<native::NativeDspJit>,
 }
 
@@ -417,11 +530,11 @@ impl DspJit {
     /// on `x86_64`, or falling back cleanly to interpreter mode if unavailable).
     #[must_use]
     pub fn new() -> Self {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             Self { inner: native::NativeDspJit::try_new() }
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             Self {}
         }
@@ -430,11 +543,11 @@ impl DspJit {
     /// Returns true if the native `x86_64` JIT backend is active.
     #[must_use]
     pub const fn is_native(&self) -> bool {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             self.inner.is_some()
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             false
         }
@@ -443,11 +556,11 @@ impl DspJit {
     /// Returns execution and compilation counters.
     #[must_use]
     pub fn stats(&self) -> DspJitStats {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             self.inner.as_ref().map_or_else(DspJitStats::default, |j| j.stats)
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             DspJitStats::default()
         }
@@ -455,7 +568,7 @@ impl DspJit {
 
     /// Invalidates all compiled IRAM blocks (e.g. after DSP reset or IRAM upload).
     pub fn invalidate_iram(&mut self) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(j) = self.inner.as_mut() {
             j.invalidate_iram();
         }
@@ -463,7 +576,7 @@ impl DspJit {
 
     /// Clears the entire compiled code cache (IRAM and IROM).
     pub fn clear(&mut self) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(j) = self.inner.as_mut() {
             j.clear();
         }
@@ -475,7 +588,7 @@ impl DspJit {
     /// state (`AR`, `IX`, `WR`, `ST`, `CR`, `SR`, `PROD`, `AX`, `AC`, `PC`, `DRAM`,
     /// stacks, exceptions, `step_counter`, and verified idle loops).
     pub fn run_cycles(&mut self, dsp: &mut DspLle, cycles: u64, dma: &mut dyn DmaMemory) {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some(j) = self.inner.as_mut() {
             j.run_cycles(dsp, cycles, dma);
             return;
