@@ -21,5 +21,4 @@ firmware = ["dep:forge-firmware"]
 [dependencies]
 forge-firmware = { workspace = true, optional = true }
 gc-core.workspace = true
-gc-gx-vk.workspace = true
 gc-types.workspace = true

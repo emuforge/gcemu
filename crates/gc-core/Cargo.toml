@@ -13,7 +13,11 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+forge-state.workspace = true
 gc-bus.workspace = true
 gc-cpu.workspace = true
-gc-jit.workspace = true
+gc-dsp.workspace = true
+gc-dvd.workspace = true
+gc-gx.workspace = true
+gc-ipl.workspace = true
 gc-types.workspace = true
