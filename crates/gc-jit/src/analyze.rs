@@ -1,9 +1,10 @@
 //! Fast single-pass basic-block liveness, next-use, and branch-fusion analysis
-//! modeled on Dolphin's `PPCAnalyst` for `gc-jit`'s `x86_64` backend.
+//! modeled on Dolphin's `PPCAnalyst` for `gc-jit`'s `x86_64` and `AArch64` backends.
 
 use gc_cpu::decode;
 
-use crate::backend_x64::MAX_BLOCK_INSNS;
+/// Maximum Gekko instructions compiled into a single basic block.
+pub const MAX_BLOCK_INSNS: usize = 64;
 
 /// Per-instruction static read/write summary used for register caching, dead-CR
 /// elimination, dead-FPRF deferral, and compare-branch fusion.

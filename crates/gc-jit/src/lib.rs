@@ -9,10 +9,14 @@
 
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) mod a64;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", test))]
 pub(crate) mod analyze;
 #[cfg(any(target_arch = "aarch64", test))]
 pub(crate) mod backend_a64;
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) mod backend_a64_fp;
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) mod backend_a64_fpmem;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod backend_x64;
 #[cfg(target_arch = "x86_64")]
@@ -21,6 +25,8 @@ pub(crate) mod code_parts;
 pub(crate) mod context;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod regcache;
+#[cfg(any(target_arch = "aarch64", test))]
+pub(crate) mod regcache_a64;
 pub(crate) mod smc;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod x64;
@@ -28,7 +34,7 @@ pub(crate) mod x64;
 use std::collections::HashMap;
 use std::fmt;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 use forge_jit_memory::{FastmemGuard, FaultInfo};
 use gc_cpu::Gekko;
 use gc_cpu::mmu::{AccessKind, Translation};
@@ -40,18 +46,16 @@ use crate::code_parts::{CodeParts, DEFAULT_PART_BYTES, DEFAULT_PART_COUNT, Dropp
 use crate::context::{
     DISPATCH_LEN, DISPATCH_MASK, DispatchEntry, JitContext, WGP_STAGING_CAP, exit_reason,
 };
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 use crate::smc::MEM1_PAGES;
 use crate::smc::SmcBitmap;
 
 #[cfg(target_arch = "aarch64")]
 use crate::a64::Asm64;
 #[cfg(target_arch = "aarch64")]
-use crate::backend_a64::{MAX_BLOCK_INSNS_A64, compile_block_a64, emit_a64_trampolines};
+use crate::backend_a64::{A64Config, MAX_BLOCK_INSNS_A64, compile_block_a64, emit_a64_trampolines};
 #[cfg(target_arch = "x86_64")]
-use crate::backend_x64::{
-    CompileConfig, FastmemSite, MAX_BLOCK_INSNS, compile_block_x64, emit_x64_trampolines,
-};
+use crate::backend_x64::{CompileConfig, MAX_BLOCK_INSNS, compile_block_x64, emit_x64_trampolines};
 #[cfg(target_arch = "x86_64")]
 use crate::x64::Asm;
 
@@ -134,7 +138,6 @@ struct BlockMeta {
     pc: u32,
     mode: u32,
     code: *const u8,
-    #[cfg(target_arch = "x86_64")]
     code_len: usize,
     #[allow(dead_code)]
     insn_count: u32,
@@ -151,14 +154,14 @@ struct NativeBlock {
     cycles: u32,
     /// `(patch_offset, fallback_offset, target_pc, is_call)` relative to the block start.
     patches: Vec<(usize, usize, u32, bool)>,
-    #[cfg(target_arch = "x86_64")]
-    fastmem_sites: Vec<FastmemSite>,
+    /// Hardware fastmem fault sites: `(fault_offset, stub_offset, is_store)`.
+    fastmem_sites: Vec<(usize, usize, bool)>,
     is_self_spin: bool,
 }
 
 /// Sorted mapping from one faulting hardware-fastmem host PC to its out-of-line
-/// recovery stub, searched inside the async-signal-safe `SIGSEGV` fault callback.
-#[cfg(target_arch = "x86_64")]
+/// recovery stub, searched inside the async-signal-safe `SIGSEGV`/`SIGBUS` callback.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct FastmemFaultEntry {
@@ -171,11 +174,11 @@ struct FastmemFaultEntry {
 
 /// Maximum fastmem fault events buffered during one native execution slice so
 /// multiple returning WGP/mixed-page faults are all backpatched on exit.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 const MAX_PENDING_FAULTS: usize = 64;
 
 /// Single recorded fault event for post-exit backpatching.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct PendingFault {
@@ -186,7 +189,7 @@ struct PendingFault {
 }
 
 /// Maximum ring partitions supported by the async-signal-safe fastmem fault table.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 const MAX_FASTMEM_PARTS: usize = 16;
 
 /// One ring partition's monotonically sorted slice of fastmem fault entries.
@@ -194,7 +197,7 @@ const MAX_FASTMEM_PARTS: usize = 16;
 /// Because each `CodeParts` partition appends blocks strictly monotonically upward,
 /// entries pushed into a partition are ALWAYS sorted by `fault_pc` in O(1) time
 /// with zero sorting ever required, and partition eviction is O(1) `clear()`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct FaultPartSlice {
@@ -204,7 +207,7 @@ struct FaultPartSlice {
     len: usize,
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 impl Default for FaultPartSlice {
     fn default() -> Self {
         Self { range_start: 0, range_end: 0, ptr: core::ptr::null(), len: 0 }
@@ -212,7 +215,7 @@ impl Default for FaultPartSlice {
 }
 
 /// Async-signal-safe context passed to [`fastmem_fault_callback`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 #[repr(C)]
 struct FaultHandlerCtx {
     part_count: usize,
@@ -221,7 +224,7 @@ struct FaultHandlerCtx {
     pending: [PendingFault; MAX_PENDING_FAULTS],
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 impl Default for FaultHandlerCtx {
     fn default() -> Self {
         Self {
@@ -233,11 +236,11 @@ impl Default for FaultHandlerCtx {
     }
 }
 
-/// Async-signal-safe `SIGSEGV` handler callback: locates the ring partition owning
-/// `info.pc`, binary-searches its monotonically sorted `FastmemFaultEntry` slice,
-/// records the fault for post-exit backpatching, and redirects `RIP` straight to
-/// the block's out-of-line stub.
-#[cfg(target_arch = "x86_64")]
+/// Async-signal-safe `SIGSEGV`/`SIGBUS` handler callback: locates the ring partition
+/// owning `info.pc`, binary-searches its monotonically sorted `FastmemFaultEntry`
+/// slice, records the fault for post-exit backpatching, and redirects host PC
+/// straight to the block's out-of-line stub.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 unsafe fn fastmem_fault_callback(ctx_ptr: *mut (), info: FaultInfo) -> Option<usize> {
     if ctx_ptr.is_null() {
         return None;
@@ -278,7 +281,7 @@ unsafe fn fastmem_fault_callback(ctx_ptr: *mut (), info: FaultInfo) -> Option<us
 /// Direct C-ABI MMIO read helper invoked from `FastmemLoadStub` via `mmio_read_tramp`.
 ///
 /// Returns `(val as u64) | ((cost as u64) << 32) | ((irq_now as u64) << 63)`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 unsafe extern "C" fn jit_mmio_read<B: Bus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -321,7 +324,7 @@ unsafe extern "C" fn jit_mmio_read<B: Bus>(
 /// Returns `u64::MAX` (without touching `bus`) if `phys` belongs to a DMA/FIFO-reset
 /// MMIO bank (`PI`, `DI`, `EXI`, or `DSP AR_DMA_CNT`) that requires outer-loop SMC
 /// invalidation, otherwise returns `(cost as u64) | ((irq_now as u64) << 63)`.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 unsafe extern "C" fn jit_mmio_write<B: Bus>(
     ctx_ptr: *mut JitContext,
     phys: u32,
@@ -409,23 +412,25 @@ pub struct GekkoJit {
     has_fma: bool,
     #[cfg(target_arch = "x86_64")]
     has_movbe: bool,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     fastmem_faults: Vec<Vec<FastmemFaultEntry>>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     fault_ctx: Box<FaultHandlerCtx>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     active_fastmem_base: usize,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    active_fastmem_page_size: usize,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     protected_pages: Box<[bool; MEM1_PAGES]>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     pending_unprotect: Vec<usize>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     need_unprotect_all: bool,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_cycle: u64,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_val: u64,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_valid: bool,
     stats: JitStats,
 }
@@ -488,25 +493,17 @@ impl GekkoJit {
                 has_fma: std::is_x86_feature_detected!("fma"),
                 #[cfg(target_arch = "x86_64")]
                 has_movbe: std::is_x86_feature_detected!("movbe"),
-                #[cfg(target_arch = "x86_64")]
                 fastmem_faults: (0..part_count.min(MAX_FASTMEM_PARTS))
                     .map(|_| Vec::new())
                     .collect(),
-                #[cfg(target_arch = "x86_64")]
                 fault_ctx: Box::new(FaultHandlerCtx::default()),
-                #[cfg(target_arch = "x86_64")]
                 active_fastmem_base: 0,
-                #[cfg(target_arch = "x86_64")]
+                active_fastmem_page_size: 4096,
                 protected_pages: Box::new([false; MEM1_PAGES]),
-                #[cfg(target_arch = "x86_64")]
                 pending_unprotect: Vec::new(),
-                #[cfg(target_arch = "x86_64")]
                 need_unprotect_all: false,
-                #[cfg(target_arch = "x86_64")]
                 tb_anchor_cycle: u64::MAX,
-                #[cfg(target_arch = "x86_64")]
                 tb_anchor_val: 0,
-                #[cfg(target_arch = "x86_64")]
                 tb_anchor_valid: false,
                 stats: JitStats::default(),
             };
@@ -522,7 +519,18 @@ impl GekkoJit {
                     l2_smc_off,
                 ) = emit_x64_trampolines();
                 #[cfg(target_arch = "aarch64")]
-                let (bytes, exit_off, dispatch_off, uncomp_off) = emit_a64_trampolines();
+                let (
+                    bytes,
+                    exit_off,
+                    dispatch_off,
+                    uncomp_off,
+                    mmio_read_off,
+                    mmio_write_off,
+                    l2_smc_off,
+                ) = {
+                    let (b, o) = emit_a64_trampolines();
+                    (b, o.exit, o.dispatch, o.uncompiled, o.mmio_read, o.mmio_write, o.l2_smc)
+                };
 
                 if let Some(base) = parts.memory.push(&bytes) {
                     parts.begin();
@@ -538,12 +546,9 @@ impl GekkoJit {
                     jit.ctx.dispatch_ptr = jit.dispatch.as_ptr();
                     jit.ctx.code_pages_ptr = jit.smc.code_pages.as_ptr();
                     jit.ctx.word_bitmap_ptr = jit.smc.word_bitmap.as_ptr();
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        jit.ctx.mmio_read_tramp = base.wrapping_add(mmio_read_off);
-                        jit.ctx.mmio_write_tramp = base.wrapping_add(mmio_write_off);
-                        jit.ctx.l2_smc_tramp = base.wrapping_add(l2_smc_off);
-                    }
+                    jit.ctx.mmio_read_tramp = base.wrapping_add(mmio_read_off);
+                    jit.ctx.mmio_write_tramp = base.wrapping_add(mmio_write_off);
+                    jit.ctx.l2_smc_tramp = base.wrapping_add(l2_smc_off);
                     jit.trampolines = Some(tramp);
                     jit.code = Some(parts);
                 }
@@ -603,17 +608,14 @@ impl GekkoJit {
             self.blocks.clear();
             self.incoming.clear();
             self.smc.clear();
-            #[cfg(target_arch = "x86_64")]
-            {
-                for part in &mut self.fastmem_faults {
-                    part.clear();
-                }
-                for p in 0..self.fastmem_faults.len().min(MAX_FASTMEM_PARTS) {
-                    self.fault_ctx.parts[p].len = 0;
-                }
-                self.pending_unprotect.clear();
-                self.need_unprotect_all = true;
+            for part in &mut self.fastmem_faults {
+                part.clear();
             }
+            for p in 0..self.fastmem_faults.len().min(MAX_FASTMEM_PARTS) {
+                self.fault_ctx.parts[p].len = 0;
+            }
+            self.pending_unprotect.clear();
+            self.need_unprotect_all = true;
             if let Some(tramp) = self.trampolines {
                 self.dispatch.fill(DispatchEntry::empty(tramp.uncompiled));
             }
@@ -632,18 +634,19 @@ impl GekkoJit {
                 return;
             }
             self.stats.range_invalidations += 1;
-            #[cfg(target_arch = "x86_64")]
-            {
-                let start = (phys as usize).min(MEM1_SIZE);
-                let end = start.saturating_add(len as usize).min(MEM1_SIZE);
-                if start < end {
-                    let first_page = start >> 12;
-                    let last_page = (end - 1) >> 12;
-                    for p in first_page..=last_page {
-                        if self.protected_pages[p] {
-                            self.pending_unprotect.push(p);
-                        }
+            let start = (phys as usize).min(MEM1_SIZE);
+            let end = start.saturating_add(len as usize).min(MEM1_SIZE);
+            if start < end {
+                let pages_per_host = (self.active_fastmem_page_size >> 12).max(1);
+                let mask = !(pages_per_host - 1);
+                let first_base = (start >> 12) & mask;
+                let last_base = ((end - 1) >> 12) & mask;
+                let mut base = first_base;
+                while base <= last_base {
+                    if self.protected_pages[base] {
+                        self.pending_unprotect.push(base);
                     }
+                    base += pages_per_host;
                 }
             }
             self.scratch_keys.clear();
@@ -982,32 +985,48 @@ impl GekkoJit {
                 insn_count: c.insn_count,
                 cycles: c.cycles,
                 patches,
-                fastmem_sites: c.fastmem_sites,
+                fastmem_sites: c
+                    .fastmem_sites
+                    .into_iter()
+                    .map(|s| (s.fault_offset, s.stub_offset, s.is_store))
+                    .collect(),
                 is_self_spin: c.is_self_spin,
             })
         }
 
         #[cfg(target_arch = "aarch64")]
         {
-            let _ = mode;
-            let c = compile_block_a64(
-                start_pc,
-                insts,
-                flags.supervisor,
-                flags.fp_enabled,
-                flags.ps_enabled,
-            )?;
+            let cfg = A64Config {
+                mode,
+                fast_mem1_mode: flags.fast_mem1_mode,
+                mem1_len: flags.mem1_len,
+                use_fastmem: flags.use_fastmem,
+                supervisor: flags.supervisor,
+                big_endian: flags.big_endian,
+                fp_enabled: flags.fp_enabled,
+                fp_arith_fast: flags.fp_arith_fast,
+                fp_ni: flags.fp_ni,
+                ps_enabled: flags.ps_enabled,
+                psq_enabled: flags.psq_enabled,
+                gqr0_is_zero: flags.gqr0_is_zero,
+                xer_so_zero: flags.xer_so_zero,
+            };
+            let c = compile_block_a64(start_pc, insts, cfg)?;
             Some(NativeBlock {
                 code: c.code,
                 insn_count: c.insn_count,
                 cycles: c.cycles,
-                patches: c.branch_patches.into_iter().map(|(o, f, t)| (o, f, t, false)).collect(),
+                patches: c.branch_patches,
+                fastmem_sites: c
+                    .fastmem_sites
+                    .into_iter()
+                    .map(|s| (s.fault_offset, s.stub_offset, s.is_store))
+                    .collect(),
                 is_self_spin: c.is_self_spin,
             })
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn sync_fault_part(&mut self, part_idx: usize) {
         if let Some(code) = &self.code
             && part_idx < MAX_FASTMEM_PARTS
@@ -1024,30 +1043,36 @@ impl GekkoJit {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn sync_fastmem_unprotects<B: Bus>(&mut self, bus: &B) {
+        let pages_per_host = (self.active_fastmem_page_size >> 12).max(1);
         if self.need_unprotect_all {
-            for p in 0..MEM1_PAGES {
-                if self.protected_pages[p] {
-                    bus.fastmem_protect_mem1_page(p, false);
-                    self.protected_pages[p] = false;
+            let mut base = 0usize;
+            while base < MEM1_PAGES {
+                if self.protected_pages[base] {
+                    bus.fastmem_protect_mem1_page(base, false);
+                    self.protected_pages[base] = false;
                 }
+                base += pages_per_host;
             }
             self.pending_unprotect.clear();
             self.need_unprotect_all = false;
             return;
         }
         if !self.pending_unprotect.is_empty() {
+            let mask = !(pages_per_host - 1);
             for p in self.pending_unprotect.drain(..) {
-                if self.protected_pages[p] && self.smc.code_pages[p] == 0 {
-                    bus.fastmem_protect_mem1_page(p, false);
-                    self.protected_pages[p] = false;
+                let base = p & mask;
+                let end = (base + pages_per_host).min(MEM1_PAGES);
+                if self.protected_pages[base]
+                    && self.smc.code_pages[base..end].iter().all(|&c| c == 0)
+                {
+                    bus.fastmem_protect_mem1_page(base, false);
+                    self.protected_pages[base] = false;
                 }
             }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn handle_post_exit_fastmem_backpatch(&mut self) {
         let count = self.fault_ctx.pending_len;
         if count == 0 {
@@ -1083,6 +1108,7 @@ impl GekkoJit {
                 false
             };
 
+            #[cfg(target_arch = "x86_64")]
             if should_patch
                 && let Some(bytes) = Asm::encode_jmp_rel32(pf.fault_pc, pf.stub_pc)
                 && let Some(code) = &mut self.code
@@ -1093,10 +1119,22 @@ impl GekkoJit {
                     entry.patched = 1;
                 }
             }
+
+            #[cfg(target_arch = "aarch64")]
+            if should_patch
+                && let Some(word) = Asm64::encode_b_rel26(pf.fault_pc, pf.stub_pc)
+                && let Some(code) = &mut self.code
+            {
+                let bytes = word.to_le_bytes();
+                // SAFETY: No compiled code runs here, and `pf.fault_pc` is a single 4-byte
+                // AArch64 load/store instruction overwritten by a 4-byte `b rel26` to `pf.stub_pc`.
+                if unsafe { code.patch(pf.fault_pc as *const u8, &bytes) } {
+                    entry.patched = 1;
+                }
+            }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn sync_tb_anchor(&mut self, cpu: &mut Gekko) {
         let saved = cpu.cycles;
         let tb0 = cpu.timebase();
@@ -1153,34 +1191,41 @@ impl GekkoJit {
         let start_cycles = cpu.cycles;
         let tramp = self.trampolines.expect("checked active");
 
-        // Probe hardware 4 GiB fastmem arena on x86_64 (once per run_slice).
-        #[cfg(target_arch = "x86_64")]
+        // Probe hardware 4 GiB fastmem arena (supports both 4 KiB Linux/Android
+        // and 16 KiB Apple Silicon / 64 KiB ARM64 Linux host pages).
+        let host_page_size = bus.fastmem_page_size();
         let arena_base: Option<*mut u8> = {
             let mem1_len_check = bus.mem1().len();
-            if mem1_len_check == MEM1_SIZE && bus.fastmem_page_size() == 4096 {
+            if mem1_len_check == MEM1_SIZE
+                && (4096..=65536).contains(&host_page_size)
+                && host_page_size.is_power_of_two()
+                && MEM1_SIZE.is_multiple_of(host_page_size)
+            {
                 bus.fastmem_arena_base()
             } else {
                 None
             }
         };
-        #[cfg(not(target_arch = "x86_64"))]
-        let arena_base: Option<*mut u8> = None;
 
-        #[cfg(target_arch = "x86_64")]
         {
             let base_usize = arena_base.map_or(0, |p| p as usize);
-            if base_usize != self.active_fastmem_base {
+            let page_sz = if base_usize != 0 { host_page_size } else { 4096 };
+            if base_usize != self.active_fastmem_base || page_sz != self.active_fastmem_page_size {
                 self.active_fastmem_base = base_usize;
+                self.active_fastmem_page_size = page_sz;
                 self.protected_pages.fill(false);
                 self.pending_unprotect.clear();
                 self.need_unprotect_all = false;
                 if base_usize != 0 {
-                    // Re-protect any currently resident compiled code pages in the new arena.
-                    for p in 0..MEM1_PAGES {
-                        if self.smc.code_pages[p] != 0 {
-                            bus.fastmem_protect_mem1_page(p, true);
-                            self.protected_pages[p] = true;
+                    let pages_per_host = (page_sz >> 12).max(1);
+                    let mut base = 0usize;
+                    while base < MEM1_PAGES {
+                        let end = (base + pages_per_host).min(MEM1_PAGES);
+                        if self.smc.code_pages[base..end].iter().any(|&c| c != 0) {
+                            bus.fastmem_protect_mem1_page(base, true);
+                            self.protected_pages[base] = true;
                         }
+                        base += pages_per_host;
                     }
                 }
             }
@@ -1189,8 +1234,7 @@ impl GekkoJit {
             }
         }
 
-        // Install the thread-local hardware fastmem SIGSEGV handler ONCE per `run_slice`.
-        #[cfg(target_arch = "x86_64")]
+        // Install the thread-local hardware fastmem SIGSEGV/SIGBUS handler ONCE per `run_slice`.
         let _fastmem_guard = if let Some(base) = arena_base {
             let ctx_ptr = (&raw mut *self.fault_ctx).cast::<()>();
             // SAFETY: `self.fault_ctx` lives for the entire duration of `_fastmem_guard`
@@ -1200,21 +1244,15 @@ impl GekkoJit {
         } else {
             None
         };
-        #[cfg(target_arch = "x86_64")]
         let fastmem_available = _fastmem_guard.is_some();
-        #[cfg(not(target_arch = "x86_64"))]
-        let fastmem_available = false;
 
         // Hoist invariant host buffer pointers out of the hot execution loop.
         self.ctx.gpr_ptr = cpu.gpr.as_mut_ptr();
         self.ctx.fpr_ptr = cpu.fpr.as_mut_ptr();
         self.ctx.spr_ptr = cpu.spr.as_mut_ptr();
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.ctx.mmio_read_fn = jit_mmio_read::<B> as *const ();
-            self.ctx.mmio_write_fn = jit_mmio_write::<B> as *const ();
-            self.sync_tb_anchor(cpu);
-        }
+        self.ctx.mmio_read_fn = jit_mmio_read::<B> as *const ();
+        self.ctx.mmio_write_fn = jit_mmio_write::<B> as *const ();
+        self.sync_tb_anchor(cpu);
         let mem1 = bus.mem1_mut();
         let mem1_ptr = mem1.as_mut_ptr();
         self.ctx.mem1_ptr = mem1_ptr;
@@ -1254,7 +1292,6 @@ impl GekkoJit {
                 let _ = cpu.step(bus);
                 self.stats.interp_steps += 1;
                 cached_mode = None;
-                #[cfg(target_arch = "x86_64")]
                 self.sync_tb_anchor(cpu);
                 continue;
             }
@@ -1288,33 +1325,25 @@ impl GekkoJit {
                 } else {
                     1
                 };
-                #[cfg(target_arch = "x86_64")]
+                self.ctx.fastmem_ptr =
+                    if f.use_fastmem { arena_base.unwrap_or(mem1_ptr) } else { mem1_ptr };
+                self.ctx.tb_anchor_cycle = self.tb_anchor_cycle;
+                self.ctx.tb_anchor_val = self.tb_anchor_val;
+                self.ctx.mmio_fast_ok = if f.fast_mem1_mode == 2 && self.dbat_wgp_ok {
+                    2
+                } else if f.fast_mem1_mode == 1 {
+                    1
+                } else {
+                    0
+                };
+                let lce = (cpu.spr[spr::HID2] & hid2_bits::LCE) != 0;
+                self.ctx.locked_l1_ptr = if lce
+                    && (f.fast_mem1_mode == 1 || (f.fast_mem1_mode == 2 && self.dbat_l1_ok))
                 {
-                    self.ctx.fastmem_ptr =
-                        if f.use_fastmem { arena_base.unwrap_or(mem1_ptr) } else { mem1_ptr };
-                    self.ctx.tb_anchor_cycle = self.tb_anchor_cycle;
-                    self.ctx.tb_anchor_val = self.tb_anchor_val;
-                    self.ctx.mmio_fast_ok = if f.fast_mem1_mode == 2 && self.dbat_wgp_ok {
-                        2
-                    } else if f.fast_mem1_mode == 1 {
-                        1
-                    } else {
-                        0
-                    };
-                    let lce = (cpu.spr[spr::HID2] & hid2_bits::LCE) != 0;
-                    self.ctx.locked_l1_ptr = if lce
-                        && (f.fast_mem1_mode == 1 || (f.fast_mem1_mode == 2 && self.dbat_l1_ok))
-                    {
-                        cpu.locked_l1.as_mut_ptr()
-                    } else {
-                        core::ptr::null_mut()
-                    };
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                {
-                    let _ = arena_base;
-                    self.ctx.fastmem_ptr = mem1_ptr;
-                }
+                    cpu.locked_l1.as_mut_ptr()
+                } else {
+                    core::ptr::null_mut()
+                };
                 self.ctx.fast_mem1_mode = f.fast_mem1_mode;
                 self.ctx.mode = m;
                 (m, f)
@@ -1342,7 +1371,6 @@ impl GekkoJit {
                             let _ = cpu.step(bus);
                             self.stats.interp_steps += 1;
                             cached_mode = None;
-                            #[cfg(target_arch = "x86_64")]
                             self.sync_tb_anchor(cpu);
                             continue;
                         }
@@ -1355,11 +1383,8 @@ impl GekkoJit {
                 ctx_live = true;
             }
 
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.fault_ctx.pending_len = 0;
-                self.ctx.bus_ptr = (&raw mut *bus).cast::<()>();
-            }
+            self.fault_ctx.pending_len = 0;
+            self.ctx.bus_ptr = (&raw mut *bus).cast::<()>();
             self.ctx.irq_pending = u32::from(async_exc || sync_exc);
             self.ctx.wait_skips = 0;
             self.ctx.pc = cpu.pc;
@@ -1383,11 +1408,8 @@ impl GekkoJit {
                 entry(&raw mut *self.ctx, block_ptr);
             }
 
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.ctx.bus_ptr = core::ptr::null_mut();
-                self.handle_post_exit_fastmem_backpatch();
-            }
+            self.ctx.bus_ptr = core::ptr::null_mut();
+            self.handle_post_exit_fastmem_backpatch();
 
             cpu.msr = self.ctx.msr;
             cpu.pc = self.ctx.pc;
@@ -1436,7 +1458,6 @@ impl GekkoJit {
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
                         cached_mode = None;
-                        #[cfg(target_arch = "x86_64")]
                         self.sync_tb_anchor(cpu);
                     }
                 }
@@ -1444,7 +1465,6 @@ impl GekkoJit {
                     self.stats.smc_hits += 1;
                     let smc_phys = self.ctx.smc_phys;
                     self.invalidate_range(smc_phys, 4);
-                    #[cfg(target_arch = "x86_64")]
                     if fastmem_available {
                         self.sync_fastmem_unprotects(bus);
                     }
@@ -1454,7 +1474,6 @@ impl GekkoJit {
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
                         cached_mode = None;
-                        #[cfg(target_arch = "x86_64")]
                         self.sync_tb_anchor(cpu);
                     }
                 }
@@ -1472,16 +1491,13 @@ impl GekkoJit {
     #[inline]
     fn sync_cpu_to_ctx(cpu: &Gekko, ctx: &mut JitContext) {
         ctx.cr = cpu.cr;
-        #[cfg(target_arch = "x86_64")]
-        {
-            let cr = cpu.cr;
-            for (i, field) in ctx.cr_fields.iter_mut().enumerate() {
-                *field = ((cr >> (28 - i * 4)) & 0xF) as u8;
-            }
-            ctx.xer_so = (cpu.xer >> 31) as u8;
-            ctx.lr = cpu.spr[spr::LR];
-            ctx.ctr = cpu.spr[spr::CTR];
+        let cr = cpu.cr;
+        for (i, field) in ctx.cr_fields.iter_mut().enumerate() {
+            *field = ((cr >> (28 - i * 4)) & 0xF) as u8;
         }
+        ctx.xer_so = (cpu.xer >> 31) as u8;
+        ctx.lr = cpu.spr[spr::LR];
+        ctx.ctr = cpu.spr[spr::CTR];
         ctx.xer = cpu.xer;
         ctx.fpscr = cpu.fpscr;
         ctx.msr = cpu.msr;
@@ -1489,20 +1505,13 @@ impl GekkoJit {
 
     #[inline]
     fn sync_ctx_to_cpu(ctx: &JitContext, cpu: &mut Gekko) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut cr = 0u32;
-            for (i, &field) in ctx.cr_fields.iter().enumerate() {
-                cr |= u32::from(field & 0xF) << (28 - i * 4);
-            }
-            cpu.cr = cr;
-            cpu.spr[spr::LR] = ctx.lr;
-            cpu.spr[spr::CTR] = ctx.ctr;
+        let mut cr = 0u32;
+        for (i, &field) in ctx.cr_fields.iter().enumerate() {
+            cr |= u32::from(field & 0xF) << (28 - i * 4);
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            cpu.cr = ctx.cr;
-        }
+        cpu.cr = cr;
+        cpu.spr[spr::LR] = ctx.lr;
+        cpu.spr[spr::CTR] = ctx.ctr;
         cpu.xer = ctx.xer;
         cpu.fpscr = ctx.fpscr;
         cpu.msr = ctx.msr;
@@ -1567,40 +1576,41 @@ impl GekkoJit {
         self.code.as_mut()?.note(key, code_ptr, target_keys.iter().copied());
         self.smc.mark_block(start_phys, compiled.insn_count, key);
 
-        #[cfg(target_arch = "x86_64")]
+        if self.active_fastmem_base != 0 && compiled.insn_count > 0 {
+            let start = start_phys as usize;
+            let end = start.saturating_add((compiled.insn_count as usize) * 4).min(MEM1_SIZE);
+            if start < end {
+                let pages_per_host = (self.active_fastmem_page_size >> 12).max(1);
+                let mask = !(pages_per_host - 1);
+                let first_base = (start >> 12) & mask;
+                let last_base = ((end - 1) >> 12) & mask;
+                let mut base = first_base;
+                while base <= last_base {
+                    if !self.protected_pages[base] {
+                        bus.fastmem_protect_mem1_page(base, true);
+                        self.protected_pages[base] = true;
+                    }
+                    base += pages_per_host;
+                }
+            }
+        }
+        if !compiled.fastmem_sites.is_empty()
+            && let Some(code) = &self.code
         {
-            if self.active_fastmem_base != 0 && compiled.insn_count > 0 {
-                let start = start_phys as usize;
-                let end = start.saturating_add((compiled.insn_count as usize) * 4).min(MEM1_SIZE);
-                if start < end {
-                    let first_page = start >> 12;
-                    let last_page = (end - 1) >> 12;
-                    for p in first_page..=last_page {
-                        if !self.protected_pages[p] {
-                            bus.fastmem_protect_mem1_page(p, true);
-                            self.protected_pages[p] = true;
-                        }
-                    }
+            let part_idx = code.active_part();
+            if let Some(part_vec) = self.fastmem_faults.get_mut(part_idx) {
+                let base_pc = code_ptr as usize;
+                for &(fault_offset, stub_offset, is_store) in &compiled.fastmem_sites {
+                    part_vec.push(FastmemFaultEntry {
+                        fault_pc: base_pc + fault_offset,
+                        stub_pc: base_pc + stub_offset,
+                        is_store: u8::from(is_store),
+                        patched: 0,
+                        mem1_faults: 0,
+                    });
                 }
             }
-            if !compiled.fastmem_sites.is_empty()
-                && let Some(code) = &self.code
-            {
-                let part_idx = code.active_part();
-                if let Some(part_vec) = self.fastmem_faults.get_mut(part_idx) {
-                    let base_pc = code_ptr as usize;
-                    for s in &compiled.fastmem_sites {
-                        part_vec.push(FastmemFaultEntry {
-                            fault_pc: base_pc + s.fault_offset,
-                            stub_pc: base_pc + s.stub_offset,
-                            is_store: u8::from(s.is_store),
-                            patched: 0,
-                            mem1_faults: 0,
-                        });
-                    }
-                }
-                self.sync_fault_part(part_idx);
-            }
+            self.sync_fault_part(part_idx);
         }
 
         // Install into direct-mapped dispatch table.
@@ -1636,7 +1646,6 @@ impl GekkoJit {
                 pc: start_pc,
                 mode,
                 code: code_ptr,
-                #[cfg(target_arch = "x86_64")]
                 code_len: compiled.code.len(),
                 insn_count: compiled.insn_count,
                 cycles: compiled.cycles,
@@ -1672,12 +1681,16 @@ impl GekkoJit {
             false
         };
         #[cfg(target_arch = "aarch64")]
-        let _ = is_call;
+        let encoded = if is_call {
+            Asm64::encode_bl_rel26(at as usize, target as usize)
+        } else {
+            Asm64::encode_b_rel26(at as usize, target as usize)
+        };
         #[cfg(target_arch = "aarch64")]
-        let patched = if let Some(word) = Asm64::encode_b_rel26(at as usize, target as usize) {
+        let patched = if let Some(word) = encoded {
             let bytes = word.to_le_bytes();
             // SAFETY: No compiled code runs during compilation/linking/unlinking, and `at` is
-            // a 4-byte `b rel26` slot inside an active block in `self.code`.
+            // a 4-byte `b rel26` or `bl rel26` slot inside an active block in `self.code`.
             unsafe { code.patch(at, &bytes) }
         } else {
             false
@@ -1689,7 +1702,6 @@ impl GekkoJit {
 
     fn handle_dropped_partition(&mut self, dropped: Dropped) {
         self.stats.parts_evicted += 1;
-        #[cfg(target_arch = "x86_64")]
         if let Some(part) = self.fastmem_faults.get_mut(dropped.part_index) {
             part.clear();
             self.sync_fault_part(dropped.part_index);
@@ -1712,7 +1724,6 @@ impl GekkoJit {
         let Some(meta) = self.blocks.remove(&key) else {
             return;
         };
-        #[cfg(target_arch = "x86_64")]
         if dropped.is_none() {
             let start = meta.code as usize;
             let end = start.saturating_add(meta.code_len);

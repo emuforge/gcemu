@@ -18,13 +18,11 @@ use core::mem::offset_of;
 use gc_cpu::decode;
 use gc_cpu::regs::{Fpr, cr_bits, fpscr_bits, hid0_bits, msr_bits, spr, xer_bits};
 
+pub use crate::analyze::MAX_BLOCK_INSNS;
 use crate::analyze::{BlockAnalysis, can_fuse_cr_branch};
 use crate::context::{DISPATCH_MASK, DispatchEntry, FpConsts, JitContext, exit_reason};
 use crate::regcache::{FprCache, GprCache, RegFlushSnapshot};
 use crate::x64::{Asm, Cc, JmpPatch, Label, Reg, Xmm};
-
-/// Maximum Gekko instructions compiled into a single basic block.
-pub const MAX_BLOCK_INSNS: usize = 64;
 
 /// Resolved fastmem fault site inside a compiled `x86_64` block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

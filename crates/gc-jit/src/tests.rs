@@ -6,7 +6,7 @@ use gc_types::{Bus, Cost, Cycle};
 
 use crate::GekkoJit;
 use crate::a64::Asm64;
-use crate::backend_a64::{compile_block_a64, emit_a64_trampolines};
+use crate::backend_a64::{A64Config, compile_block_a64, emit_a64_trampolines};
 
 #[derive(Clone)]
 struct JitTestBus {
@@ -372,17 +372,21 @@ fn ring_partition_eviction_unlinks_cleanly_and_continues() {
 
 #[test]
 fn aarch64_neon_emitter_encodes_alu_paired_singles_and_branch_links() {
-    let (tramp, exit_off, dispatch_off, uncomp_off) = emit_a64_trampolines();
+    let (tramp, offs) = emit_a64_trampolines();
     assert!(!tramp.is_empty());
     assert_eq!(tramp.len() & 3, 0);
-    assert!(exit_off > 0 && exit_off < dispatch_off);
-    assert!(dispatch_off < uncomp_off && uncomp_off < tramp.len());
-    // Exit trampoline ends right before `dispatch_off` with `ret` (0xD65F_03C0).
-    let ret_word = u32::from_le_bytes(tramp[dispatch_off - 4..dispatch_off].try_into().unwrap());
+    assert!(offs.exit > 0 && offs.exit < offs.dispatch);
+    assert!(offs.dispatch < offs.uncompiled && offs.uncompiled < offs.mmio_read);
+    assert!(offs.mmio_read < offs.mmio_write && offs.mmio_write < offs.l2_smc);
+    assert!(offs.l2_smc < tramp.len());
+    // Exit trampoline ends right before `dispatch` with `ret` (0xD65F_03C0).
+    let ret_word = u32::from_le_bytes(tramp[offs.dispatch - 4..offs.dispatch].try_into().unwrap());
     assert_eq!(ret_word, 0xD65F_03C0);
 
-    // Verify dynamic `b.cc` patching for both 16-bit (`movz` only) and 32-bit (`movz` + `movk`)
-    // branch targets, plus `slw`/`srw` bit-5 zero masking (`tst w1, #0x20` + `csel w0, wzr, w0, ne`).
+    // Verify block compilation for both 16-bit and 32-bit branch targets, 64-bit `lslv`/`lsrv`
+    // for `slw`/`srw` (zeroing naturally for shift >= 32), NEON `trn1.2d`/`fneg.2d`, and
+    // patchable `b rel26` direct block links.
+    let cfg = A64Config::basic(true, true, true);
     for start_pc in [0x0000_1000u32, 0x8000_1000u32] {
         let insts = [
             d_form(14, 1, 0, 42),            // addi r1, 0, 42
@@ -392,40 +396,31 @@ fn aarch64_neon_emitter_encodes_alu_paired_singles_and_branch_links() {
             x_form(4, 4, 0, 2, 40, false),   // ps_neg f4, f2 (NEON fneg.2d)
             i_form(0x20, false, false),      // b +0x20 (patchable b rel26)
         ];
-        let compiled = compile_block_a64(start_pc, &insts, true, true, true).expect("a64 block");
+        let compiled = compile_block_a64(start_pc, &insts, cfg).expect("a64 block");
         assert_eq!(compiled.insn_count, 6);
         assert_eq!(compiled.code.len(), compiled.words.len() * 4);
         assert_eq!(compiled.branch_patches.len(), 1);
-        let (patch_byte_off, fallback_byte_off, target_pc) = compiled.branch_patches[0];
+        let (patch_byte_off, fallback_byte_off, target_pc, is_call) = compiled.branch_patches[0];
         assert_eq!(target_pc, start_pc + 0x34);
-        assert_eq!(fallback_byte_off, patch_byte_off + 4);
+        assert!(!is_call);
+        assert!(fallback_byte_off > patch_byte_off);
 
         let patch_word = patch_byte_off / 4;
-        // Patch slot must initially be `b +1` (`0x1400_0001`) into the uncompiled exit right after.
-        assert_eq!(compiled.words[patch_word], 0x1400_0001);
+        // Patch slot must be `b fallback` targeting `fallback_byte_off`.
+        let expected_b = Asm64::encode_b_rel26(patch_byte_off, fallback_byte_off).unwrap();
+        assert_eq!(compiled.words[patch_word], expected_b);
 
-        // Locate the `b.cc` before `patch_word` and verify its signed 19-bit displacement lands
-        // directly on `patch_word` for both 16-bit and 32-bit targets.
-        let b_cc_idx = compiled
-            .words
-            .iter()
-            .position(|&w| (w & 0xFF00_001F) == 0x5400_0003)
-            .expect("expected b.cc limit guard");
-        let raw_imm19 = ((compiled.words[b_cc_idx] >> 5) & 0x7FFFF) as i32;
-        let imm19 = (raw_imm19 << 13) >> 13;
-        assert_eq!((b_cc_idx as i32 + imm19) as usize, patch_word);
-
-        // Verify both `slw` and `srw` emit `tst w1, #0x20` (`0x721B_003F`) followed by
-        // `csel w0, wzr, w0, ne` (`0x1A80_13E0`) so shifts with `(rB & 0x20) != 0` yield 0.
-        let tst_count = compiled.words.iter().filter(|&&w| w == 0x721B_003F).count();
-        let csel_count = compiled.words.iter().filter(|&&w| w == 0x1A80_13E0).count();
-        assert_eq!(tst_count, 2);
-        assert_eq!(csel_count, 2);
+        // Verify 64-bit `lslv` (0x9AC0_2000) and `lsrv` (0x9AC0_2400) for `slw`/`srw`,
+        // plus NEON `trn1.2d` (0x4EC0_2800) and `fneg.2d` (0x6EE0_F800).
+        assert!(compiled.words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x9AC0_2000));
+        assert!(compiled.words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x9AC0_2400));
+        assert!(compiled.words.iter().any(|&w| (w & 0xFFE0_FC00) == 0x4EC0_2800));
+        assert!(compiled.words.iter().any(|&w| (w & 0xFFFF_FC00) == 0x6EE0_F800));
     }
 
-    // Verify `b rel26` patch encoding round-trips exact +/- offset.
-    let encoded = Asm64::encode_b_rel26(0x1000, 0x1020).expect("valid rel26");
-    assert_eq!(encoded, 0x1400_0008); // +8 words = +32 bytes
+    // Verify `b rel26` and `bl rel26` patch encodings round-trip exact +/- offsets.
+    assert_eq!(Asm64::encode_b_rel26(0x1000, 0x1020), Some(0x1400_0008));
+    assert_eq!(Asm64::encode_bl_rel26(0x1000, 0x1020), Some(0x9400_0008));
 }
 
 #[test]
@@ -894,7 +889,7 @@ fn differential_ps_sum_div_cmp_res_rsqrte_fres_frsqrte_frsp_fctiwz_zero_match_in
     assert_eq!(cpu.fpr[24].ps0, 0xFFF8_0000_0000_0000);
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn hardware_fastmem_arena_loads_stores_mmio_wgp_mixed_page_and_smc_match_interpreter() {
     use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
@@ -1349,7 +1344,7 @@ fn bulk_4kib_wgp_staging_and_sync_flush_match_interpreter() {
     assert_eq!(bus.wgp_bytes.len(), 5 * 32);
     assert_eq!(cpu.wgp_buffered_bytes(), 21);
     assert_eq!(ref_cpu.wgp_buffered_bytes(), 21);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         assert!(bus.bulk_calls >= 1, "expected multi-burst write_gather_pipe_bulk call");
         assert_eq!(bus.single_calls, 1, "only the 1 partial head burst should use single write");
@@ -1443,18 +1438,18 @@ fn blr_hardware_rsb_deep_recursion_and_extended_rc_fusion_match_interpreter() {
     assert_eq!(cpu.gpr[20], 0x1008);
     assert_eq!(cpu.gpr[21], 0);
     assert_eq!(cpu.gpr[22], 42);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     assert_eq!(jit.stats().interp_steps, 0);
 }
 
 #[test]
 fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
     use gc_types::map::MEM1_SIZE;
 
     struct R2HwBus {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fastmem: Option<(FastmemRegion, FastmemControl)>,
         mem1_fallback: Vec<u8>,
         dsp_reg: u16,
@@ -1464,7 +1459,7 @@ fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
     }
     impl R2HwBus {
         fn new() -> Self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let aliases = [
                     ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
@@ -1488,7 +1483,7 @@ fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
                 }
             }
             Self {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 fastmem: None,
                 mem1_fallback: vec![0; MEM1_SIZE],
                 dsp_reg: 0x8001,
@@ -1609,28 +1604,28 @@ fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
         }
         fn write_gather_pipe(&mut self, _burst: &[u8; 32], _: Cycle) {}
         fn mem1(&self) -> &[u8] {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some((region, _)) = &self.fastmem {
                 return region;
             }
             &self.mem1_fallback
         }
         fn mem1_mut(&mut self) -> &mut [u8] {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some((region, _)) = &mut self.fastmem {
                 return region;
             }
             &mut self.mem1_fallback
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
             self.fastmem.as_ref().map(|(_, ctrl)| ctrl.arena_base())
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fn fastmem_page_size(&self) -> usize {
             self.fastmem.as_ref().map_or(0, |(_, ctrl)| ctrl.page_size())
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
             if let Some((_, ctrl)) = &self.fastmem {
                 let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
@@ -1754,19 +1749,19 @@ fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
 
 #[test]
 fn round3_masked_async_exc_inline_sc_mtmsr_force25bit_and_fast_stores_match_interpreter() {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
     const MEM1_SIZE: usize = 24 * 1024 * 1024;
 
     struct R3Bus {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fastmem: Option<(FastmemRegion, FastmemControl)>,
         mem1_fallback: Vec<u8>,
         wgp_bursts: Vec<[u8; 32]>,
     }
     impl R3Bus {
         fn new() -> Self {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             {
                 let aliases = [
                     ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
@@ -1787,7 +1782,7 @@ fn round3_masked_async_exc_inline_sc_mtmsr_force25bit_and_fast_stores_match_inte
                 }
             }
             Self {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 fastmem: None,
                 mem1_fallback: vec![0u8; MEM1_SIZE],
                 wgp_bursts: Vec::new(),
@@ -1867,28 +1862,28 @@ fn round3_masked_async_exc_inline_sc_mtmsr_force25bit_and_fast_stores_match_inte
             self.wgp_bursts.push(*burst);
         }
         fn mem1(&self) -> &[u8] {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some((region, _)) = &self.fastmem {
                 return region;
             }
             &self.mem1_fallback
         }
         fn mem1_mut(&mut self) -> &mut [u8] {
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             if let Some((region, _)) = &mut self.fastmem {
                 return region;
             }
             &mut self.mem1_fallback
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
             self.fastmem.as_ref().map(|(_, ctrl)| ctrl.arena_base())
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fn fastmem_page_size(&self) -> usize {
             self.fastmem.as_ref().map_or(0, |(_, ctrl)| ctrl.page_size())
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
             if let Some((_, ctrl)) = &self.fastmem {
                 let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
@@ -2051,7 +2046,7 @@ fn round3_masked_async_exc_inline_sc_mtmsr_force25bit_and_fast_stores_match_inte
     );
     assert_eq!(bus.wgp_bursts.len(), 1, "32 bytes of WGP writes must emit 1 exact burst");
     // Only the single latched DECREMENTER delivery at `mtmsr(EE=1)` should step in interpreter!
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     assert!(
         jit.stats().interp_steps <= 2,
         "expected <= 2 interp_steps (latched DEC delivery only), got {}",
