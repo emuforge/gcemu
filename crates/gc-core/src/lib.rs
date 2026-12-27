@@ -1,41 +1,47 @@
-//! Top-level Nintendo GameCube [`Machine`] coordinator (M6/M7).
+//! Top-level Nintendo GameCube [`Machine`] coordinator (M6/M7/M8/M9).
 //!
 //! `gc-core` is a pure Rust emulation library with zero windowing, audio-device,
 //! gamepad-driver, or front-end dependencies (`#![forbid(unsafe_code)]`).
 //!
 //! It wires together:
 //! - [`gc_cpu::Gekko`] (IBM Gekko PowerPC 750CXe interpreter)
+//! - [`gc_jit::GekkoJit`] (native `x86_64` and `AArch64` dynamic recompiler)
 //! - [`gc_bus::SystemBus`] (486 MHz `Deadline` scheduler, 24 MiB MEM1, 16 MiB
 //!   ARAM, PI, MI, VI, SI + 4-port GC controllers, EXI + Slot A/B 16 MiB Memory Cards)
 //! - [`gc_dvd::DvdInterface`] + [`gc_dvd::DiscImage`] (RVZ/WIA/ISO/CISO/GCZ/DOL/ELF)
 //! - [`gc_dsp::Dsp`] (Macronix DSP LLE with `free_dsp_rom` default + optional HLE,
 //!   ARAM/Audio DMA, Audio Interface)
-//! - [`gc_gx::SoftwareGx`] (CP/XF/BP/TEV/PE frontend + 1x software renderer, with
-//!   an optional external [`GxEventSink`] hook for `gc-gx-vk`)
+//! - [`ActiveGx`] wrapping [`gc_gx::SoftwareGx`] (1x reference software renderer)
+//!   and [`gc_gx_vk::VulkanGxBackend`] (dedicated-thread Vulkan 1.1+ renderer)
 //! - [`gc_ipl::ExiIplDevice`] + HLE BS2 / Apploader boot
 #![forbid(unsafe_code)]
 
 pub mod boot;
 pub mod bridge;
+pub mod gx;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use forge_state::{StateIo, Stateful};
-use gc_bus::{MemoryCard, SystemBus};
+use gc_bus::MemoryCard;
 use gc_cpu::Gekko;
 use gc_dsp::Dsp;
 use gc_dvd::{DiscIdentity, DiscImage, DvdInterface};
-use gc_gx::{GxEventSink, SoftwareGx};
+use gc_gx::GxEventSink;
 use gc_ipl::ExiIplDevice;
+use gc_jit::{GekkoJit, JitDiff, JitStats};
 use gc_types::map::{ARAM_SIZE, MEM1_SIZE};
 use gc_types::{
-    CpuMode, Cycle, DeinterlaceMode, DiscError, DiscSpeed, DspInterface, DspMode, GpuMode,
-    GxBackend, GxRenderConfig, PadInput, PowerOn, RumbleCommand, VideoStandard,
+    Bus, Cost, CpuMode, Cycle, DeinterlaceMode, DiscError, DiscSpeed, DspInterface, DspMode,
+    GpuMode, GxRenderConfig, PadInput, PowerOn, RumbleCommand, VideoStandard,
 };
 
 pub use boot::{BootError, BootSummary};
-pub use bridge::CoreBus;
+pub use bridge::{BusState, CoreBus};
 pub use gc_dvd::{DiscFormat, identify_bytes, identify_path};
+#[cfg(unix)]
+pub use gc_gx_vk::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
+pub use gx::ActiveGx;
 
 /// Result metadata produced by [`Machine::step_frame`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -60,8 +66,10 @@ pub struct Machine {
     pub power_on: PowerOn,
     /// Gekko PowerPC 750CXe CPU state.
     pub cpu: Gekko,
+    /// Native `x86_64` / `AArch64` Gekko dynamic recompiler (`gc-jit`).
+    pub jit: GekkoJit,
     /// Unified Flipper bus (MEM1, ARAM, scheduler, PI, MI, VI, SI, EXI, Memory Cards).
-    pub bus: SystemBus,
+    pub bus: BusState,
     /// Flipper Drive Interface (`0x0C00_6000`).
     pub di: DvdInterface,
     /// Mounted optical disc or standalone executable (excluded from savestates).
@@ -70,8 +78,8 @@ pub struct Machine {
     pub identity: Option<DiscIdentity>,
     /// Macronix DSP + ARAM/Audio DMA + Audio Interface (`0x0C00_5000` / `0x0C00_6C00`).
     pub dsp: Dsp,
-    /// Flipper GX frontend (CP/XF/BP/TEV/PE) and 1x reference software renderer.
-    pub gx: SoftwareGx,
+    /// Active Flipper GX backend (`SoftwareGx` 1x or `VulkanGxBackend`).
+    pub gx: ActiveGx,
     /// EXI Channel 0 Device 1 (HLE IPL MaskROM, SRAM, RTC, UART `OSReport`).
     pub ipl: ExiIplDevice,
     /// Active CPU execution mode (`Automatic`, `Jit`, or `Interpreter`).
@@ -86,6 +94,8 @@ pub struct Machine {
     pub boot_summary: Option<BootSummary>,
     /// Apploader `OSReport` lines captured during boot.
     apploader_reports: Vec<String>,
+    /// Reusable DMA dirty-range staging list for JIT SMC invalidation.
+    dma_dirty: Vec<(u32, u32)>,
     /// Reusable RGBA8 framebuffer populated on every [`Self::step_frame`].
     framebuffer_rgba: Vec<u8>,
     /// Framebuffer width in pixels from the most recent frame.
@@ -111,14 +121,16 @@ impl Machine {
     pub fn new(power_on: PowerOn, video: VideoStandard, dsp_mode: DspMode) -> Self {
         let mut cpu = Gekko::new();
         cpu.reset();
-        let bus = SystemBus::new(power_on, video);
+        let jit = GekkoJit::new();
+        let bus = BusState::new(power_on, video);
         let di = DvdInterface::new(DiscSpeed::Console);
         let dsp = Dsp::new(dsp_mode);
-        let gx = SoftwareGx::new(GxRenderConfig::default());
+        let gx = ActiveGx::software(GxRenderConfig::default());
         let ipl = ExiIplDevice::new(power_on, video);
         let mut machine = Self {
             power_on,
             cpu,
+            jit,
             bus,
             di,
             disc: None,
@@ -132,6 +144,7 @@ impl Machine {
             deinterlace: DeinterlaceMode::default(),
             boot_summary: None,
             apploader_reports: Vec::new(),
+            dma_dirty: Vec::with_capacity(16),
             framebuffer_rgba: Vec::with_capacity(640 * 528 * 4),
             fb_width: 0,
             fb_height: 0,
@@ -157,20 +170,90 @@ impl Machine {
             gx: &mut self.gx,
             ipl: &mut self.ipl,
             gx_sink: None,
+            dma_dirty: &mut self.dma_dirty,
             field_ready: false,
             last_field_even: self.last_field_even,
         };
         f(&mut bridge)
     }
 
-    /// Selects the active CPU execution mode.
+    /// Initializes or switches the Flipper GX rendering backend (`Automatic`,
+    /// `Vulkan`, or `Software`) with `config` and optional disk pipeline cache dir.
+    ///
+    /// - `GpuMode::Vulkan`: fails if Vulkan 1.1+ initialization fails.
+    /// - `GpuMode::Automatic`: tries Vulkan and transparently falls back to
+    ///   `SoftwareGx` when headless or when no compatible Vulkan GPU is present.
+    /// - `GpuMode::Software`: uses the exact 1x software renderer.
+    ///
+    /// # Errors
+    /// Returns an error string only when `mode == GpuMode::Vulkan` and Vulkan
+    /// initialization fails.
+    pub fn init_gpu(
+        &mut self,
+        mode: GpuMode,
+        config: GxRenderConfig,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<(), String> {
+        self.gpu_mode = mode;
+        self.deinterlace = config.deinterlace;
+        let prev_frontend = self.gx.frontend().clone();
+        match mode {
+            GpuMode::Software => {
+                let mut next = ActiveGx::software(config);
+                *next.frontend_mut() = prev_frontend;
+                self.gx = next;
+                Ok(())
+            }
+            GpuMode::Vulkan => {
+                let mut next = ActiveGx::vulkan(config, cache_dir)?;
+                *next.frontend_mut() = prev_frontend;
+                self.gx = next;
+                Ok(())
+            }
+            GpuMode::Automatic => {
+                if let Ok(mut next) = ActiveGx::vulkan(config, cache_dir) {
+                    *next.frontend_mut() = prev_frontend;
+                    self.gx = next;
+                } else {
+                    let mut next = ActiveGx::software(config);
+                    *next.frontend_mut() = prev_frontend;
+                    self.gx = next;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Selects the active CPU execution mode (`Automatic`, `Jit`, or `Interpreter`).
     pub fn set_cpu_mode(&mut self, mode: CpuMode) {
         self.cpu_mode = mode;
     }
 
-    /// Selects the active GPU execution mode.
+    /// Returns true if the native Gekko JIT will execute guest instructions on
+    /// the next [`Self::step_frame`].
+    #[must_use]
+    pub const fn using_jit(&self) -> bool {
+        matches!(self.cpu_mode, CpuMode::Automatic | CpuMode::Jit)
+            && GekkoJit::is_supported()
+            && self.jit.is_active()
+    }
+
+    /// Returns current [`JitStats`] telemetry from [`Self::jit`].
+    #[must_use]
+    pub const fn jit_stats(&self) -> JitStats {
+        self.jit.stats()
+    }
+
+    /// Selects the active GPU execution mode tag (use [`Self::init_gpu`] to
+    /// actually instantiate or switch Vulkan vs Software).
     pub fn set_gpu_mode(&mut self, mode: GpuMode) {
         self.gpu_mode = mode;
+    }
+
+    /// Returns true when the Vulkan 1.1+ backend (`gc-gx-vk`) is active.
+    #[must_use]
+    pub const fn using_vulkan(&self) -> bool {
+        self.gx.is_vulkan()
     }
 
     /// Updates the DSP execution mode (`DspMode::Lle` default or `DspMode::Hle`).
@@ -183,7 +266,7 @@ impl Machine {
         self.di.speed = speed;
     }
 
-    /// Updates GX renderer settings (scale, anisotropy, filter, FXAA, deinterlace).
+    /// Updates GX renderer settings live (scale, anisotropy, filter, FXAA, deinterlace).
     pub fn set_gx_config(&mut self, config: GxRenderConfig) {
         self.deinterlace = config.deinterlace;
         self.gx.set_config(config);
@@ -204,6 +287,62 @@ impl Machine {
     #[must_use]
     pub fn framebuffer(&self) -> (&[u8], u32, u32) {
         (&self.framebuffer_rgba, self.fb_width, self.fb_height)
+    }
+
+    /// Computes the active VI XFB dimensions (`width, height`) clamped to EFB
+    /// bounds (`1..=640`, `1..=528`) for zero-copy Vulkan presentation.
+    #[must_use]
+    pub fn active_display_dims(&self) -> (u16, u16) {
+        let w = if self.fb_width > 0 {
+            let scale = self.gx.config().render_scale.max(1);
+            (self.fb_width / scale).clamp(1, 640) as u16
+        } else {
+            640
+        };
+        let h = if self.fb_height > 0 {
+            let scale = self.gx.config().render_scale.max(1);
+            (self.fb_height / scale).clamp(1, 528) as u16
+        } else if self.video.is_pal50() {
+            528
+        } else {
+            480
+        };
+        (w, h)
+    }
+
+    /// Presents the latest Vulkan frame into an exported Unix opaque-FD ring slot
+    /// for zero-copy `forge_app::Screen::share` / `Screen::shared` presentation.
+    ///
+    /// # Errors
+    /// Returns an error if Vulkan external-memory export fails.
+    #[cfg(unix)]
+    pub fn present_shared_vulkan(
+        &mut self,
+        released_ids: Vec<u32>,
+    ) -> Result<Option<SharedPresent>, String> {
+        let (w, h) = self.active_display_dims();
+        if let Some(vk) = self.gx.as_vulkan_mut() {
+            vk.present_shared(w, h, released_ids)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Presents the latest Vulkan frame into an exported Linux DRM PRIME DMA-BUF slot.
+    ///
+    /// # Errors
+    /// Returns an error if DMA-BUF export fails.
+    #[cfg(unix)]
+    pub fn present_dmabuf_vulkan(
+        &mut self,
+        released_ids: Vec<u32>,
+    ) -> Result<Option<DmabufFrame>, String> {
+        let (w, h) = self.active_display_dims();
+        if let Some(vk) = self.gx.as_vulkan_mut() {
+            vk.present_dmabuf(w, h, released_ids)
+        } else {
+            Ok(None)
+        }
     }
 
     /// Returns the interleaved stereo PCM audio samples produced on the last frame.
@@ -259,6 +398,11 @@ impl Machine {
         self.bus.exi.memcards[slot.min(1)].load_image(bytes)
     }
 
+    /// Ejects the memory card in Slot A (`0`) or Slot B (`1`).
+    pub fn eject_memcard(&mut self, slot: usize) {
+        self.bus.exi.memcards[slot.min(1)] = MemoryCard::empty_unplugged();
+    }
+
     /// Returns the monotonic write generation counter for Slot A (`0`) or Slot B (`1`)
     /// so frontends know when to flush the raw 16 MiB `.raw` file to disk.
     #[must_use]
@@ -281,7 +425,8 @@ impl Machine {
         }
     }
 
-    /// Writes bytes into 24 MiB MEM1 at physical or virtual `0x8000_0000`/`0xC000_0000` address.
+    /// Writes bytes into 24 MiB MEM1 at physical or virtual `0x8000_0000`/`0xC000_0000` address,
+    /// invalidating any overlapping JIT blocks.
     pub fn write_mem1(&mut self, addr: u32, src: &[u8]) {
         let phys = (addr & 0x3FFF_FFFF) as usize;
         if phys >= MEM1_SIZE {
@@ -289,6 +434,9 @@ impl Machine {
         }
         let avail = (MEM1_SIZE - phys).min(src.len());
         self.bus.mem.mem1[phys..phys + avail].copy_from_slice(&src[..avail]);
+        if avail > 0 {
+            self.jit.invalidate_range(phys as u32, avail as u32);
+        }
     }
 
     /// Reads bytes from 16 MiB ARAM.
@@ -327,6 +475,30 @@ impl Machine {
         let identity = identify_bytes(&bytes)?;
         let image = DiscImage::from_bytes(bytes)?;
         self.load_image(image, identity)
+    }
+
+    /// Performs a hot multi-disc swap while the console is powered on, asserting
+    /// DI lid cover interrupt (`CVRINT`) and requiring `ReadDiscID` matching hardware.
+    ///
+    /// # Errors
+    /// Returns [`BootError`] if `path` cannot be opened or is not an optical disc image.
+    pub fn swap_disc_path(&mut self, path: &Path) -> Result<DiscIdentity, BootError> {
+        let identity = identify_path(path)?;
+        let mut image = DiscImage::open(path)?;
+        let disc_size = image
+            .as_drive_mut()
+            .ok_or_else(|| {
+                BootError::Disc(DiscError::UnsupportedFormat("not a disc image".into()))
+            })?
+            .disc_size();
+        self.disc = Some(image);
+        self.identity = Some(identity.clone());
+        self.di.swap_disc(disc_size);
+        self.with_bridge(|b| {
+            b.sync_irqs();
+            b.refresh_deadline();
+        });
+        Ok(identity)
     }
 
     fn load_image(
@@ -369,6 +541,7 @@ impl Machine {
 
     fn reset_hardware(&mut self, power_on: PowerOn) {
         self.cpu.reset();
+        self.jit.clear();
         self.bus.video_standard = self.video;
         self.bus.reset(power_on);
         self.di.reset();
@@ -376,6 +549,7 @@ impl Machine {
         self.gx.reset();
         self.ipl.reset(power_on, self.video);
         self.apploader_reports.clear();
+        self.dma_dirty.clear();
         self.framebuffer_rgba.clear();
         self.fb_width = 0;
         self.fb_height = 0;
@@ -404,6 +578,7 @@ impl Machine {
                     gx: &mut self.gx,
                     ipl: &mut self.ipl,
                     gx_sink: None,
+                    dma_dirty: &mut self.dma_dirty,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -421,6 +596,7 @@ impl Machine {
                     gx: &mut self.gx,
                     ipl: &mut self.ipl,
                     gx_sink: None,
+                    dma_dirty: &mut self.dma_dirty,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -439,6 +615,7 @@ impl Machine {
                     gx: &mut self.gx,
                     ipl: &mut self.ipl,
                     gx_sink: None,
+                    dma_dirty: &mut self.dma_dirty,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -447,20 +624,22 @@ impl Machine {
             None => return Err(BootError::Disc(DiscError::UnsupportedFormat("no media".into()))),
         };
 
+        self.jit.clear();
+        self.dma_dirty.clear();
         self.apploader_reports = reports;
         self.boot_summary = Some(summary.clone());
         Ok(summary)
     }
 
-    /// Advances the console by one complete video field/frame using the built-in
-    /// 1x [`SoftwareGx`] renderer, scanning out the VI XFB into [`Self::framebuffer`]
-    /// and draining stereo audio into [`Self::last_audio_samples`].
+    /// Advances the console by one complete video field/frame using the active
+    /// CPU (`GekkoJit` or `Gekko`) and GX (`VulkanGxBackend` or `SoftwareGx`)
+    /// backends, populating [`Self::framebuffer`] and [`Self::last_audio_samples`].
     pub fn step_frame(&mut self, pads: &[PadInput; 4]) -> FrameResult {
         self.step_frame_inner(pads, None)
     }
 
     /// Advances the console by one complete video field/frame while routing GX
-    /// draw and EFB-copy packets to an external [`GxEventSink`] (such as `gc-gx-vk`).
+    /// draw and EFB-copy packets to an external [`GxEventSink`].
     pub fn step_frame_with_sink<'s>(
         &mut self,
         pads: &[PadInput; 4],
@@ -477,9 +656,9 @@ impl Machine {
         self.bus.pads = *pads;
         let _ = self.bus.take_field_ready();
 
+        let use_jit = self.using_jit();
         let start_cycles = self.cpu.cycles;
         let nominal_frame = self.video.gekko_cycles_per_frame();
-        // Safety cap slightly above one full frame so an uninitialized VI still advances deterministically.
         let hard_limit = start_cycles.saturating_add(nominal_frame);
 
         let mut field_completed = false;
@@ -492,6 +671,7 @@ impl Machine {
                 gx: &mut self.gx,
                 ipl: &mut self.ipl,
                 gx_sink,
+                dma_dirty: &mut self.dma_dirty,
                 field_ready: false,
                 last_field_even: self.last_field_even,
             };
@@ -500,8 +680,20 @@ impl Machine {
             while self.cpu.cycles < hard_limit {
                 let next_evt = bridge.next_event().min(hard_limit);
                 let slice_end = next_evt.max(self.cpu.cycles.saturating_add(1));
-                let _ = self.cpu.run_slice(&mut bridge, slice_end);
+                if use_jit {
+                    let _ = self.jit.run_slice(&mut self.cpu, &mut bridge, slice_end);
+                } else {
+                    let _ = self.cpu.run_slice(&mut bridge, slice_end);
+                }
                 bridge.catch_up(self.cpu.cycles);
+
+                if use_jit && !bridge.dma_dirty.is_empty() {
+                    for (phys, len) in bridge.dma_dirty.drain(..) {
+                        self.jit.invalidate_range(phys, len);
+                    }
+                } else if !bridge.dma_dirty.is_empty() {
+                    bridge.dma_dirty.clear();
+                }
 
                 if bridge.field_ready {
                     bridge.field_ready = false;
@@ -514,13 +706,25 @@ impl Machine {
         };
         self.last_field_even = last_field_even;
 
-        // Scan out the VI XFB (BT.601 YUV422 -> RGBA8 with active deinterlacing).
-        let (w, h) = self.bus.vi.scanout_xfb_rgba(
-            &self.bus.mem.mem1,
-            self.last_field_even,
-            self.deinterlace,
-            &mut self.framebuffer_rgba,
-        );
+        // Produce the RGBA8 framebuffer:
+        // - When Vulkan is active with internal scaling (>1x) or FXAA and VI has an XFB,
+        //   read out the upscaled / post-processed GPU RGBA framebuffer directly.
+        // - Otherwise scan out the VI XFB from MEM1 (which Vulkan's `on_efb_copy` also
+        //   mirrors at 1x, giving exact 1x parity and supporting CPU-written XFBs).
+        let cfg = self.gx.config();
+        let (w, h) = if self.gx.is_vulkan()
+            && self.bus.vi.xfb_top != 0
+            && (cfg.render_scale > 1 || cfg.fxaa)
+        {
+            self.gx.readout_rgba(&mut self.framebuffer_rgba)
+        } else {
+            self.bus.vi.scanout_xfb_rgba(
+                &self.bus.mem.mem1,
+                self.last_field_even,
+                self.deinterlace,
+                &mut self.framebuffer_rgba,
+            )
+        };
         self.fb_width = w;
         self.fb_height = h;
 
@@ -538,6 +742,69 @@ impl Machine {
             cycles: self.cpu.cycles.saturating_sub(start_cycles),
             field_completed,
         }
+    }
+
+    /// Re-scans the current framebuffer synchronously without advancing emulation
+    /// (used after `reset` or `load_state_bytes` so the restored image is immediately visible).
+    pub fn refresh_framebuffer(&mut self) -> (u32, u32) {
+        let (w, h) = self.bus.vi.scanout_xfb_rgba(
+            &self.bus.mem.mem1,
+            self.last_field_even,
+            self.deinterlace,
+            &mut self.framebuffer_rgba,
+        );
+        self.fb_width = w;
+        self.fb_height = h;
+        (w, h)
+    }
+
+    /// Compares architectural CPU state (`PC`, `GPR`, `FPR`, `CR`, `XER`, `FPSCR`,
+    /// `LR`, `CTR`, `cycles`) and 24 MiB `MEM1` against a reference [`Machine`]
+    /// (typically running `CpuMode::Interpreter`) for differential JIT validation.
+    ///
+    /// # Errors
+    /// Returns [`JitDiff`] identifying the first divergent register or MEM1 byte.
+    pub fn compare_against(&self, reference: &Self) -> Result<(), JitDiff> {
+        struct Mem1View<'a>(&'a [u8]);
+        impl Bus for Mem1View<'_> {
+            fn read8(&mut self, _: u32, _: Cycle) -> (u8, Cost) {
+                (0, 0)
+            }
+            fn read16(&mut self, _: u32, _: Cycle) -> (u16, Cost) {
+                (0, 0)
+            }
+            fn read32(&mut self, _: u32, _: Cycle) -> (u32, Cost) {
+                (0, 0)
+            }
+            fn read64(&mut self, _: u32, _: Cycle) -> (u64, Cost) {
+                (0, 0)
+            }
+            fn write8(&mut self, _: u32, _: u8, _: Cycle) -> Cost {
+                0
+            }
+            fn write16(&mut self, _: u32, _: u16, _: Cycle) -> Cost {
+                0
+            }
+            fn write32(&mut self, _: u32, _: u32, _: Cycle) -> Cost {
+                0
+            }
+            fn write64(&mut self, _: u32, _: u64, _: Cycle) -> Cost {
+                0
+            }
+            fn write_gather_pipe(&mut self, _: &[u8; 32], _: Cycle) {}
+            fn external_irq_pending(&self) -> bool {
+                false
+            }
+            fn mem1(&self) -> &[u8] {
+                self.0
+            }
+            fn mem1_mut(&mut self) -> &mut [u8] {
+                &mut []
+            }
+        }
+        let lhs = Mem1View(&self.bus.mem.mem1);
+        let rhs = Mem1View(&reference.bus.mem.mem1);
+        gc_jit::compare_cpu_state(&self.cpu, &reference.cpu, &lhs, &rhs)
     }
 
     /// Serializes the complete console state into a versioned `forge-state` blob
@@ -576,6 +843,8 @@ impl Stateful for Machine {
             self.gx.state(io);
             self.ipl.state(io);
             if io.loading() {
+                self.jit.clear();
+                self.dma_dirty.clear();
                 self.audio_samples.clear();
                 self.with_bridge(|b| {
                     b.sync_irqs();
@@ -590,7 +859,7 @@ impl Stateful for Machine {
 mod tests {
     use forge_state::{StateIo, Stateful};
     use gc_dvd::DOL_HEADER_SIZE;
-    use gc_types::{DspMode, PadInput, PowerOn, VideoStandard};
+    use gc_types::{CpuMode, DspMode, GpuMode, PadInput, PowerOn, VideoStandard};
 
     use super::*;
 
@@ -624,21 +893,34 @@ mod tests {
     }
 
     #[test]
-    fn machine_loads_standalone_dol_and_executes_instructions() {
-        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Lle);
-        let summary = machine.load_bytes(build_mini_dol()).expect("DOL boot");
-        assert_eq!(summary.entry_pc, 0x8000_3100);
-        assert_eq!(machine.cpu.pc, 0x8000_3100);
-
+    fn machine_loads_standalone_dol_and_jit_matches_interpreter() {
+        let dol = build_mini_dol();
         let pads = [PadInput::connected(); 4];
-        let res = machine.step_frame(&pads);
-        assert!(res.field_completed);
-        assert!(machine.cpu.gpr[3] > 0, "DOL loop should increment r3");
+
+        let mut jit_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        jit_m.set_cpu_mode(CpuMode::Jit);
+        let summary = jit_m.load_bytes(dol.clone()).expect("DOL boot (JIT)");
+        assert_eq!(summary.entry_pc, 0x8000_3100);
+
+        let mut ref_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        ref_m.set_cpu_mode(CpuMode::Interpreter);
+        let _ = ref_m.load_bytes(dol).expect("DOL boot (Interpreter)");
+
+        let res_jit = jit_m.step_frame(&pads);
+        let res_ref = ref_m.step_frame(&pads);
+        assert!(res_jit.field_completed);
+        assert!(res_ref.field_completed);
+        assert!(jit_m.cpu.gpr[3] > 0, "DOL loop should increment r3");
+        if jit_m.using_jit() {
+            assert!(jit_m.jit_stats().blocks_compiled > 0);
+        }
+        jit_m.compare_against(&ref_m).expect("JIT and interpreter must match bit-for-bit");
     }
 
     #[test]
     fn machine_savestate_round_trip_excludes_memcard_and_pins_shape() {
         let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Lle);
+        machine.set_cpu_mode(CpuMode::Interpreter);
         let _ = machine.load_bytes(build_mini_dol()).expect("DOL boot");
         let pads = [PadInput::connected(); 4];
         let _ = machine.step_frame(&pads);
@@ -673,19 +955,13 @@ mod tests {
 
         machine.with_bridge(|b| {
             use gc_types::Bus;
-            // Select EXI0 Dev1 (CS = 0b010 << 7 = 0x100)
             b.write32(0xCC00_6800, 0x0000_0100, 0);
-            // Write 4-byte command
             b.write32(0xCC00_6810, cmd_read_font, 0);
-            // Start 4-byte immediate write transfer (TLEN=3<<4, RW=1<<2, TSTART=1)
             b.write32(0xCC00_680C, 0x35, 0);
-            // Start 4-byte immediate read transfer (TLEN=3<<4, RW=0<<2, TSTART=1)
             b.write32(0xCC00_680C, 0x31, 0);
             got_magic = b.read32(0xCC00_6810, 0).0.to_be_bytes();
-            // Deselect CS
             b.write32(0xCC00_6800, 0, 0);
 
-            // Also send an OSReport line via UART (0x0080_0400)
             let cmd_uart = gc_ipl::ExiIplDevice::encode_command(true, gc_ipl::exi::UART_BASE);
             b.write32(0xCC00_6800, 0x0000_0100, 0);
             b.write32(0xCC00_6810, cmd_uart, 0);
@@ -702,14 +978,9 @@ mod tests {
     #[test]
     fn machine_routes_wgp_draws_to_external_gx_event_sink() {
         let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
-        // Build a tiny DOL that writes a 32-byte WGP burst containing a 1-vertex Points draw.
-        // Setup VCD_LO = direct pos (bit 9 = 1 -> 0x0000_0200), VAT0 g0 = F32 XYZ (posfmt=4<<1, poscnt=1 -> 0x0000_0009).
-        // Instead, submit directly via bridge + step_frame_with_sink by placing a simple loop DOL
-        // and issuing a direct WGP write through CoreBus with RecordingSink attached.
         let _ = machine.load_bytes(build_mini_dol()).expect("DOL boot");
         let mut sink = gc_gx::RecordingSink::default();
 
-        // Issue a 32-byte GX FIFO command stream through CoreBus with `sink` attached.
         {
             use gc_types::Bus;
             let mut bridge = CoreBus {
@@ -720,19 +991,17 @@ mod tests {
                 gx: &mut machine.gx,
                 ipl: &mut machine.ipl,
                 gx_sink: Some(&mut sink),
+                dma_dirty: &mut machine.dma_dirty,
                 field_ready: false,
                 last_field_even: false,
             };
             let mut burst = [0u8; 32];
-            // LOAD_CP_REG VCD_LO (0x50) = 0x0000_0200 (Direct Position)
             burst[0] = gc_gx::opcode::LOAD_CP_REG;
             burst[1] = 0x50;
             burst[2..6].copy_from_slice(&0x0000_0200u32.to_be_bytes());
-            // LOAD_CP_REG VAT0_A (0x70) = 0x0000_0009 (XYZ, F32)
             burst[6] = gc_gx::opcode::LOAD_CP_REG;
             burst[7] = 0x70;
             burst[8..12].copy_from_slice(&0x0000_0009u32.to_be_bytes());
-            // DRAW_POINTS (0xB8), 1 vertex, (1.0, 2.0, 3.0)
             burst[12] = 0xB8;
             burst[13..15].copy_from_slice(&1u16.to_be_bytes());
             burst[15..19].copy_from_slice(&1.0f32.to_be_bytes());
@@ -746,15 +1015,18 @@ mod tests {
         assert_eq!(sink.draws[0].vertices.len(), 1);
         assert_eq!(sink.draws[0].vertices[0].position, [1.0, 2.0, 3.0]);
 
-        // Also exercise `step_frame_with_sink` cleanly.
         let pads = [PadInput::connected(); 4];
         let res = machine.step_frame_with_sink(&pads, &mut sink);
         assert!(res.field_completed);
     }
 
     #[test]
-    fn machine_memory_accessors_memcard_and_reset_unload() {
+    fn machine_memory_accessors_memcard_gpu_auto_and_reset_unload() {
         let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Lle);
+        machine.init_gpu(GpuMode::Automatic, GxRenderConfig::default(), None).expect("auto GPU");
+        machine.init_gpu(GpuMode::Software, GxRenderConfig::default(), None).expect("sw GPU");
+        assert!(!machine.using_vulkan());
+
         machine.write_mem1(0x8000_4000, &[0xDE, 0xAD, 0xBE, 0xEF]);
         let mut out = [0u8; 4];
         machine.read_mem1(0x0000_4000, &mut out);

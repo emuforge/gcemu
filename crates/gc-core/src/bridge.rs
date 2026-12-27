@@ -1,20 +1,140 @@
 //! Monomorphized [`gc_types::Bus`] bridge connecting the Gekko CPU to all
 //! Flipper hardware subsystems with zero dynamic dispatch on hot paths.
 
-use gc_bus::{EventKind, ExiDevice, PiAction, SystemBus};
+use forge_state::{StateIo, Stateful};
+use gc_bus::{
+    AudioInterface, EventKind, EventScheduler, ExiDevice, ExpansionInterface, MemoryBacking,
+    MemoryInterface, PiAction, ProcessorInterface, SerialInterface, VideoInterface,
+};
 use gc_dsp::Dsp;
 use gc_dvd::{DiscImage, DvdInterface};
 use gc_gx::cp::{ctrl_bits as cp_ctrl, reg as cp_reg};
-use gc_gx::{
-    BpState, CpState, DrawPacket, EfbCopyRequest, GxEventSink, PeState, SoftwareGx, XfState,
-};
+use gc_gx::{BpState, CpState, DrawPacket, EfbCopyRequest, GxEventSink, PeState, XfState};
 use gc_ipl::ExiIplDevice;
 use gc_types::map::{
-    AI_BASE, CP_BASE, DI_BASE, DSP_BASE, EFB_PHYSICAL_BASE, EFB_UNCACHED_BASE, EXI_BASE,
+    AI_BASE, ARAM_SIZE, CP_BASE, DI_BASE, DSP_BASE, EFB_PHYSICAL_BASE, EFB_UNCACHED_BASE, EXI_BASE,
     GX_FIFO_PHYSICAL_BASE, MEM1_CACHED_BASE, MEM1_SIZE, MEM1_UNCACHED_BASE, MI_BASE,
     MMIO_UNCACHED_BASE, PE_BASE, PI_BASE, SI_BASE, VI_BASE,
 };
-use gc_types::{Bus, Cost, Cycle, DmaMemory, DspInterface, IrqLine, NEVER, PiIrq, Timed};
+use gc_types::{
+    Bus, Cost, Cycle, DmaMemory, DspInterface, IrqLine, NEVER, PadInput, PiIrq, PowerOn,
+    RumbleCommand, Timed, VideoStandard,
+};
+
+use crate::gx::ActiveGx;
+
+/// Send-safe Flipper bus state owned by [`crate::Machine`].
+///
+/// Mirrors `gc_bus::SystemBus` with all concrete `Send` hardware subsystems
+/// (without unused non-`Send` boxed trait slots) so [`crate::Machine`] is
+/// strictly `Send` under `#![forbid(unsafe_code)]`.
+pub struct BusState {
+    /// Pre-allocated 24 MiB MEM1 and 16 MiB ARAM backing store.
+    pub mem: MemoryBacking,
+    /// Single-clock 486 MHz zero-allocation event scheduler.
+    pub scheduler: EventScheduler,
+    /// Processor Interface (`0x0C00_3000`).
+    pub pi: ProcessorInterface,
+    /// Memory Interface (`0x0C00_4000`).
+    pub mi: MemoryInterface,
+    /// Video Interface (`0x0C00_2000`).
+    pub vi: VideoInterface,
+    /// Serial Interface (`0x0C00_6400`) and 4-port GameCube controllers.
+    pub si: SerialInterface,
+    /// Expansion Interface (`0x0C00_6800`) and Slot A/B 16 MiB Memory Cards.
+    pub exi: ExpansionInterface,
+    /// Audio Interface (`0x0C00_6C00`) placeholder preserved for `BUS0` v1 layout.
+    pub ai: AudioInterface,
+    /// Active controller input state for ports 0..3.
+    pub pads: [PadInput; 4],
+    /// Active video standard (`Ntsc`, `Pal`, or `Pal60`).
+    pub video_standard: VideoStandard,
+    /// Last cycle timestamp reached by `CoreBus::catch_up`.
+    pub cycle: Cycle,
+    field_ready: bool,
+    last_field_even: bool,
+}
+
+impl BusState {
+    /// Allocates and initializes a retail GameCube bus state.
+    #[must_use]
+    pub fn new(power_on: PowerOn, video_standard: VideoStandard) -> Self {
+        let mut s = Self {
+            mem: MemoryBacking::new(),
+            scheduler: EventScheduler::new(),
+            pi: ProcessorInterface::new(),
+            mi: MemoryInterface::new(),
+            vi: VideoInterface::new(video_standard, power_on),
+            si: SerialInterface::new(),
+            exi: ExpansionInterface::new(),
+            ai: AudioInterface::new(),
+            pads: [PadInput::default(); 4],
+            video_standard,
+            cycle: 0,
+            field_ready: false,
+            last_field_even: false,
+        };
+        s.vi.si_poll_x_lines = s.si.poll_x_lines();
+        s
+    }
+
+    /// Resets RAM, scheduler, and Flipper peripherals while preserving attached
+    /// Memory Card flash images.
+    pub fn reset(&mut self, power_on: PowerOn) {
+        self.mem.clear();
+        self.scheduler.reset();
+        self.pi.reset();
+        self.mi.reset();
+        self.vi.apply_preset(self.video_standard, power_on);
+        self.si.reset();
+        self.exi.reset();
+        self.ai.reset();
+        self.vi.si_poll_x_lines = self.si.poll_x_lines();
+        self.cycle = 0;
+        self.field_ready = false;
+        self.last_field_even = false;
+    }
+
+    /// Returns the active Joybus rumble command for controller `port` (`0..4`).
+    #[inline]
+    #[must_use]
+    pub const fn rumble(&self, port: usize) -> RumbleCommand {
+        self.si.rumble(port)
+    }
+
+    /// Clears and returns the pending field-ready flag.
+    pub fn take_field_ready(&mut self) -> Option<bool> {
+        if self.field_ready {
+            self.field_ready = false;
+            Some(self.last_field_even)
+        } else {
+            None
+        }
+    }
+}
+
+impl Stateful for BusState {
+    fn state(&mut self, io: &mut StateIo) {
+        io.section(*b"BUS0", 1, |io, _| {
+            self.mem.mem1.resize(MEM1_SIZE, 0);
+            self.mem.aram.resize(ARAM_SIZE, 0);
+            io.bytes(&mut self.mem.mem1);
+            io.bytes(&mut self.mem.aram);
+            self.scheduler.state(io);
+            self.pi.state(io);
+            self.mi.state(io);
+            self.vi.state(io);
+            self.si.state(io);
+            self.exi.state(io);
+            self.ai.state(io);
+            self.pads.state(io);
+            self.video_standard.state(io);
+            self.cycle.state(io);
+            self.field_ready.state(io);
+            self.last_field_even.state(io);
+        });
+    }
+}
 
 /// Lightweight adapter supplying the live Gekko cycle timestamp to
 /// [`ExiIplDevice`] when EXI Channel 0 Device 1 transfers occur.
@@ -33,24 +153,27 @@ impl ExiDevice for IplExiAdapter<'_> {
     }
 }
 
-/// Concrete zero-allocation [`Bus`] bridge wiring `Gekko` to `SystemBus`,
-/// `DvdInterface` + `DiscImage`, `Dsp`, `SoftwareGx` (plus an optional external
-/// [`GxEventSink`] such as `gc-gx-vk`), and `ExiIplDevice`.
+/// Concrete zero-allocation [`Bus`] bridge wiring `Gekko` to `BusState`,
+/// `DvdInterface` + `DiscImage`, `Dsp`, `ActiveGx` (plus an optional external
+/// [`GxEventSink`]), and `ExiIplDevice`.
 pub struct CoreBus<'a, 's> {
     /// Unified Flipper bus (MEM1, ARAM, scheduler, PI, MI, VI, SI, EXI/MemCards).
-    pub bus: &'a mut SystemBus,
+    pub bus: &'a mut BusState,
     /// Optical Drive Interface (`0x0C00_6000`).
     pub di: &'a mut DvdInterface,
     /// Currently mounted disc image (if any).
     pub disc: &'a mut Option<DiscImage>,
     /// Macronix DSP + ARAM/Audio DMA + Audio Interface (`0x0C00_5000` / `0x0C00_6C00`).
     pub dsp: &'a mut Dsp,
-    /// Flipper GX frontend (CP/XF/BP/PE/TEV) + 1x software renderer.
-    pub gx: &'a mut SoftwareGx,
+    /// Flipper GX frontend (CP/XF/BP/PE/TEV) + active renderer (Software or Vulkan).
+    pub gx: &'a mut ActiveGx,
     /// EXI Channel 0 Device 1 (HLE IPL MaskROM, SRAM, RTC, UART `OSReport`).
     pub ipl: &'a mut ExiIplDevice,
-    /// Optional external GX event sink (e.g. Vulkan backend) overriding software rasterization.
+    /// Optional external GX event sink overriding `ActiveGx`'s built-in rasterizer.
     pub gx_sink: Option<&'s mut (dyn GxEventSink + 's)>,
+    /// Physical MEM1 `(addr, len)` ranges dirtied by DMA writes during this slice
+    /// so `GekkoJit` can invalidate any overlapping compiled code blocks.
+    pub dma_dirty: &'a mut Vec<(u32, u32)>,
     /// True once VI completes a video field during the current step.
     pub field_ready: bool,
     /// Parity of the most recently completed VI field (`true` = even/bottom).
@@ -198,7 +321,7 @@ impl CoreBus<'_, '_> {
         }
         if let Some(sink) = &mut self.gx_sink {
             let mut wrapper = SinkRef(&mut **sink);
-            self.gx.frontend.process_gp_fifo_to(&mut self.bus.mem.mem1, &mut wrapper);
+            self.gx.frontend_mut().process_gp_fifo_to(&mut self.bus.mem.mem1, &mut wrapper);
         } else {
             self.gx.process_gp_fifo(&mut self.bus.mem.mem1);
         }
@@ -209,7 +332,7 @@ impl CoreBus<'_, '_> {
     fn submit_direct_fifo(&mut self, bytes: &[u8]) {
         if let Some(sink) = &mut self.gx_sink {
             let mut wrapper = SinkRef(&mut **sink);
-            self.gx.frontend.submit_fifo_to(bytes, &mut self.bus.mem.mem1, &mut wrapper);
+            self.gx.frontend_mut().submit_fifo_to(bytes, &mut self.bus.mem.mem1, &mut wrapper);
         } else {
             self.gx.submit_fifo_with_mem(bytes, &mut self.bus.mem.mem1);
         }
@@ -392,7 +515,20 @@ impl CoreBus<'_, '_> {
                 self.bus.pi.set_irq(PiIrq::MI, self.bus.mi.irq_pending());
             }
             DSP_BASE => {
-                self.dsp.write_mmio16((phys - DSP_BASE) as u16, value, now, &mut self.bus.mem);
+                let off = (phys - DSP_BASE) as u16;
+                let pre_mm_addr = self.dsp.aram_dma.mm_addr & 0x01FF_FFFF;
+                let is_aram_to_mram_start = (off & 0x0FFF) == gc_dsp::AR_DMA_CNT_L
+                    && (self.dsp.aram_dma.cnt & 0x8000_0000) != 0;
+                let dma_len = if is_aram_to_mram_start {
+                    ((self.dsp.aram_dma.cnt & 0x7FFF_0000) | u32::from(value & 0xFFE0))
+                        & 0x7FFF_FFFF
+                } else {
+                    0
+                };
+                self.dsp.write_mmio16(off, value, now, &mut self.bus.mem);
+                if dma_len > 0 {
+                    self.dma_dirty.push((pre_mm_addr, dma_len));
+                }
                 self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
                 self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
                 self.refresh_external_deadline();
@@ -437,8 +573,23 @@ impl CoreBus<'_, '_> {
                 self.bus.pi.set_irq(PiIrq::MI, self.bus.mi.irq_pending());
             }
             DI_BASE => {
+                let off = phys - DI_BASE;
+                let is_di_dma_start = (off & 0x3C) == gc_dvd::reg::CR
+                    && (value & gc_dvd::cr_bits::TSTART) != 0
+                    && (value & gc_dvd::cr_bits::DMA) != 0
+                    && (value & gc_dvd::cr_bits::RW) == 0;
+                let di_mar = if is_di_dma_start {
+                    self.di.read_reg32(gc_dvd::reg::MAR, now) & 0x01FF_FFFF
+                } else {
+                    0
+                };
+                let di_len =
+                    if is_di_dma_start { self.di.read_reg32(gc_dvd::reg::LENGTH, now) } else { 0 };
                 let drive = self.disc.as_mut().and_then(DiscImage::as_drive_mut);
-                self.di.write_reg32(phys - DI_BASE, value, now, &mut self.bus.mem, drive);
+                self.di.write_reg32(off, value, now, &mut self.bus.mem, drive);
+                if is_di_dma_start && di_len > 0 {
+                    self.dma_dirty.push((di_mar, di_len));
+                }
                 self.bus.pi.set_irq(PiIrq::DI, self.di.irq_pending());
                 self.refresh_external_deadline();
             }
@@ -448,15 +599,27 @@ impl CoreBus<'_, '_> {
                 self.bus.pi.set_irq(PiIrq::SI, self.bus.si.irq_pending());
             }
             EXI_BASE => {
+                let off = phys - EXI_BASE;
+                let ch_idx = (off / 0x14) as usize;
+                let reg_off = off % 0x14;
+                let is_exi_dma_read = ch_idx < 3
+                    && reg_off == 0x0C
+                    && (value & 1) != 0
+                    && (value & 2) != 0
+                    && ((value >> 2) & 3) != 1;
+                let exi_mar = if is_exi_dma_read {
+                    self.bus.exi.channels[ch_idx].mar & 0x01FF_FFFF
+                } else {
+                    0
+                };
+                let exi_len =
+                    if is_exi_dma_read { self.bus.exi.channels[ch_idx].length } else { 0 };
                 self.bus.exi.catch_up(now);
                 let mut ipl_adapter = IplExiAdapter { dev: self.ipl, now };
-                self.bus.exi.write32(
-                    phys - EXI_BASE,
-                    value,
-                    now,
-                    &mut self.bus.mem,
-                    Some(&mut ipl_adapter),
-                );
+                self.bus.exi.write32(off, value, now, &mut self.bus.mem, Some(&mut ipl_adapter));
+                if is_exi_dma_read && exi_len > 0 {
+                    self.dma_dirty.push((exi_mar, exi_len));
+                }
                 self.bus.pi.set_irq(PiIrq::EXI, self.bus.exi.irq_pending(None));
                 self.bus
                     .scheduler

@@ -19,5 +19,7 @@ gc-cpu.workspace = true
 gc-dsp.workspace = true
 gc-dvd.workspace = true
 gc-gx.workspace = true
+gc-gx-vk.workspace = true
 gc-ipl.workspace = true
+gc-jit.workspace = true
 gc-types.workspace = true

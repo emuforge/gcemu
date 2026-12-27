@@ -833,8 +833,14 @@ dependencies = [
 name = "gc-core"
 version = "0.1.0"
 dependencies = [
+ "forge-state",
  "gc-bus",
  "gc-cpu",
+ "gc-dsp",
+ "gc-dvd",
+ "gc-gx",
+ "gc-gx-vk",
+ "gc-ipl",
  "gc-jit",
  "gc-types",
 ]
@@ -915,6 +921,9 @@ version = "0.1.0"
 dependencies = [
  "forge-app",
  "forge-c",
+ "gc-core",
+ "gc-types",
+ "log",
 ]
 
 [[package]]
@@ -931,7 +940,6 @@ version = "0.1.0"
 dependencies = [
  "forge-firmware",
  "gc-core",
- "gc-gx-vk",
  "gc-types",
 ]
 
@@ -942,6 +950,9 @@ dependencies = [
  "forge-lab",
  "gc-core",
  "gc-types",
+ "jpeg-encoder",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -5,13 +5,13 @@ use std::fmt;
 use gc_cpu::Gekko;
 use gc_cpu::regs::spr;
 use gc_dvd::{BootHeader, DiscImage};
-use gc_gx::SoftwareGx;
 use gc_ipl::boot::{InitialCpuState, OSREPORT_STUB_ADDR, prepare_apploader_boot};
 use gc_ipl::lowmem::{CONSOLE_TYPE_RETAIL, LowMemConfig, populate_lowmem};
 use gc_types::map::MEM1_SIZE;
 use gc_types::{DiscError, PowerOn, Region, VideoStandard};
 
 use crate::bridge::CoreBus;
+use crate::gx::ActiveGx;
 
 /// SPR index of the PowerPC Link Register (`LR = 8`), re-exported for tracers.
 pub const LR_SPR_INDEX: usize = spr::LR;
@@ -95,7 +95,7 @@ pub fn apply_initial_cpu_state(cpu: &mut Gekko, init: InitialCpuState) {
 
 /// Initializes the default XF post-transform identity matrix slot (`0x3D..0x3F`)
 /// that retail GameCube IPL establishes before BS2 handoff.
-pub fn init_bs2_xf_defaults(gx: &mut SoftwareGx) {
+pub fn init_bs2_xf_defaults(gx: &mut ActiveGx) {
     let post = &mut gx.gx_state_mut().xf.post_matrices;
     if post.len() >= 0x40 * 4 {
         post[0x3D * 4] = 1.0;

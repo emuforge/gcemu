@@ -9,7 +9,10 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use gc_core::{Machine, identify_path};
-use gc_types::{CpuMode, DiscSpeed, DspMode, GpuMode, PadInput, PowerOn, VideoStandard};
+use gc_types::{
+    CpuMode, DeinterlaceMode, DiscSpeed, DspMode, GpuMode, GxRenderConfig, PadInput, PowerOn,
+    TextureFilter, VideoStandard,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Command {
@@ -27,6 +30,9 @@ struct CliOptions {
     dsp_mode: DspMode,
     gpu_mode: GpuMode,
     disc_speed: DiscSpeed,
+    render_config: GxRenderConfig,
+    cache_dir: Option<PathBuf>,
+    check_jit: bool,
     dump_frame: Option<PathBuf>,
     trace: bool,
     osreport: bool,
@@ -40,10 +46,13 @@ impl Default for CliOptions {
             command: Command::Run,
             game_path: None,
             frames: 10,
-            cpu_mode: CpuMode::Interpreter,
+            cpu_mode: CpuMode::Automatic,
             dsp_mode: DspMode::Lle,
-            gpu_mode: GpuMode::Software,
+            gpu_mode: GpuMode::Automatic,
             disc_speed: DiscSpeed::Console,
+            render_config: GxRenderConfig::default(),
+            cache_dir: None,
+            check_jit: false,
             dump_frame: None,
             trace: false,
             osreport: false,
@@ -58,17 +67,24 @@ fn print_usage() {
         "Usage: gcemu-dev [info|run|verify] <game_path> [options]\n\
          \n\
          Options:\n\
-         \x20 --frames N                   Number of frames to step (default: 10)\n\
-         \x20 --cpu interpreter|jit        CPU backend (default: interpreter)\n\
-         \x20 --dsp lle|hle                DSP backend (default: lle)\n\
-         \x20 --gpu software|vulkan        GX backend (default: software)\n\
-         \x20 --disc-speed console|fast    Optical drive timing (default: console)\n\
-         \x20 --dump-frame <path>          Write final RGBA framebuffer as .png or .ppm\n\
-         \x20 --trace                      Print per-frame CPU/VI/GX/DSP/DI telemetry\n\
-         \x20 --osreport                   Print Apploader & EXI UART OSReport lines\n\
-         \x20 --state-roundtrip            Save & reload savestate mid-run and verify\n\
-         \x20 --json                       Emit machine-readable JSON summary\n\
-         \x20 -h, --help                   Show this help message"
+         \x20 --frames N                       Number of frames to step (default: 10)\n\
+         \x20 --cpu auto|jit|interpreter       CPU backend (default: auto)\n\
+         \x20 --dsp lle|hle                    DSP backend (default: lle)\n\
+         \x20 --gpu auto|vulkan|software       GX backend (default: auto)\n\
+         \x20 --scale 1..8                     Internal EFB resolution scale (default: 1)\n\
+         \x20 --fxaa                           Enable FXAA anti-aliasing\n\
+         \x20 --anisotropy 1|2|4|8|16          Anisotropic filtering level (default: 1)\n\
+         \x20 --filter native|bilinear|nearest Texture filter override (default: native)\n\
+         \x20 --deinterlace bob|blend|weave    Interlaced deinterlacing mode (default: bob)\n\
+         \x20 --disc-speed console|fast        Optical drive timing (default: console)\n\
+         \x20 --cache-dir <dir>                Vulkan vk-pipeline-cache.bin directory\n\
+         \x20 --check-jit                      Run interpreter lockstep check against JIT\n\
+         \x20 --dump-frame <path>              Write final RGBA framebuffer as .png or .ppm\n\
+         \x20 --trace                          Print per-frame CPU/VI/GX/DSP/DI telemetry\n\
+         \x20 --osreport                       Print Apploader & EXI UART OSReport lines\n\
+         \x20 --state-roundtrip                Save & reload savestate mid-run and verify\n\
+         \x20 --json                           Emit machine-readable JSON summary\n\
+         \x20 -h, --help                       Show this help message"
     );
 }
 
@@ -113,7 +129,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
             "--cpu" => {
                 i += 1;
-                let v = args.get(i).ok_or("--cpu requires interpreter|jit")?;
+                let v = args.get(i).ok_or("--cpu requires auto|jit|interpreter")?;
                 opts.cpu_mode = match v.to_ascii_lowercase().as_str() {
                     "interpreter" | "interp" => CpuMode::Interpreter,
                     "jit" => CpuMode::Jit,
@@ -132,12 +148,51 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             }
             "--gpu" => {
                 i += 1;
-                let v = args.get(i).ok_or("--gpu requires software|vulkan")?;
+                let v = args.get(i).ok_or("--gpu requires auto|vulkan|software")?;
                 opts.gpu_mode = match v.to_ascii_lowercase().as_str() {
                     "software" | "sw" => GpuMode::Software,
                     "vulkan" | "vk" => GpuMode::Vulkan,
                     "auto" | "automatic" => GpuMode::Automatic,
                     _ => return Err(format!("invalid --gpu value: {v}")),
+                };
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("--scale requires 1..8")?;
+                let s: u32 = v.parse().map_err(|_| format!("invalid --scale value: {v}"))?;
+                if !(1..=8).contains(&s) {
+                    return Err(format!("--scale must be in 1..=8, got {s}"));
+                }
+                opts.render_config.render_scale = s;
+            }
+            "--fxaa" => opts.render_config.fxaa = true,
+            "--anisotropy" => {
+                i += 1;
+                let v = args.get(i).ok_or("--anisotropy requires 1|2|4|8|16")?;
+                let a: u32 = v.parse().map_err(|_| format!("invalid --anisotropy value: {v}"))?;
+                if !matches!(a, 1 | 2 | 4 | 8 | 16) {
+                    return Err(format!("--anisotropy must be 1, 2, 4, 8, or 16, got {a}"));
+                }
+                opts.render_config.anisotropy = a;
+            }
+            "--filter" => {
+                i += 1;
+                let v = args.get(i).ok_or("--filter requires native|bilinear|nearest")?;
+                opts.render_config.texture_filter = match v.to_ascii_lowercase().as_str() {
+                    "native" => TextureFilter::Native,
+                    "bilinear" => TextureFilter::Bilinear,
+                    "nearest" => TextureFilter::Nearest,
+                    _ => return Err(format!("invalid --filter value: {v}")),
+                };
+            }
+            "--deinterlace" => {
+                i += 1;
+                let v = args.get(i).ok_or("--deinterlace requires bob|blend|weave")?;
+                opts.render_config.deinterlace = match v.to_ascii_lowercase().as_str() {
+                    "bob" => DeinterlaceMode::Bob,
+                    "blend" => DeinterlaceMode::Blend,
+                    "weave" => DeinterlaceMode::Weave,
+                    _ => return Err(format!("invalid --deinterlace value: {v}")),
                 };
             }
             "--disc-speed" => {
@@ -149,6 +204,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                     _ => return Err(format!("invalid --disc-speed value: {v}")),
                 };
             }
+            "--cache-dir" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cache-dir requires a directory path")?;
+                opts.cache_dir = Some(PathBuf::from(v));
+            }
+            "--check-jit" => opts.check_jit = true,
             "--dump-frame" => {
                 i += 1;
                 let v = args.get(i).ok_or("--dump-frame requires an output path")?;
@@ -230,42 +291,66 @@ fn run_info(path: &Path, json: bool) -> Result<(), String> {
 fn run_session(opts: &CliOptions) -> Result<(), String> {
     let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, opts.dsp_mode);
     machine.set_cpu_mode(opts.cpu_mode);
-    machine.set_gpu_mode(opts.gpu_mode);
     machine.set_disc_speed(opts.disc_speed);
+    machine
+        .init_gpu(opts.gpu_mode, opts.render_config, opts.cache_dir.clone())
+        .map_err(|e| format!("GPU initialization failed: {e}"))?;
 
-    if opts.cpu_mode == CpuMode::Jit && !opts.json {
-        eprintln!("note: gc-jit not yet wired into gc-core; running Gekko interpreter");
-    }
-    if opts.gpu_mode == GpuMode::Vulkan && !opts.json {
-        eprintln!("note: gc-gx-vk not yet wired into gc-core; running 1x SoftwareGx");
-    }
+    let mut ref_machine = if opts.check_jit {
+        let mut r = Machine::new(PowerOn::default(), VideoStandard::Ntsc, opts.dsp_mode);
+        r.set_cpu_mode(CpuMode::Interpreter);
+        r.set_disc_speed(opts.disc_speed);
+        r.init_gpu(GpuMode::Software, GxRenderConfig::default(), None)
+            .map_err(|e| format!("reference GPU init failed: {e}"))?;
+        Some(r)
+    } else {
+        None
+    };
 
     let boot_start = Instant::now();
     let boot_summary = if let Some(path) = &opts.game_path {
         let summary = machine
             .load_path(path)
             .map_err(|e| format!("boot failed for {}: {e}", path.display()))?;
+        if let Some(ref_m) = &mut ref_machine {
+            let _ = ref_m
+                .load_path(path)
+                .map_err(|e| format!("reference boot failed for {}: {e}", path.display()))?;
+        }
         Some(summary)
     } else {
         None
     };
     let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
 
-    if let Some(summary) = &boot_summary
-        && !opts.json
-    {
+    let cpu_label = if machine.using_jit() { "JIT" } else { "Interpreter" };
+    let gpu_label = machine.gx.renderer_name();
+
+    if !opts.json {
         if let Some(id) = &machine.identity {
             println!("Loaded: {} [{}] ({:?}, {:?})", id.title, id.id, id.format, id.region);
         }
         println!(
-            "Booted: entry=0x{:08X}, video={:?}, apploader_reads={}, apploader_bytes={}, apploader_steps={}, boot_ms={:.1}",
-            summary.entry_pc,
-            summary.video_standard,
-            summary.apploader_reads,
-            summary.apploader_bytes,
-            summary.apploader_steps,
-            boot_ms
+            "Engine: cpu={} gpu={} dsp={:?} scale={}x fxaa={} aniso={}x disc={:?}",
+            cpu_label,
+            gpu_label,
+            opts.dsp_mode,
+            opts.render_config.render_scale,
+            opts.render_config.fxaa,
+            opts.render_config.anisotropy,
+            opts.disc_speed
         );
+        if let Some(summary) = &boot_summary {
+            println!(
+                "Booted: entry=0x{:08X}, video={:?}, apploader_reads={}, apploader_bytes={}, apploader_steps={}, boot_ms={:.1}",
+                summary.entry_pc,
+                summary.video_standard,
+                summary.apploader_reads,
+                summary.apploader_bytes,
+                summary.apploader_steps,
+                boot_ms
+            );
+        }
     }
 
     let pads =
@@ -280,6 +365,8 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let mut max_non_black_pixels = 0usize;
     let mut state_bytes_len = 0usize;
     let mut state_roundtrip_ok = !opts.state_roundtrip;
+    let mut check_jit_ok = true;
+    let mut check_jit_diff: Option<String> = None;
     let mut last_width = 0u32;
     let mut last_height = 0u32;
     let mut last_sample_rate = machine.dsp.sample_rate();
@@ -292,6 +379,17 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         last_height = res.height;
         last_sample_rate = res.sample_rate;
 
+        if let Some(ref_m) = &mut ref_machine {
+            let _ = ref_m.step_frame(&pads);
+            if check_jit_ok && let Err(diff) = machine.compare_against(ref_m) {
+                check_jit_ok = false;
+                check_jit_diff = Some(format!("frame {frame_idx}: {diff}"));
+                if opts.trace || !opts.json {
+                    eprintln!("[check-jit] DIVERGENCE at frame {frame_idx}: {diff}");
+                }
+            }
+        }
+
         let (fb, w, h) = machine.framebuffer();
         let non_black = count_non_black_pixels(fb);
         if non_black > 0 && first_non_black_frame.is_none() {
@@ -301,13 +399,13 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
 
         if opts.trace {
             let wait = machine.cpu.wait_stats();
+            let jstats = machine.jit_stats();
             let xfb_addr = machine.bus.vi.xfb_top;
             eprintln!(
-                "[frame {frame_idx:04}] pc=0x{:08X} lr=0x{:08X} msr=0x{:08X} pi_cause=0x{:08X} pi_mask=0x{:08X} xfb=0x{:08X} fb={}x{} non_black={} audio={} ({}Hz) cycles={} ff_hits={} ff_cycles={}",
+                "[frame {frame_idx:04}] pc=0x{:08X} lr=0x{:08X} msr=0x{:08X} pi_mask=0x{:08X} xfb=0x{:08X} fb={}x{} non_black={} audio={} ({}Hz) cycles={} jit_blks={} smc={} ff_skips={}",
                 machine.cpu.pc,
                 machine.cpu.spr[gc_core::boot::LR_SPR_INDEX],
                 machine.cpu.msr,
-                machine.bus.pi.cause,
                 machine.bus.pi.mask,
                 xfb_addr,
                 w,
@@ -316,8 +414,9 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
                 res.audio_samples,
                 res.sample_rate,
                 res.cycles,
-                wait.skips,
-                wait.cycles_skipped,
+                jstats.blocks_compiled,
+                jstats.smc_hits,
+                wait.skips + jstats.wait_skips,
             );
         }
 
@@ -376,6 +475,8 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         }
     }
 
+    let jstats = machine.jit_stats();
+
     if opts.json {
         let game_id = machine.identity.as_ref().map_or_else(String::new, |id| id.id.clone());
         let title = machine.identity.as_ref().map_or_else(String::new, |id| id.title.clone());
@@ -384,8 +485,10 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         let apploader_bytes = boot_summary.as_ref().map_or(0, |s| s.apploader_bytes);
         let first_nb = first_non_black_frame.map_or_else(|| "null".to_owned(), |f| f.to_string());
         println!(
-            "{{\"command\":\"{:?}\",\"game_id\":\"{}\",\"title\":\"{}\",\"entry_pc\":\"0x{:08X}\",\"apploader_reads\":{},\"apploader_bytes\":{},\"frames\":{},\"elapsed_s\":{:.4},\"fps\":{:.2},\"total_cycles\":{},\"final_pc\":\"0x{:08X}\",\"fb_width\":{},\"fb_height\":{},\"final_non_black_pixels\":{},\"max_non_black_pixels\":{},\"first_non_black_frame\":{},\"fb_hash\":\"0x{:016X}\",\"audio_samples\":{},\"sample_rate\":{},\"osreport_lines\":{},\"state_roundtrip_ok\":{},\"state_bytes\":{}}}",
+            "{{\"command\":\"{:?}\",\"cpu\":\"{}\",\"gpu\":\"{}\",\"game_id\":\"{}\",\"title\":\"{}\",\"entry_pc\":\"0x{:08X}\",\"apploader_reads\":{},\"apploader_bytes\":{},\"frames\":{},\"elapsed_s\":{:.4},\"fps\":{:.2},\"total_cycles\":{},\"final_pc\":\"0x{:08X}\",\"fb_width\":{},\"fb_height\":{},\"final_non_black_pixels\":{},\"max_non_black_pixels\":{},\"first_non_black_frame\":{},\"fb_hash\":\"0x{:016X}\",\"audio_samples\":{},\"sample_rate\":{},\"jit_blocks\":{},\"jit_entries\":{},\"jit_links\":{},\"jit_smc\":{},\"jit_interp_steps\":{},\"osreport_lines\":{},\"state_roundtrip_ok\":{},\"state_bytes\":{},\"check_jit_ok\":{}}}",
             opts.command,
+            cpu_label,
+            json_escape(&gpu_label),
             json_escape(&game_id),
             json_escape(&title),
             entry_pc,
@@ -404,13 +507,19 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             fb_hash,
             total_audio_samples,
             last_sample_rate,
+            jstats.blocks_compiled,
+            jstats.entries,
+            jstats.direct_links,
+            jstats.smc_hits,
+            jstats.interp_steps,
             reports.len(),
             state_roundtrip_ok,
             state_bytes_len,
+            check_jit_ok,
         );
     } else {
         println!(
-            "Summary: frames={} elapsed={:.2}s ({:.2} fps) final_pc=0x{:08X} fb={}x{} non_black={} (max={} first_non_black={:?}) fb_hash=0x{:016X} audio_samples={} ({}Hz) osreports={} state_roundtrip={}",
+            "Summary: frames={} elapsed={:.2}s ({:.2} fps) final_pc=0x{:08X} fb={}x{} non_black={} (max={} first_non_black={:?}) fb_hash=0x{:016X} audio_samples={} ({}Hz) jit(blocks={}, links={}, smc={}, interp={}) osreports={} state_roundtrip={} check_jit={}",
             opts.frames,
             elapsed_s,
             fps,
@@ -423,15 +532,23 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             fb_hash,
             total_audio_samples,
             last_sample_rate,
+            jstats.blocks_compiled,
+            jstats.direct_links,
+            jstats.smc_hits,
+            jstats.interp_steps,
             reports.len(),
             if opts.state_roundtrip {
                 if state_roundtrip_ok { "PASS" } else { "FAIL" }
             } else {
                 "skipped"
-            }
+            },
+            if opts.check_jit { if check_jit_ok { "PASS" } else { "FAIL" } } else { "skipped" },
         );
     }
 
+    if let Some(diff) = check_jit_diff {
+        return Err(format!("--check-jit failed: {diff}"));
+    }
     if opts.command == Command::Verify && !state_roundtrip_ok {
         return Err("verify failed: savestate roundtrip did not complete".to_owned());
     }
@@ -478,10 +595,20 @@ mod tests {
             "/tmp/test.rvz",
             "--frames",
             "30",
+            "--cpu",
+            "jit",
+            "--gpu",
+            "vulkan",
+            "--scale",
+            "2",
+            "--fxaa",
+            "--anisotropy",
+            "8",
             "--dsp",
             "hle",
             "--disc-speed",
             "fast",
+            "--check-jit",
             "--osreport",
             "--state-roundtrip",
             "--json",
@@ -492,8 +619,14 @@ mod tests {
         let opts = parse_args(&args).expect("parse").expect("some");
         assert_eq!(opts.command, Command::Run);
         assert_eq!(opts.frames, 30);
+        assert_eq!(opts.cpu_mode, CpuMode::Jit);
+        assert_eq!(opts.gpu_mode, GpuMode::Vulkan);
+        assert_eq!(opts.render_config.render_scale, 2);
+        assert!(opts.render_config.fxaa);
+        assert_eq!(opts.render_config.anisotropy, 8);
         assert_eq!(opts.dsp_mode, DspMode::Hle);
         assert_eq!(opts.disc_speed, DiscSpeed::Fast);
+        assert!(opts.check_jit);
         assert!(opts.osreport);
         assert!(opts.state_roundtrip);
         assert!(opts.json);

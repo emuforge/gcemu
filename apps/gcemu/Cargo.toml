@@ -21,3 +21,6 @@ activity = []
 [dependencies]
 forge-app.workspace = true
 forge-c.workspace = true
+gc-core.workspace = true
+gc-types.workspace = true
+log = "0.4"
