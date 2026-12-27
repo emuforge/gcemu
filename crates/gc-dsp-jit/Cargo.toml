@@ -13,6 +13,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-forge-jit-memory.workspace = true
 gc-dsp.workspace = true
 gc-types.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+forge-jit-memory.workspace = true

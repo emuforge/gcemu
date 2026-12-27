@@ -10,6 +10,7 @@ where its facts come from, and any open questions.
 - [Controllers](controllers.md): Serial Interface (SI) Joybus 4-port GameCube controllers, analog triggers, and rumble.
 - [Disc drive and formats](dvd.md): RVZ, WIA, ISO/GCM, CISO, GCZ, DOL/ELF, FST, and the Drive Interface (DI).
 - [Macronix DSP and audio](dsp.md): 16-bit DSP LLE (`free_dsp_rom` v0.4 default), optional GC HLE, ARAM/AI DMA, and DTK.
+- [Macronix DSP JIT](dsp-jit.md): native `x86_64` Macronix DSP dynamic recompiler on `forge-jit-memory`.
 - [Flipper GX](gx.md): CP FIFO, XF, BP/TEV, PE/EFB, and the exact 1x reference software renderer.
 - [Vulkan GX renderer](gx-vk.md): dedicated-thread Vulkan 1.1+ renderer with pure-Rust SPIR-V 1.3 shaders.
 - [Built-in HLE IPL](ipl.md): BS1/BS2 boot, `OSLowMem`, Apploader, EXI RTC/SRAM, and Apache-2.0 Droid Sans fonts.

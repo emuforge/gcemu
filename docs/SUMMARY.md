@@ -26,6 +26,7 @@
   - [Controllers](hw/controllers.md)
   - [Disc drive and formats](hw/dvd.md)
   - [Macronix DSP and audio](hw/dsp.md)
+  - [Macronix DSP JIT](hw/dsp-jit.md)
   - [Flipper GX](hw/gx.md)
   - [Vulkan GX renderer](hw/gx-vk.md)
   - [Built-in HLE IPL](hw/ipl.md)

@@ -1,0 +1,202 @@
+//! Flat `#[repr(C)]` execution context pinned in `RBP` during native DSP JIT execution.
+//!
+//! All hot registers (`ar`, `ix`, `wr`, `st`, `ax_l`, `ax_h`, `ac`, `prod`,
+//! `step_counter`, `cycles_left`, `cr`, `sr`, `pc`, `control_reg`, `exceptions`,
+//! `dram_ptr`, `coef_ptr`, `blocks_ptr`) sit within signed `disp8` (`0..128`) of `RBP`.
+
+#![cfg(target_arch = "x86_64")]
+#![allow(dead_code)]
+
+use std::mem::offset_of;
+
+use gc_dsp::lle::{DSP_STACK_DEPTH, DspLle};
+
+/// Native execution exited because `cycles_left <= 0` or `CR_HALT` was set.
+pub const EXIT_DONE: u32 = 0;
+/// Native execution reached an uncompiled PC (`ctx.pc` needs compilation).
+pub const EXIT_COMPILE: u32 = 1;
+/// Native execution encountered a block longer than remaining `cycles_left`.
+pub const EXIT_SHORT_SLICE: u32 = 2;
+/// Native execution bailed out cleanly before an IFX access, rare opcode, or exception.
+pub const EXIT_FALLBACK: u32 = 3;
+/// Native execution reached a statically-tagged pure wait-loop entry to verify/fast-forward.
+pub const EXIT_WAIT_CHECK: u32 = 4;
+
+/// Flat C-layout DSP JIT execution state pinned in `RBP`.
+#[repr(C)]
+pub struct JitContext {
+    /// Address registers `AR0..AR3` (`0..8`).
+    pub ar: [u16; 4],
+    /// Index registers `IX0..IX3` (`8..16`).
+    pub ix: [u16; 4],
+    /// Wrap registers `WR0..WR3` (`16..24`).
+    pub wr: [u16; 4],
+    /// Stack top registers `ST0..ST3` (`24..32`).
+    pub st: [u16; 4],
+    /// Secondary accumulator low parts `AX0.L`, `AX1.L` (`32..36`).
+    pub ax_l: [u16; 2],
+    /// Secondary accumulator high parts `AX0.H`, `AX1.H` (`36..40`).
+    pub ax_h: [u16; 2],
+    /// Primary 40-bit sign-extended accumulators `AC0`, `AC1` (`40..56`).
+    pub ac: [i64; 2],
+    /// 40-bit sign-extended product register (cached in `R15` during native run, `56..64`).
+    pub prod: i64,
+    /// Total executed DSP instructions (`64..72`).
+    pub step_counter: u64,
+    /// Remaining DSP cycles in this slice (cached in `R14` during native run, `72..80`).
+    pub cycles_left: i64,
+    /// Configuration / short-addressing page register (`CR`, `80..82`).
+    pub cr: u16,
+    /// Status register (`SR`, `82..84`).
+    pub sr: u16,
+    /// Program counter (`PC`, `84..86`).
+    pub pc: u16,
+    /// Control register (`CR_HALT`, `86..88`).
+    pub control_reg: u16,
+    /// Pending exception bitmask (`88`).
+    pub exceptions: u8,
+    /// Non-zero if `R15` (`prod`) was written by a non-`CLRP` instruction (`89`).
+    pub prod_dirty: u8,
+    /// Non-zero if the most recent product write was `CLRP` (`90`).
+    pub prod_clrp: u8,
+    /// Padding (`91`).
+    pub _pad0: u8,
+    /// Native trampoline exit reason (`EXIT_*`, `92..96`).
+    pub exit_reason: u32,
+    /// Deferred extended-opcode writeback scratch 0 (`96..98`).
+    pub ext_v0: u16,
+    /// Deferred extended-opcode writeback scratch 1 (`98..100`).
+    pub ext_v1: u16,
+    /// Hardware stack pointers for `ST0..ST3` (`100..104`).
+    pub reg_stack_ptrs: [u8; 4],
+    /// Pointer to `DspLle::dram` (`4,096` words, pinned in `R12`, `104..112`).
+    pub dram_ptr: *mut u16,
+    /// Pointer to `DspLle::coef` (`2,048` words, pinned in `R13`, `112..120`).
+    pub coef_ptr: *const u16,
+    /// Pointer to the 8,192-entry direct block dispatch table (pinned in `RBX`, `120..128`).
+    pub blocks_ptr: *const *const u8,
+    /// Hardware stacks (`4 x 32` words, `128..384`).
+    pub reg_stacks: [[u16; DSP_STACK_DEPTH]; 4],
+}
+
+pub const OFF_AR: i32 = offset_of!(JitContext, ar) as i32;
+pub const OFF_IX: i32 = offset_of!(JitContext, ix) as i32;
+pub const OFF_WR: i32 = offset_of!(JitContext, wr) as i32;
+pub const OFF_ST: i32 = offset_of!(JitContext, st) as i32;
+pub const OFF_AX_L: i32 = offset_of!(JitContext, ax_l) as i32;
+pub const OFF_AX_H: i32 = offset_of!(JitContext, ax_h) as i32;
+pub const OFF_AC: i32 = offset_of!(JitContext, ac) as i32;
+pub const OFF_PROD: i32 = offset_of!(JitContext, prod) as i32;
+pub const OFF_STEP_COUNTER: i32 = offset_of!(JitContext, step_counter) as i32;
+pub const OFF_CYCLES_LEFT: i32 = offset_of!(JitContext, cycles_left) as i32;
+pub const OFF_CR: i32 = offset_of!(JitContext, cr) as i32;
+pub const OFF_SR: i32 = offset_of!(JitContext, sr) as i32;
+pub const OFF_PC: i32 = offset_of!(JitContext, pc) as i32;
+pub const OFF_CONTROL_REG: i32 = offset_of!(JitContext, control_reg) as i32;
+pub const OFF_EXCEPTIONS: i32 = offset_of!(JitContext, exceptions) as i32;
+pub const OFF_PROD_DIRTY: i32 = offset_of!(JitContext, prod_dirty) as i32;
+pub const OFF_PROD_CLRP: i32 = offset_of!(JitContext, prod_clrp) as i32;
+pub const OFF_EXIT_REASON: i32 = offset_of!(JitContext, exit_reason) as i32;
+pub const OFF_EXT_V0: i32 = offset_of!(JitContext, ext_v0) as i32;
+pub const OFF_EXT_V1: i32 = offset_of!(JitContext, ext_v1) as i32;
+pub const OFF_REG_STACK_PTRS: i32 = offset_of!(JitContext, reg_stack_ptrs) as i32;
+pub const OFF_DRAM_PTR: i32 = offset_of!(JitContext, dram_ptr) as i32;
+pub const OFF_COEF_PTR: i32 = offset_of!(JitContext, coef_ptr) as i32;
+pub const OFF_BLOCKS_PTR: i32 = offset_of!(JitContext, blocks_ptr) as i32;
+pub const OFF_REG_STACKS: i32 = offset_of!(JitContext, reg_stacks) as i32;
+
+const _: () = {
+    assert!(OFF_BLOCKS_PTR <= 120);
+};
+
+impl JitContext {
+    /// Creates a zero-initialized context.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            ar: [0; 4],
+            ix: [0; 4],
+            wr: [0xffff; 4],
+            st: [0; 4],
+            ax_l: [0; 2],
+            ax_h: [0; 2],
+            ac: [0; 2],
+            prod: 0,
+            step_counter: 0,
+            cycles_left: 0,
+            cr: 0,
+            sr: 0,
+            pc: 0,
+            control_reg: 0,
+            exceptions: 0,
+            prod_dirty: 0,
+            prod_clrp: 0,
+            _pad0: 0,
+            exit_reason: EXIT_DONE,
+            ext_v0: 0,
+            ext_v1: 0,
+            reg_stack_ptrs: [0; 4],
+            dram_ptr: std::ptr::null_mut(),
+            coef_ptr: std::ptr::null(),
+            blocks_ptr: std::ptr::null(),
+            reg_stacks: [[0; DSP_STACK_DEPTH]; 4],
+        }
+    }
+
+    /// Loads live DSP state and buffer pointers from `dsp` before entering native code.
+    #[inline]
+    pub fn sync_from_lle(&mut self, dsp: &mut DspLle, cycles: u64, blocks_ptr: *const *const u8) {
+        self.ar = dsp.ar;
+        self.ix = dsp.ix;
+        self.wr = dsp.wr;
+        self.st = dsp.st;
+        self.ax_l = dsp.ax_l;
+        self.ax_h = dsp.ax_h;
+        self.ac = dsp.ac;
+        self.prod = dsp.get_long_product();
+        self.step_counter = dsp.step_counter;
+        self.cycles_left = cycles as i64;
+        self.cr = dsp.cr;
+        self.sr = dsp.sr;
+        self.pc = dsp.pc;
+        self.control_reg = dsp.control_reg;
+        self.exceptions = dsp.exceptions;
+        self.prod_dirty = 0;
+        self.prod_clrp = 0;
+        self.exit_reason = EXIT_DONE;
+        self.reg_stack_ptrs = dsp.reg_stack_ptrs;
+        self.dram_ptr = dsp.dram.as_mut_ptr();
+        self.coef_ptr = dsp.coef.as_ptr();
+        self.blocks_ptr = blocks_ptr;
+        self.reg_stacks = dsp.reg_stacks;
+    }
+
+    /// Commits live DSP state back into `dsp` after exiting native code.
+    #[inline]
+    pub fn sync_to_lle(&self, dsp: &mut DspLle, cycles_in: u64) {
+        dsp.ar = self.ar;
+        dsp.ix = self.ix;
+        dsp.wr = self.wr;
+        dsp.st = self.st;
+        dsp.ax_l = self.ax_l;
+        dsp.ax_h = self.ax_h;
+        dsp.ac = self.ac;
+        if self.prod_clrp != 0 {
+            dsp.prod_l = 0x0000;
+            dsp.prod_m = 0xfff0;
+            dsp.prod_h = 0x00ff;
+            dsp.prod_m2 = 0x0010;
+        } else if self.prod_dirty != 0 {
+            dsp.set_long_product(self.prod);
+        }
+        let rem = self.cycles_left.max(0) as u64;
+        dsp.step_counter = dsp.step_counter.wrapping_add(cycles_in.saturating_sub(rem));
+        dsp.cr = self.cr;
+        dsp.sr = self.sr;
+        dsp.pc = self.pc;
+        dsp.control_reg = self.control_reg;
+        dsp.exceptions = self.exceptions;
+        dsp.reg_stack_ptrs = self.reg_stack_ptrs;
+        dsp.reg_stacks = self.reg_stacks;
+    }
+}

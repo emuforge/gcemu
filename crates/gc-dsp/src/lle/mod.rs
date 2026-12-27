@@ -501,6 +501,44 @@ impl DspLle {
         self.verified_idle.is_some() && !self.has_enabled_exception()
     }
 
+    /// Returns the monotonic IRAM invalidation generation counter (for external JIT caches).
+    #[inline(always)]
+    #[must_use]
+    pub const fn iram_gen(&self) -> u32 {
+        self.iram_gen
+    }
+
+    /// Returns the currently verified pure idle loop `(entry_pc, loop_cycles)`, if any.
+    #[inline(always)]
+    #[must_use]
+    pub const fn verified_idle(&self) -> Option<(u16, u8)> {
+        self.verified_idle
+    }
+
+    /// Returns the pre-decoded instruction at `pc` from the IRAM/IROM decode cache.
+    #[inline(always)]
+    #[must_use]
+    pub fn decoded_inst(&self, pc: u16) -> DecodedInst {
+        ops::fetch_decoded(self, pc)
+    }
+
+    /// If `self.pc` is a statically-tagged pure wait-loop entry and `cycles >= 2`,
+    /// verifies fixed-point idempotence and fast-forwards exact iterations, returning
+    /// `Some(remaining_cycles)`. Returns `None` if `self.pc` is not a wait-loop entry.
+    #[inline]
+    pub fn try_verify_idle_at_pc(&mut self, cycles: u64, dma: &mut dyn DmaMemory) -> Option<u64> {
+        if self.verified_idle.is_some() || self.has_enabled_exception() || cycles < 2 {
+            return None;
+        }
+        let pc = self.pc;
+        let inst = ops::fetch_decoded(self, pc);
+        let max_len = inst.wait_meta & 0x1f;
+        if max_len == 0 {
+            return None;
+        }
+        Some(ops::try_verify_idle_loop(self, pc, max_len, cycles, dma))
+    }
+
     /// Executes a single DSP instruction (1 DSP cycle at 81 MHz).
     #[inline]
     pub fn step(&mut self, dma: &mut dyn DmaMemory) {

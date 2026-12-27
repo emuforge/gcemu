@@ -18,7 +18,8 @@ use crate::lle::{
 /// Main opcode tag (125 entries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum MainOp {
+#[allow(missing_docs)]
+pub enum MainOp {
     Nop,
     Dar,
     Iar,
@@ -145,7 +146,8 @@ pub(crate) enum MainOp {
 /// Extended parallel opcode tag (25 entries).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(crate) enum ExtOp {
+#[allow(missing_docs)]
+pub enum ExtOp {
     NopExt,
     Dr,
     Ir,
@@ -175,7 +177,7 @@ pub(crate) enum ExtOp {
 
 /// Pre-decoded 8-byte instruction entry stored in IRAM and IROM decode caches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DecodedInst {
+pub struct DecodedInst {
     /// Decoded main opcode tag.
     pub main: MainOp,
     /// Decoded parallel extended opcode tag (`ExtOp::NopExt` if none or `< 0x3000`).
@@ -214,6 +216,12 @@ impl DecodedInst {
             PURITY_LRS_DRAM => cr < 0x18,
             _ => false,
         }
+    }
+
+    /// Returns true if this instruction is a statically-tagged pure wait-loop entry.
+    #[inline(always)]
+    pub const fn is_pure_wait_entry(self) -> bool {
+        (self.wait_meta & WAIT_LEN_MASK) != 0
     }
 }
 
@@ -809,7 +817,7 @@ impl RegSnap {
 }
 
 #[inline(always)]
-fn fetch_decoded(dsp: &DspLle, pc: u16) -> DecodedInst {
+pub(crate) fn fetch_decoded(dsp: &DspLle, pc: u16) -> DecodedInst {
     if pc < 0x1000 {
         dsp.iram_decoded[usize::from(pc)]
     } else if (pc & 0xf000) == 0x8000 {
@@ -3978,7 +3986,7 @@ pub fn step_one(dsp: &mut DspLle, dma: &mut dyn DmaMemory) {
 
 #[cold]
 #[inline(never)]
-fn try_verify_idle_loop(
+pub(crate) fn try_verify_idle_loop(
     dsp: &mut DspLle,
     pc: u16,
     max_len: u8,
