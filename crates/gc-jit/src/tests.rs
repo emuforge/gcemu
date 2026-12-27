@@ -388,7 +388,7 @@ fn aarch64_neon_emitter_encodes_alu_paired_singles_and_branch_links() {
             x_form(4, 4, 0, 2, 40, false),   // ps_neg f4, f2 (NEON fneg.2d)
             i_form(0x20, false, false),      // b +0x20 (patchable b rel26)
         ];
-        let compiled = compile_block_a64(start_pc, &insts, true, true).expect("a64 block");
+        let compiled = compile_block_a64(start_pc, &insts, true, true, true).expect("a64 block");
         assert_eq!(compiled.insn_count, 6);
         assert_eq!(compiled.code.len(), compiled.words.len() * 4);
         assert_eq!(compiled.branch_patches.len(), 1);
@@ -454,4 +454,227 @@ fn dma_range_invalidation_forces_recompilation() {
     cpu.pc = 0x1000;
     jit.run_slice(&mut cpu, &mut bus, 20);
     assert_eq!(cpu.gpr[3], 104);
+}
+
+#[test]
+fn multi_instruction_ram_poll_loop_fast_forwards_cycle_exact() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.gpr[13] = 0x4000;
+    bus.put_u32(0x4010, 0); // poll flag == 0
+
+    // Classic 3-instruction OS idle poll loop:
+    //   0x1000: lwz   r0, 0x10(r13)
+    //   0x1004: cmpwi r0, 0
+    //   0x1008: beq   0x1000 (-8)
+    let code = [
+        d_form(32, 0, 13, 0x10),         // lwz r0, 0x10(r13)
+        d_form(11, 0, 0, 0),             // cmpwi cr0, r0, 0
+        b_form(12, 2, -8, false, false), // beq -8 -> 0x1000
+    ];
+    bus.write_code(0x1000, &code);
+
+    // Run 100,000 cycles: must fast-forward in O(1) and match interpreter cycle-for-cycle!
+    jit.run_checked(&mut cpu, &mut bus, 100_000).expect("poll loop must match cycle-exact");
+    assert_eq!(cpu.pc, 0x1000);
+    assert!(jit.stats().wait_skips >= 1, "expected O(1) wait skip on 3-inst RAM poll loop");
+    assert!(jit.stats().entries <= 4, "expected O(1) entries, got {}", jit.stats().entries);
+}
+
+#[test]
+fn split_16mb_8mb_dbat_and_mixed_page_l2_smc_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x8000_1000);
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    cpu.spr[spr::IBAT0U] = 0x8000_1FFF;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    // Retail GameCube OS split DBATs: 16 MiB (DBAT0/1) + 8 MiB (DBAT2/3).
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE; // 0x8000_0000..0x80FF_FFFF (16 MiB, VS=1)
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE; // 0xC000_0000..0xC0FF_FFFF (16 MiB, VS=1)
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.spr[spr::DBAT2U] = 0x8100_00FE; // 0x8100_0000..0x817F_FFFF (8 MiB, VS=1)
+    cpu.spr[spr::DBAT2L] = 0x0100_0002;
+    cpu.spr[spr::DBAT3U] = 0xC100_00FE; // 0xC100_0000..0xC17F_FFFF (8 MiB, VS=1)
+    cpu.spr[spr::DBAT3L] = 0x0100_002A;
+    cpu.rebuild_bats();
+
+    // Write to DATA at 0x8000_1800 (SAME 4 KiB page as code at 0x8000_1000!):
+    // L2 word_bitmap must suppress false SMC exit so smc_hits == 0!
+    cpu.gpr[1] = 0x8000_1800;
+    cpu.gpr[2] = 0xCAFE_BABE;
+    let code = [
+        d_form(36, 2, 1, 0),     // stw r2, 0(r1) -> data in same 4 KiB code page!
+        d_form(32, 3, 1, 0),     // lwz r3, 0(r1)
+        i_form(0, false, false), // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    jit.run_checked(&mut cpu, &mut bus, 50).expect("split DBAT + L2 SMC must match");
+    assert_eq!(cpu.gpr[3], 0xCAFE_BABE);
+    assert_eq!(jit.stats().smc_hits, 0, "data store on code page must not trigger SMC exit");
+}
+
+#[test]
+fn differential_fp_mem_psq_ni_lmw_stmw_msr_cache_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP | msr_bits::EE | msr_bits::RI;
+    // Enable FPSCR.NI = 1 (standard retail GameCube OS Non-IEEE mode!).
+    cpu.fpscr = gc_cpu::regs::fpscr_bits::NI;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.spr[spr::GQR0] = 0; // type 0 = raw float32
+    cpu.gpr[1] = 0x4000;
+    cpu.gpr[28] = 0x1111_2222;
+    cpu.gpr[29] = 0x3333_4444;
+    cpu.gpr[30] = 0x5555_6666;
+    cpu.gpr[31] = 0x7777_8888;
+    cpu.fpr[1].fill_f32(3.5);
+    cpu.fpr[2].fill_f32(-1.25);
+    cpu.fpr[3].set_both_f32(2.5, -4.5);
+
+    let psq_form = |op: u32, fr: u32, ra: u32, w: u32, i: u32, d: i16| -> u32 {
+        (op << 26) | (fr << 21) | (ra << 16) | (w << 15) | (i << 12) | ((d as u32) & 0xFFF)
+    };
+
+    let code = [
+        // stmw r28, 0(r1) / lmw r24, 0(r1) -> tests multi-word load/store
+        d_form(47, 28, 1, 0),
+        d_form(46, 28, 1, 0),
+        // stfs f1, 0x20(r1) / lfs f4, 0x20(r1) / stfd f2, 0x28(r1) / lfd f5, 0x28(r1)
+        d_form(52, 1, 1, 0x20),
+        d_form(48, 4, 1, 0x20),
+        d_form(54, 2, 1, 0x28),
+        d_form(50, 5, 1, 0x28),
+        // Single-precision FPU + fdiv + fcmpu with FPSCR.NI = 1!
+        a_form(59, 6, 4, 5, 0, 21, false), // fadds f6, f4, f5
+        a_form(59, 7, 6, 5, 0, 20, false), // fsubs f7, f6, f5
+        a_form(59, 8, 7, 0, 5, 25, false), // fmuls f8, f7, f5
+        a_form(59, 9, 8, 5, 0, 18, false), // fdivs f9, f8, f5
+        x_form(63, 0, 4, 5, 0, false),     // fcmpu cr0, f4, f5
+        // psq_st f3, 0x40(r1), 0, 0 / psq_l f10, 0x40(r1), 0, 0 (paired float32)
+        psq_form(60, 3, 1, 0, 0, 0x40),
+        psq_form(56, 10, 1, 0, 0, 0x40),
+        // mfmsr / disable EE via mtmsr / restore EE via mtmsr
+        x_form(31, 10, 0, 0, 83, false), // mfmsr r10
+        d_form(24, 10, 11, 0),           // ori r11, r10, 0
+        (21 << 26) | (10 << 21) | (12 << 16) | (17 << 6) | (15 << 1), // rlwinm r12, r10, 0, 17, 15 (clear EE)
+        x_form(31, 12, 0, 0, 146, false),                             // mtmsr r12 (EE=0 inline!)
+        x_form(31, 11, 0, 0, 146, false), // mtmsr r11 (EE=1 inline, no IRQ pending!)
+        // Cache maintenance no-ops (`dcbst`, `dcbf`, `dcbi`)
+        x_form(31, 0, 0, 1, 54, false),
+        x_form(31, 0, 0, 1, 86, false),
+        x_form(31, 0, 0, 1, 470, false),
+        i_form(0, false, false), // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    jit.run_checked(&mut cpu, &mut bus, 100)
+        .expect("FP mem, PSQ, NI=1 FPU, lmw/stmw, MSR, and cache ops must match bit-for-bit");
+    assert_eq!(jit.stats().interp_steps, 0, "all instructions in test must execute natively");
+    assert_eq!(cpu.fpr[10].ps0_f64(), 2.5);
+    assert_eq!(cpu.fpr[10].ps1_f64(), -4.5);
+}
+
+#[test]
+fn differential_fma3_div_sraw_fctiwz_frsp_dcbz_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP | msr_bits::RI;
+    cpu.fpscr = gc_cpu::regs::fpscr_bits::NI;
+    cpu.spr[spr::HID0] = gc_cpu::regs::hid0_bits::DCE;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.gpr[1] = 0x4000;
+    bus.put_u32(0x4000, 0xDEAD_BEEF);
+    bus.put_u32(0x401C, 0xCAFE_BABE);
+    cpu.gpr[2] = (-100i32) as u32;
+    cpu.gpr[3] = 7;
+    cpu.gpr[4] = 2; // shift by 2
+    cpu.gpr[5] = 32; // shift >= 32
+    cpu.gpr[6] = 0; // div by 0 (fallback)
+    cpu.fpr[1].set_both_f32(2.5, -1.5);
+    cpu.fpr[2].set_both_f32(3.0, 4.0);
+    cpu.fpr[3].set_both_f32(-0.5, 1.25);
+    cpu.fpr[4].set_ps0_f64(42.75);
+    cpu.fpr[5].set_ps0_f64(-17.0);
+    cpu.fpr[6].set_ps0_f64(-0.0);
+
+    let code = [
+        // dcbz 0, r1 -> clears 32 bytes at 0x4000..0x4020
+        x_form(31, 0, 0, 1, 1014, false),
+        // divw / divwu (normal + div-by-0 fallback)
+        x_form(31, 10, 2, 3, 491, true),  // divw. r10, r2, r3 -> -14
+        x_form(31, 11, 2, 3, 459, true),  // divwu. r11, r2, r3
+        x_form(31, 12, 2, 6, 491, false), // divw r12, r2, r6 -> fallback (-1)
+        // sraw (small shift with carry + >=32 shift)
+        x_form(31, 2, 13, 4, 792, true), // sraw. r13, r2, r4
+        x_form(31, 2, 14, 5, 792, true), // sraw. r14, r2, r5
+        // Paired Singles FMAs (`ps_madds0`, `ps_madds1`, `ps_madd`, `ps_msub`, `ps_nmadd`, `ps_nmsub`)
+        a_form(4, 10, 1, 2, 3, 14, false), // ps_madds0
+        a_form(4, 11, 1, 2, 3, 15, false), // ps_madds1
+        a_form(4, 12, 1, 2, 3, 29, false), // ps_madd
+        a_form(4, 13, 1, 2, 3, 28, false), // ps_msub
+        a_form(4, 14, 1, 2, 3, 31, false), // ps_nmadd
+        a_form(4, 15, 1, 2, 3, 30, false), // ps_nmsub
+        // Scalar double & single FMAs
+        a_form(63, 16, 1, 2, 3, 29, false), // fmadd
+        a_form(63, 17, 1, 2, 3, 28, false), // fmsub
+        a_form(63, 18, 1, 2, 3, 31, false), // fnmadd
+        a_form(63, 19, 1, 2, 3, 30, false), // fnmsub
+        a_form(59, 20, 1, 2, 3, 28, false), // fmsubs
+        a_form(59, 21, 1, 2, 3, 31, false), // fnmadds
+        // fctiwz (fractional, exact negative, -0.0 fallback) & frsp
+        x_form(63, 22, 0, 4, 15, false), // fctiwz f22, f4 (42.75 -> 42, sets FI|XX|FX)
+        x_form(63, 23, 0, 5, 15, false), // fctiwz f23, f5 (-17.0 -> -17, exact)
+        x_form(63, 24, 0, 6, 15, false), // fctiwz f24, f6 (-0.0 -> fallback)
+        x_form(63, 25, 0, 4, 12, false), // frsp f25, f4 (exact f32)
+        i_form(0, false, false),         // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    jit.run_checked(&mut cpu, &mut bus, 200)
+        .expect("FMA3, divw/divwu, sraw, fctiwz, frsp, and dcbz must match bit-for-bit");
+    assert_eq!(bus.get_u32(0x4000), 0);
+    assert_eq!(bus.get_u32(0x401C), 0);
+    assert_eq!(cpu.gpr[10] as i32, -14);
+    assert_eq!(cpu.fpr[22].ps0_u32() as i32, 42);
+    assert_eq!(cpu.fpr[23].ps0_u32() as i32, -17);
+}
+
+#[test]
+fn multi_word_stfd_overlapping_data_then_code_invalidates_compiled_block() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    // Write 8 bytes starting at 0x103C (data word) so the second 4-byte word overwrites
+    // the compiled instruction at 0x1040 (`addi r3, r3, 1` -> `addi r3, r3, 10`).
+    cpu.gpr[1] = 0x103C;
+    let replacement_inst = d_form(14, 3, 3, 10);
+    let payload: u64 = (0xDEAD_BEEFu64 << 32) | u64::from(replacement_inst);
+    cpu.fpr[1].ps0 = payload;
+
+    let main = [
+        i_form(0x40, false, true), // 0x1000: bl 0x1040 -> r3 = 1
+        d_form(54, 1, 1, 0),       // 0x1004: stfd f1, 0(r1) -> writes data 0x103C + code 0x1040!
+        i_form(0x38, false, true), // 0x1008: bl 0x1040 -> must recompile -> r3 = 11!
+        i_form(0, false, false),   // 0x100C: b .
+    ];
+    let target = [
+        d_form(14, 3, 3, 1),             // 0x1040: addi r3, r3, 1
+        x_form(19, 20, 0, 0, 16, false), // 0x1044: blr
+    ];
+    bus.write_code(0x1000, &main);
+    bus.write_code(0x1040, &target);
+
+    jit.run_checked(&mut cpu, &mut bus, 100)
+        .expect("multi-word stfd hitting data then code must invalidate and match bit-for-bit");
+    assert_eq!(cpu.gpr[3], 11);
+    assert!(jit.stats().smc_hits >= 1, "expected SMC hit on second word of stfd");
+    assert_eq!(bus.get_u32(0x103C), 0xDEAD_BEEF);
+    assert_eq!(bus.get_u32(0x1040), replacement_inst);
 }

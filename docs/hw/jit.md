@@ -24,15 +24,18 @@ partitions of 2 MiB each** (16 MiB total, configurable via `GekkoJit::with_parti
 
 ## Self-Modifying Code Coherency (`smc.rs`)
 
-GameCube titles frequently load overlays, apploaders, and DOL segments into 24 MiB MEM1. `gc-jit`
-maintains a two-level SMC bitmap covering MEM1:
+GameCube titles frequently load overlays, apploaders, and DOL segments into 24 MiB MEM1, and
+often place mutable globals on the same 4 KiB page as compiled code. `gc-jit` maintains a
+two-level SMC bitmap covering MEM1:
 
-- **Level 1 (`code_pages[6145]`):** 1 byte per 4 KiB physical page, tested inline by every
-  compiled MEM1 store in a single byte load. If a store hits a code page, the block exits with
-  `exit_reason::SMC`, invalidates the affected page, unlinks incoming direct jumps, and steps the
-  store cleanly via `gc-cpu`.
-- **Level 2 (`word_bitmap`):** 1 bit per 32-bit physical instruction word so DMA and `icbi` calls
-  to `GekkoJit::invalidate_range(phys, len)` skip pages that hold only data.
+- **Level 1 (`code_pages[6145]`):** 1 byte per 4 KiB physical page, tested inline on the hot path
+  of every compiled MEM1 store in a single byte load.
+- **Level 2 (`word_bitmap`):** 1 bit per 32-bit physical instruction word (`98,304` x `u64`),
+  checked out-of-line whenever Level 1 hits a mixed code+data 4 KiB page. Stores targeting data
+  words resume natively with zero Rust exit; only genuine instruction-word overwrites exit with
+  `exit_reason::SMC`, invalidate the page, unlink incoming direct jumps, and step via `gc-cpu`.
+  DMA and `icbi` calls to `GekkoJit::invalidate_range(phys, len)` also consult `word_bitmap` to
+  skip data-only pages.
 
 ## Native Lowering and Block Chaining
 
@@ -40,28 +43,42 @@ maintains a two-level SMC bitmap covering MEM1:
 
 - **ABI & Register Pinning:** Supports both System V AMD64 (`rdi`/`rsi`) and Win64 (`rcx`/`rdx`)
   calling conventions. Pins `&mut JitContext` in `rbp`, `Gekko::gpr` in `r12`, `Bus::mem1` in
-  `r13`, live `cycles` in `r14`, and `limit` in `r15`.
+  `r13`, live `cycles` in `r14`, and `limit` in `r15`, with O(1) direct-mapped `dispatch` entry
+  bypassing `HashMap` lookups on the hot loop.
 - **Natively Lowered Instructions:**
   - Integer ALU (`addi`, `addis`, `addic[.]`, `subfic`, `mulli`, `add[.]`, `addc[.]`, `adde[.]`,
-    `addze[.]`, `subf[.]`, `neg[.]`, `mullw[.]`, `mulhw[.]`, `mulhwu[.]`, logical ops, `cntlzw[.]`,
-    `extsb[.]`, `extsh[.]`, `slw[.]`, `srw[.]`, `srawi[.]`, `cmp`, `cmpl`, `cmpi`, `cmpli`).
+    `addze[.]`, `addme[.]`, `subf[.]`, `subfc[.]`, `subfe[.]`, `subfze[.]`, `subfme[.]`, `neg[.]`,
+    `mullw[.]`, `mulhw[.]`, `mulhwu[.]`, `divw[.]`, `divwu[.]`, logical ops, `cntlzw[.]`,
+    `extsb[.]`, `extsh[.]`, `slw[.]`, `srw[.]`, `sraw[.]`, `srawi[.]`, `cmp`, `cmpl`, `cmpi`,
+    `cmpli`).
   - Rotates and masks (`rlwimi[.]`, `rlwinm[.]`, `rlwnm[.]`).
-  - Condition Register and fast SPRs (`crand`..`crxor`, `mcrf`, `mfcr`, `mtcrf`, `mfspr`/`mtspr`
-    for `LR`/`CTR`/`XER`).
+  - Condition Register, MSR, cache, and fast SPRs (`crand`..`crxor`, `mcrf`, `mfcr`, `mtcrf`,
+    `mfmsr`, inline `mtmsr` fast path for `MSR.EE`/`MSR.RI` toggling when no interrupt is pending,
+    `mfspr`/`mtspr` for `LR`/`CTR`/`XER`/`SRR0`/`SRR1`/`SPRG0..3`/`GQR0..7`/`DAR`/`DSISR`,
+    `dcbst`/`dcbf`/`dcbi` no-ops, and inline `dcbz` MEM1 32-byte zeroing).
   - Inline big-endian MEM1 loads and stores (`lbz*`, `lhz*`, `lha*`, `lwz*`, `stb*`, `sth*`,
-    `stw*`, `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`) using `bswap`/`rol16` for real-mode (`MSR.DR == 0`)
-    and standard GameCube cached/uncached BAT (`0x8000_0000` / `0xC000_0000`) accesses, with
-    out-of-line interpreter fallback for MMIO, EFB, Locked L1, WGP, and page-table misses.
-  - Inline SSE2 FPU and Paired Singles (`fadd`, `fsub`, `fmul`, `fsel`, `fmr`, `fabs`, `fnabs`,
-    `fneg`, `ps_add`, `ps_sub`, `ps_mul`, `ps_muls0`, `ps_muls1`, `ps_sel`, `ps_mr`, `ps_neg`,
-    `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) with exact `FPSCR.FPRF` updates and automatic
-    out-of-line fallback on NaN, Inf, subnormals, or non-25-bit `frC` operands.
-  - **2-Way Static Block Chaining & Self-Loop Back-Edges:** `b` and `bc` emit 5-byte patchable
-    `jmp rel32` slots patched in-place once targets compile. Self-loops branch directly to the
-    block entry; unconditional `b .` wait loops fast-forward `cycles` to `limit` in O(1).
-  - **Interpreter Fallback:** Rare/complex instructions (`lmw`/`stmw`, `lsw*`/`stsw*`, `rfi`, `sc`,
-    `psq_*`, `divw`, `fdiv`, `OE=1`, exceptions, and MMU updates) cleanly commit prior cycles and
-    hand off to `gc-cpu::Gekko::step`.
+    `stw*`, `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*`, `stfd*`,
+    `stfiwx`, and `psq_l*`/`psq_st*` GQR float type 0) supporting real mode (`MSR.DR == 0`) and
+    arbitrary supervisor BAT splits covering 24 MiB MEM1 at `0x8000_0000` / `0xC000_0000`
+    (including retail GameCube OS's 16 MiB + 8 MiB `DBAT0..3` layout), with out-of-line
+    interpreter fallback for MMIO, EFB, Locked L1, WGP, and page-table misses.
+  - Inline SSE2 + runtime-detected VEX-128 FMA3 scalar FPU (`fadd`, `fsub`, `fmul`, `fdiv`,
+    `fadds`, `fsubs`, `fmuls`, `fdivs`, `fmadd`, `fmsub`, `fnmadd`, `fnmsub`, `fmadds`, `fmsubs`,
+    `fnmadds`, `fnmsubs`, `frsp`, `fctiwz`, `fcmpu`, `fcmpo`, `fsel`, `fmr`, `fabs`, `fnabs`,
+    `fneg`) and Paired Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_muls0`, `ps_muls1`, `ps_madd`,
+    `ps_msub`, `ps_nmadd`, `ps_nmsub`, `ps_madds0`, `ps_madds1`, `ps_sel`, `ps_mr`, `ps_neg`,
+    `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) with full `FPSCR.NI` support, exact `FPSCR.FPRF`
+    updates, and automatic fallback on NaN, Inf, subnormals, 2Sum halfway ties, or non-25-bit
+    `frC` operands.
+  - **2-Way Static Block Chaining, Page-Boundary Chaining, & O(1) Idle Wait-Loop Fast-Forwarding:**
+    `b`, `bc`, and blocks ending at a 4 KiB page boundary or `MAX_BLOCK_INSNS` emit 5-byte
+    patchable `jmp rel32` slots patched in-place once targets compile. Unconditional `b .` loops
+    and general 1..=8 instruction side-effect-free idempotent MEM1/register polling self-loops
+    (`(written_gprs & read_before_write_gprs) == 0`) advance `cycles` to `limit` in O(1) with
+    exact per-iteration cycle alignment.
+  - **Interpreter Fallback:** Rare/complex instructions (`lsw*`/`stsw*`, `rfi`, `sc`, non-float
+    quantized `psq_*`, `OE=1`, exceptions, and MMU updates) cleanly commit prior cycles and hand
+    off to `gc-cpu::Gekko::step`.
 
 ### `AArch64` + NEON Backend (`a64.rs`, `backend_a64.rs`)
 

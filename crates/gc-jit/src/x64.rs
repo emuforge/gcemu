@@ -404,6 +404,41 @@ impl Asm {
         self.modrm_sib(dst.lo(), base, idx, 0, 0);
     }
 
+    /// `mov r64, qword ptr [base + idx]`
+    pub fn mov64_rm_sib(&mut self, dst: Reg, base: Reg, idx: Reg) {
+        self.rex(1, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 0, 0);
+    }
+
+    /// `mov r64, qword ptr [base + idx * 8]`
+    pub fn mov64_rm_sib_scale8(&mut self, dst: Reg, base: Reg, idx: Reg) {
+        self.rex(1, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 3, 0);
+    }
+
+    /// `mov r32, dword ptr [base + idx + disp]`
+    pub fn mov32_rm_sib_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 0, disp);
+    }
+
+    /// `mov dword ptr [base + idx + disp], r32`
+    pub fn mov32_mr_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Reg) {
+        self.rex(0, src.hi(), idx.hi(), base.hi());
+        self.push(0x89);
+        self.modrm_sib(src.lo(), base, idx, 0, disp);
+    }
+
+    /// `mov qword ptr [base + idx], r64`
+    pub fn mov64_mr_sib(&mut self, base: Reg, idx: Reg, src: Reg) {
+        self.rex(1, src.hi(), idx.hi(), base.hi());
+        self.push(0x89);
+        self.modrm_sib(src.lo(), base, idx, 0, 0);
+    }
+
     /// `mov byte ptr [base + idx], r8`
     pub fn mov8_mr_sib(&mut self, base: Reg, idx: Reg, src: Reg) {
         if (src as u8) >= 4 || base.hi() != 0 || idx.hi() != 0 {
@@ -446,6 +481,12 @@ impl Asm {
 
     pub fn bswap32(&mut self, r: Reg) {
         self.rex(0, 0, 0, r.hi());
+        self.push(0x0F);
+        self.push(0xC8 + r.lo());
+    }
+
+    pub fn bswap64(&mut self, r: Reg) {
+        self.rex(1, 0, 0, r.hi());
         self.push(0x0F);
         self.push(0xC8 + r.lo());
     }
@@ -505,6 +546,41 @@ impl Asm {
         self.modrm_rr(src.lo(), dst.lo());
     }
 
+    pub fn sub64_rr(&mut self, dst: Reg, src: Reg) {
+        self.rex(1, src.hi(), 0, dst.hi());
+        self.push(0x29);
+        self.modrm_rr(src.lo(), dst.lo());
+    }
+
+    /// Unsigned 128-by-64 division `rdx:rax / src` -> quotient in `rax`, remainder in `rdx`.
+    pub fn div64_rdx_rax(&mut self, src: Reg) {
+        self.rex(1, 0, 0, src.hi());
+        self.push(0xF7);
+        self.modrm_rr(6, src.lo());
+    }
+
+    /// `imul r64, r64, imm32` (64-bit signed immediate multiply).
+    pub fn imul64_rri(&mut self, dst: Reg, src: Reg, imm: i32) {
+        self.rex(1, dst.hi(), 0, src.hi());
+        if (-128..=127).contains(&imm) {
+            self.push(0x6B);
+            self.modrm_rr(dst.lo(), src.lo());
+            self.push(imm as i8 as u8);
+        } else {
+            self.push(0x69);
+            self.modrm_rr(dst.lo(), src.lo());
+            self.push_u32(imm as u32);
+        }
+    }
+
+    /// `bt r64, r64` (copies bit `bit_idx & 63` of `val` into `CF`).
+    pub fn bt64_rr(&mut self, val: Reg, bit_idx: Reg) {
+        self.rex(1, bit_idx.hi(), 0, val.hi());
+        self.push(0x0F);
+        self.push(0xA3);
+        self.modrm_rr(bit_idx.lo(), val.lo());
+    }
+
     pub fn sub64_ri(&mut self, dst: Reg, imm: i32) {
         self.rex(1, 0, 0, dst.hi());
         if (-128..=127).contains(&imm) {
@@ -556,6 +632,32 @@ impl Asm {
         self.rex(0, 0, 0, src.hi());
         self.push(0xF7);
         self.modrm_rr(4, src.lo());
+    }
+
+    /// `cdq` -> sign-extend `eax` into `edx:eax`.
+    pub fn cdq(&mut self) {
+        self.push(0x99);
+    }
+
+    /// `idiv r32` -> signed `edx:eax / src`, quotient in `eax`, remainder in `edx`.
+    pub fn idiv32_edx_eax(&mut self, src: Reg) {
+        self.rex(0, 0, 0, src.hi());
+        self.push(0xF7);
+        self.modrm_rr(7, src.lo());
+    }
+
+    /// `div r32` -> unsigned `edx:eax / src`, quotient in `eax`, remainder in `edx`.
+    pub fn div32_edx_eax(&mut self, src: Reg) {
+        self.rex(0, 0, 0, src.hi());
+        self.push(0xF7);
+        self.modrm_rr(6, src.lo());
+    }
+
+    /// `inc dword ptr [base + disp]`
+    pub fn inc32_m(&mut self, base: Reg, disp: i32) {
+        self.rex(0, 0, 0, base.hi());
+        self.push(0xFF);
+        self.modrm_mem(0, base, disp);
     }
 
     pub fn neg32(&mut self, r: Reg) {
@@ -815,6 +917,84 @@ impl Asm {
         self.modrm_mem(src as u8, base, disp);
     }
 
+    /// `movupd [base + idx + disp], xmm`
+    pub fn movupd_mx_sib_disp(&mut self, base: Reg, idx: Reg, disp: i32, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, 0, idx.hi(), base.hi());
+        self.push(0x0F);
+        self.push(0x11);
+        self.modrm_sib(src as u8, base, idx, 0, disp);
+    }
+
+    /// `cvttsd2si r32, xmm` (truncate f64 -> i32; returns `0x8000_0000` on overflow/NaN).
+    pub fn cvttsd2si32(&mut self, dst: Reg, src: Xmm) {
+        self.push(0xF2);
+        self.rex(0, dst.hi(), 0, 0);
+        self.push(0x0F);
+        self.push(0x2C);
+        self.modrm_rr(dst.lo(), src as u8);
+    }
+
+    /// `cvtsi2sd xmm, r32` (convert i32 -> f64).
+    pub fn cvtsi2sd32(&mut self, dst: Xmm, src: Reg) {
+        self.push(0xF2);
+        self.rex(0, 0, 0, src.hi());
+        self.push(0x0F);
+        self.push(0x2A);
+        self.modrm_rr(dst as u8, src.lo());
+    }
+
+    /// VEX-128 FMA3: `vfmadd213pd dst, src1, src2` (`dst = dst * src1 + src2`).
+    pub fn vfmadd213pd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.push(0xC4);
+        self.push(0xE2);
+        self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
+        self.push(0xA8);
+        self.modrm_rr(dst as u8, src2 as u8);
+    }
+
+    /// VEX-128 FMA3: `vfmsub213pd dst, src1, src2` (`dst = dst * src1 - src2`).
+    pub fn vfmsub213pd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.push(0xC4);
+        self.push(0xE2);
+        self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
+        self.push(0xAA);
+        self.modrm_rr(dst as u8, src2 as u8);
+    }
+
+    /// VEX-128 FMA3: `vfmadd213sd dst, src1, src2` (`dst.ps0 = dst.ps0 * src1.ps0 + src2.ps0`).
+    pub fn vfmadd213sd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.push(0xC4);
+        self.push(0xE2);
+        self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
+        self.push(0xA9);
+        self.modrm_rr(dst as u8, src2 as u8);
+    }
+
+    /// VEX-128 FMA3: `vfmsub213sd dst, src1, src2` (`dst.ps0 = dst.ps0 * src1.ps0 - src2.ps0`).
+    pub fn vfmsub213sd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.push(0xC4);
+        self.push(0xE2);
+        self.push(0x81 | (((!(src1 as u8)) & 0xF) << 3));
+        self.push(0xAB);
+        self.modrm_rr(dst as u8, src2 as u8);
+    }
+
+    /// `xorpd dst, src` (bitwise XOR of 2x64-bit lanes).
+    pub fn xorpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.push(0x0F);
+        self.push(0x57);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    /// `pcmpeqq` / `movlhps dst, src` (`dst.hi = src.lo`, `dst.lo` unchanged).
+    pub fn movlhps(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x0F);
+        self.push(0x16);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
     pub fn addpd(&mut self, dst: Xmm, src: Xmm) {
         self.push(0x66);
         self.push(0x0F);
@@ -879,6 +1059,47 @@ impl Asm {
         self.push(0x0F);
         self.push(0x59);
         self.modrm_rr(dst as u8, src as u8);
+    }
+
+    pub fn divsd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0xF2);
+        self.push(0x0F);
+        self.push(0x5E);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    /// `cvtss2sd dst, src` (widen scalar f32 -> f64).
+    pub fn cvtss2sd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0xF3);
+        self.push(0x0F);
+        self.push(0x5A);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    /// `cvtsd2ss dst, src` (round scalar f64 -> f32).
+    pub fn cvtsd2ss(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0xF2);
+        self.push(0x0F);
+        self.push(0x5A);
+        self.modrm_rr(dst as u8, src as u8);
+    }
+
+    /// `movd xmm, r32` (copy 32-bit GPR into low lane of XMM).
+    pub fn movd_xr(&mut self, dst: Xmm, src: Reg) {
+        self.push(0x66);
+        self.rex(0, 0, 0, src.hi());
+        self.push(0x0F);
+        self.push(0x6E);
+        self.modrm_rr(dst as u8, src.lo());
+    }
+
+    /// `movd r32, xmm` (copy low 32-bit lane of XMM into GPR).
+    pub fn movd_rx(&mut self, dst: Reg, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, 0, 0, dst.hi());
+        self.push(0x0F);
+        self.push(0x7E);
+        self.modrm_rr(src as u8, dst.lo());
     }
 
     /// `movq r64, xmm` (copy raw 64-bit IEEE-754 bits to GPR).

@@ -96,14 +96,16 @@ pub fn emit_a64_trampolines() -> (Vec<u8>, usize, usize, usize) {
 pub fn compile_block_a64(
     start_pc: u32,
     insts: &[u32],
-    fp_fast: bool,
-    ps_fast: bool,
+    supervisor: bool,
+    fp_enabled: bool,
+    ps_enabled: bool,
 ) -> Option<CompiledA64Block> {
     let mut a = Asm64::new();
     let mut insn_count = 0u32;
     let mut cycles = 0u32;
     let mut pc = start_pc;
     let mut terminated = false;
+    let mut hit_fallback = false;
     let mut is_self_spin = false;
     let mut branch_patches = Vec::new();
     let fpr_stride = core::mem::size_of::<Fpr>() as u32;
@@ -118,6 +120,10 @@ pub fn compile_block_a64(
             && !decode::aa(inst)
             && decode::branch_li(inst) == 0
         {
+            a.ldr32(Reg64::X0, Reg64::X19, offset_of!(JitContext, wait_skips) as u32);
+            a.mov_imm32(Reg64::X1, 1);
+            a.add32(Reg64::X0, Reg64::X0, Reg64::X1);
+            a.str32(Reg64::X0, Reg64::X19, offset_of!(JitContext, wait_skips) as u32);
             a.add64_imm(Reg64::X22, Reg64::X22, 1);
             a.cmp64(Reg64::X22, Reg64::X23);
             let skip_idx = a.words().len();
@@ -209,6 +215,14 @@ pub fn compile_block_a64(
             // Note: `subop10` includes bit 21 (`OE` on XO-form ops), so `266`/`40`/`235`
             // inherently match only `OE=0` while X-form `536` (`srw`) matches cleanly.
             31 if !decode::rc(inst) => match decode::subop10(inst) {
+                54 | 86 | 246 | 278 | 598 | 854 => true,
+                470 if supervisor => true,
+                83 if supervisor => {
+                    let rd = decode::rd(inst) as u32;
+                    a.ldr32(Reg64::X0, Reg64::X19, offset_of!(JitContext, msr) as u32);
+                    a.str32(Reg64::X0, Reg64::X20, rd * 4);
+                    true
+                }
                 266 | 40 | 235 | 28 | 444 | 316 | 24 | 536 | 26 => {
                     let op = decode::subop10(inst);
                     if matches!(op, 266 | 40 | 235) {
@@ -256,8 +270,8 @@ pub fn compile_block_a64(
                 }
                 _ => false,
             },
-            4 if fp_fast
-                && ps_fast
+            4 if fp_enabled
+                && ps_enabled
                 && !decode::rc(inst)
                 && fpr_stride == 16
                 && offset_of!(Fpr, ps0) == 0
@@ -360,6 +374,7 @@ pub fn compile_block_a64(
         };
 
         if !lowered {
+            hit_fallback = true;
             break;
         }
         if terminated {
@@ -376,12 +391,41 @@ pub fn compile_block_a64(
 
     if !terminated {
         a.add64_imm(Reg64::X22, Reg64::X22, cycles as u16);
-        a.mov_imm32(Reg64::X0, pc);
-        a.str32(Reg64::X0, Reg64::X19, offset_of!(JitContext, pc) as u32);
-        a.mov_imm32(Reg64::X1, exit_reason::INTERP_STEP);
-        a.str32(Reg64::X1, Reg64::X19, offset_of!(JitContext, exit_reason) as u32);
-        a.ldr64(Reg64::X16, Reg64::X19, offset_of!(JitContext, exit_trampoline) as u32);
-        a.br(Reg64::X16);
+        if hit_fallback {
+            a.mov_imm32(Reg64::X0, pc);
+            a.str32(Reg64::X0, Reg64::X19, offset_of!(JitContext, pc) as u32);
+            a.mov_imm32(Reg64::X1, exit_reason::INTERP_STEP);
+            a.str32(Reg64::X1, Reg64::X19, offset_of!(JitContext, exit_reason) as u32);
+            a.ldr64(Reg64::X16, Reg64::X19, offset_of!(JitContext, exit_trampoline) as u32);
+            a.br(Reg64::X16);
+        } else {
+            // Stopped at 4 KiB page boundary or MAX_BLOCK_INSNS_A64: chain directly!
+            a.cmp64(Reg64::X22, Reg64::X23);
+            let b_cond_idx = a.words().len();
+            a.nop();
+            a.mov_imm32(Reg64::X0, pc);
+            a.str32(Reg64::X0, Reg64::X19, offset_of!(JitContext, pc) as u32);
+            a.mov_imm32(Reg64::X1, exit_reason::LIMIT);
+            a.str32(Reg64::X1, Reg64::X19, offset_of!(JitContext, exit_reason) as u32);
+            a.ldr64(Reg64::X16, Reg64::X19, offset_of!(JitContext, exit_trampoline) as u32);
+            a.br(Reg64::X16);
+
+            let patch_word = a.words().len();
+            a.patch_word(
+                b_cond_idx,
+                Asm64::encode_b_cond_words(Cond::Cc, (patch_word - b_cond_idx) as i32),
+            );
+            a.b_words(1);
+            let fallback_word = a.words().len();
+            branch_patches.push((patch_word * 4, fallback_word * 4, pc));
+
+            a.mov_imm32(Reg64::X0, pc);
+            a.str32(Reg64::X0, Reg64::X19, offset_of!(JitContext, pc) as u32);
+            a.mov_imm32(Reg64::X1, exit_reason::UNCOMPILED);
+            a.str32(Reg64::X1, Reg64::X19, offset_of!(JitContext, exit_reason) as u32);
+            a.ldr64(Reg64::X16, Reg64::X19, offset_of!(JitContext, exit_trampoline) as u32);
+            a.br(Reg64::X16);
+        }
     }
 
     let words = a.words().to_vec();

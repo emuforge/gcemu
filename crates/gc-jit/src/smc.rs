@@ -23,7 +23,7 @@ pub struct SmcBitmap {
     /// Level 1: non-zero if any compiled block covers this 4 KiB physical page.
     pub code_pages: Box<[u8; MEM1_PAGES + 1]>,
     /// Level 2: 1 bit per 32-bit physical instruction word (`phys >> 2`).
-    word_bitmap: Box<[u64; WORD_BITMAP_LEN]>,
+    pub word_bitmap: Box<[u64; WORD_BITMAP_LEN]>,
     /// Compiled block keys indexed by 4 KiB physical page for fast eviction.
     page_blocks: Vec<Vec<u64>>,
 }

@@ -57,6 +57,8 @@ pub struct JitContext {
     pub mem1_ptr: *mut u8,
     /// Pointer to `SmcBitmap::code_pages` (1 byte per 4 KiB MEM1 page).
     pub code_pages_ptr: *const u8,
+    /// Pointer to `SmcBitmap::word_bitmap` (1 bit per 32-bit MEM1 instruction word).
+    pub word_bitmap_ptr: *const u64,
     /// Pointer to the direct-mapped [`DispatchEntry`] table.
     pub dispatch_ptr: *const DispatchEntry,
     /// Host pointer to the shared epilogue trampoline returning to Rust.
@@ -84,8 +86,12 @@ pub struct JitContext {
     pub exit_reason: u32,
     /// Physical address of a store that hit an SMC code page (`exit_reason::SMC`).
     pub smc_phys: u32,
-    /// Padding for 8-byte alignment of `cycles`.
-    pub _pad0: u32,
+    /// Cached `Gekko::msr` (read by `mfmsr`, updated inline by fast-path `mtmsr`).
+    pub msr: u32,
+    /// Non-zero if an external/CPU interrupt is pending (guards inline `mtmsr` EE=1).
+    pub irq_pending: u32,
+    /// Number of O(1) wait-loop fast-forwards performed during this native entry.
+    pub wait_skips: u32,
     /// Current 486 MHz Gekko cycle counter.
     pub cycles: u64,
     /// Current execution slice deadline (`min(caller_deadline, cpu.next_event())`).
@@ -100,6 +106,7 @@ impl Default for JitContext {
             spr_ptr: core::ptr::null_mut(),
             mem1_ptr: core::ptr::null_mut(),
             code_pages_ptr: core::ptr::null(),
+            word_bitmap_ptr: core::ptr::null(),
             dispatch_ptr: core::ptr::null(),
             exit_trampoline: core::ptr::null(),
             dispatch_stub: core::ptr::null(),
@@ -112,7 +119,9 @@ impl Default for JitContext {
             pc: 0,
             exit_reason: 0,
             smc_phys: 0,
-            _pad0: 0,
+            msr: 0,
+            irq_pending: 0,
+            wait_skips: 0,
             cycles: 0,
             limit: 0,
         }

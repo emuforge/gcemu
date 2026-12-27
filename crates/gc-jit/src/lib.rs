@@ -24,7 +24,7 @@ use std::fmt;
 
 use gc_cpu::Gekko;
 use gc_cpu::mmu::{AccessKind, Translation};
-use gc_cpu::regs::{Fpr, fpscr_bits, hid2_bits, msr_bits, spr};
+use gc_cpu::regs::{Fpr, fpscr_bits, hid2_bits, hid4_bits, msr_bits, spr};
 use gc_types::map::MEM1_SIZE;
 use gc_types::{Bus, Cycle};
 
@@ -120,7 +120,6 @@ struct BlockMeta {
     insn_count: u32,
     #[allow(dead_code)]
     cycles: u32,
-    is_self_spin: bool,
     outgoing: Vec<OutgoingPatch>,
 }
 
@@ -133,6 +132,21 @@ struct NativeBlock {
     /// `(patch_offset, fallback_offset, target_pc)` relative to the block start.
     patches: Vec<(usize, usize, u32)>,
     is_self_spin: bool,
+}
+
+/// CPU execution mode flags governing native code generation for a basic block.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct ModeFlags {
+    fast_mem1_mode: u32,
+    mem1_len: u32,
+    supervisor: bool,
+    big_endian: bool,
+    fp_enabled: bool,
+    fp_arith_fast: bool,
+    ps_enabled: bool,
+    psq_enabled: bool,
 }
 
 /// Native `x86_64` / `AArch64` Gekko dynamic recompiler.
@@ -155,6 +169,12 @@ pub struct GekkoJit {
     scratch_keys: Vec<u64>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     scratch_insts: Vec<u32>,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    dbat_cache_key: ([u32; 17], u32),
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    dbat_cache_ok: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_fma: bool,
     stats: JitStats,
 }
 
@@ -208,6 +228,10 @@ impl GekkoJit {
                 ctx: Box::new(JitContext::default()),
                 scratch_keys: Vec::new(),
                 scratch_insts: Vec::with_capacity(max_insns),
+                dbat_cache_key: ([0; 17], 0),
+                dbat_cache_ok: false,
+                #[cfg(target_arch = "x86_64")]
+                has_fma: std::is_x86_feature_detected!("fma"),
                 stats: JitStats::default(),
             };
             if let Ok(mut parts) = CodeParts::new(part_count, part_bytes) {
@@ -229,6 +253,7 @@ impl GekkoJit {
                     jit.ctx.dispatch_stub = tramp.dispatch;
                     jit.ctx.dispatch_ptr = jit.dispatch.as_ptr();
                     jit.ctx.code_pages_ptr = jit.smc.code_pages.as_ptr();
+                    jit.ctx.word_bitmap_ptr = jit.smc.word_bitmap.as_ptr();
                     jit.trampolines = Some(tramp);
                     jit.code = Some(parts);
                 }
@@ -464,60 +489,127 @@ impl GekkoJit {
         (u64::from(mode) << 32) | u64::from(pc)
     }
 
-    /// Checks whether standard GameCube BATs map `0x8000_0000` and `0xC000_0000`
-    /// read/write to physical `0x0000_0000`.
-    fn dbat_maps_standard_mem1(spr_regs: &[u32; 1024]) -> bool {
-        let mut has_cached = false;
-        let mut has_uncached = false;
-        for i in 0..4 {
-            let batu = spr_regs[spr::DBAT0U + i * 2];
-            let batl = spr_regs[spr::DBAT0L + i * 2];
-            let vs = ((batu >> 1) & 1) != 0;
-            let bl = (batu >> 2) & 0x7FF;
-            let bepi = (batu >> 17) & 0x7FFF;
-            let brpn = (batl >> 17) & 0x7FFF;
-            let pp = batl & 3;
-            if vs && bl >= 0xFF && brpn == 0 && pp == 2 {
-                if bepi == 0x4000 {
-                    has_cached = true;
-                } else if bepi == 0x6000 {
-                    has_uncached = true;
+    /// Checks whether active Data BATs (`DBAT0..3`, plus `DBAT4..7` when `HID4.SBE == 1`)
+    /// map the full physical MEM1 range `[0, mem1_len)` read/write at both
+    /// `0x8000_0000` (cached) and `0xC000_0000` (uncached).
+    ///
+    /// Supports arbitrary multi-BAT splits such as retail GameCube OS's 16 MiB + 8 MiB
+    /// mapping (`DBAT0` + `DBAT2` and `DBAT1` + `DBAT3`).
+    fn dbat_maps_standard_mem1(&mut self, spr_regs: &[u32; 1024], mem1_len: u32) -> bool {
+        let sbe = spr_regs[spr::HID4] & hid4_bits::SBE;
+        let mut key = [0u32; 17];
+        key[0..8].copy_from_slice(&spr_regs[spr::DBAT0U..spr::DBAT0U + 8]);
+        if sbe != 0 {
+            key[8..16].copy_from_slice(&spr_regs[spr::DBAT4U..spr::DBAT4U + 8]);
+        }
+        key[16] = sbe;
+        if self.dbat_cache_key == (key, mem1_len) {
+            return self.dbat_cache_ok;
+        }
+
+        let chunks = ((mem1_len as usize) + 0x1_FFFF) >> 17;
+        let ok = if chunks == 0 || chunks > 192 {
+            false
+        } else {
+            let mut cached = [0u8; 192];
+            let mut uncached = [0u8; 192];
+            let count = if sbe != 0 { 8 } else { 4 };
+            for i in 0..count {
+                let batu = key[i * 2];
+                let batl = key[i * 2 + 1];
+                let vp = (batu & 1) != 0;
+                let vs = ((batu >> 1) & 1) != 0;
+                if !vp && !vs {
+                    continue;
+                }
+                let bl = (batu >> 2) & 0x7FF;
+                let bepi = (batu >> 17) & 0x7FFF;
+                let brpn = (batl >> 17) & 0x7FFF;
+                let pp = batl & 3;
+                let rw_sup = vs && pp == 2;
+                for slot in 0..chunks {
+                    let s = slot as u32;
+                    let vc = 0x4000 + s;
+                    if (vc & !bl) == bepi {
+                        let phys = brpn | (vc & bl);
+                        cached[slot] = u8::from(rw_sup && phys == s);
+                    }
+                    let vu = 0x6000 + s;
+                    if (vu & !bl) == bepi {
+                        let phys = brpn | (vu & bl);
+                        uncached[slot] = u8::from(rw_sup && phys == s);
+                    }
                 }
             }
-        }
-        has_cached && has_uncached
+            cached[..chunks].iter().all(|&v| v == 1) && uncached[..chunks].iter().all(|&v| v == 1)
+        };
+
+        self.dbat_cache_key = (key, mem1_len);
+        self.dbat_cache_ok = ok;
+        ok
     }
 
-    fn compute_mode<B: Bus>(cpu: &Gekko, bus: &B) -> (u32, u32, u32, bool, bool) {
+    fn compute_mode<B: Bus>(&mut self, cpu: &Gekko, bus: &B) -> (u32, ModeFlags) {
         let mem1_len = bus.mem1().len().min(MEM1_SIZE) as u32;
+        let supervisor = (cpu.msr & msr_bits::PR) == 0;
+        let big_endian = (cpu.msr & msr_bits::LE) == 0;
         let fast_mem1_mode = if mem1_len < 4096 {
             0
         } else if (cpu.msr & msr_bits::DR) == 0 {
             1
-        } else if (cpu.msr & msr_bits::PR) == 0 && Self::dbat_maps_standard_mem1(&cpu.spr) {
+        } else if supervisor && self.dbat_maps_standard_mem1(&cpu.spr, mem1_len) {
             2
         } else {
             0
         };
-        let fp_fast = (cpu.msr & msr_bits::FP) != 0
+        let fp_enabled = (cpu.msr & msr_bits::FP) != 0;
+        let fp_arith_fast = fp_enabled
             && (cpu.msr & (msr_bits::FE0 | msr_bits::FE1)) == 0
-            && (cpu.fpscr & (fpscr_bits::RN_MASK | fpscr_bits::NI)) == 0;
-        let ps_fast = fp_fast && (cpu.spr[spr::HID2] & hid2_bits::PSE) != 0;
-        let mode = fast_mem1_mode | (u32::from(fp_fast) << 2) | (u32::from(ps_fast) << 3);
-        (mode, fast_mem1_mode, mem1_len, fp_fast, ps_fast)
+            && (cpu.fpscr & fpscr_bits::RN_MASK) == 0;
+        let hid2 = cpu.spr[spr::HID2];
+        let ps_enabled = fp_enabled && (hid2 & hid2_bits::PSE) != 0;
+        let psq_enabled = ps_enabled && (hid2 & hid2_bits::LSQE) != 0;
+        let mode = fast_mem1_mode
+            | (u32::from(supervisor) << 2)
+            | (u32::from(big_endian) << 3)
+            | (u32::from(fp_enabled) << 4)
+            | (u32::from(fp_arith_fast) << 5)
+            | (u32::from(ps_enabled) << 6)
+            | (u32::from(psq_enabled) << 7);
+        (
+            mode,
+            ModeFlags {
+                fast_mem1_mode,
+                mem1_len,
+                supervisor,
+                big_endian,
+                fp_enabled,
+                fp_arith_fast,
+                ps_enabled,
+                psq_enabled,
+            },
+        )
     }
 
     fn compile_native(
+        &self,
         start_pc: u32,
         insts: &[u32],
-        fast_mem1_mode: u32,
-        mem1_len: u32,
-        fp_fast: bool,
-        ps_fast: bool,
+        flags: ModeFlags,
     ) -> Option<NativeBlock> {
         #[cfg(target_arch = "x86_64")]
         {
-            let cfg = CompileConfig { fast_mem1_mode, mem1_len, fp_fast, ps_fast };
+            let cfg = CompileConfig {
+                fast_mem1_mode: flags.fast_mem1_mode,
+                mem1_len: flags.mem1_len,
+                supervisor: flags.supervisor,
+                big_endian: flags.big_endian,
+                fp_enabled: flags.fp_enabled,
+                fp_arith_fast: flags.fp_arith_fast,
+                ps_enabled: flags.ps_enabled,
+                psq_enabled: flags.psq_enabled,
+                has_fma: self.has_fma,
+            };
             let c = compile_block_x64(start_pc, insts, cfg)?;
             let mut patches = Vec::with_capacity(c.branch_patches.len());
             for p in &c.branch_patches {
@@ -538,8 +630,13 @@ impl GekkoJit {
 
         #[cfg(target_arch = "aarch64")]
         {
-            let _ = (fast_mem1_mode, mem1_len);
-            let c = compile_block_a64(start_pc, insts, fp_fast, ps_fast)?;
+            let c = compile_block_a64(
+                start_pc,
+                insts,
+                flags.supervisor,
+                flags.fp_enabled,
+                flags.ps_enabled,
+            )?;
             Some(NativeBlock {
                 code: c.code,
                 insn_count: c.insn_count,
@@ -554,9 +651,19 @@ impl GekkoJit {
         let start_cycles = cpu.cycles;
         let tramp = self.trampolines.expect("checked active");
 
+        // Hoist invariant host buffer pointers out of the hot execution loop.
+        self.ctx.gpr_ptr = cpu.gpr.as_mut_ptr();
+        self.ctx.fpr_ptr = cpu.fpr.as_mut_ptr();
+        self.ctx.spr_ptr = cpu.spr.as_mut_ptr();
+        let mem1 = bus.mem1_mut();
+        self.ctx.mem1_ptr = mem1.as_mut_ptr();
+        let mem1_len_clamped = mem1.len().min(MEM1_SIZE) as u32;
+        self.ctx.mem1_len = mem1_len_clamped;
+
         while cpu.cycles < deadline {
             let limit = deadline.min(cpu.next_event());
-            let irq_ready = (cpu.msr & msr_bits::EE) != 0 && bus.external_irq_pending();
+            let ext_irq = bus.external_irq_pending();
+            let irq_ready = (cpu.msr & msr_bits::EE) != 0 && ext_irq;
 
             if cpu.exceptions != 0 || irq_ready || cpu.cycles >= limit {
                 let _ = cpu.step(bus);
@@ -564,49 +671,37 @@ impl GekkoJit {
                 continue;
             }
 
-            let (mode, fast_mem1_mode, mem1_len, fp_fast, ps_fast) = Self::compute_mode(cpu, bus);
-            let key = Self::block_key(mode, cpu.pc);
+            let (mode, flags) = self.compute_mode(cpu, bus);
 
-            let block_ptr = if let Some(meta) = self.blocks.get(&key) {
-                if meta.is_self_spin {
-                    self.stats.wait_skips += 1;
-                }
-                meta.code
+            // O(1) direct-mapped dispatch lookup avoids SipHash HashMap::get on 99.9% of entries!
+            let slot = ((cpu.pc >> 2) & DISPATCH_MASK) as usize;
+            let disp_entry = self.dispatch[slot];
+            let block_ptr = if disp_entry.pc == cpu.pc && disp_entry.mode == mode {
+                disp_entry.code
             } else {
-                match self.compile_and_install(
-                    cpu,
-                    bus,
-                    mode,
-                    fast_mem1_mode,
-                    mem1_len,
-                    fp_fast,
-                    ps_fast,
-                ) {
-                    Some((ptr, is_spin)) => {
-                        if is_spin {
-                            self.stats.wait_skips += 1;
+                let key = Self::block_key(mode, cpu.pc);
+                if let Some(meta) = self.blocks.get(&key) {
+                    meta.code
+                } else {
+                    match self.compile_and_install(cpu, bus, mode, flags) {
+                        Some((ptr, _)) => ptr,
+                        None => {
+                            let _ = cpu.step(bus);
+                            self.stats.interp_steps += 1;
+                            continue;
                         }
-                        ptr
-                    }
-                    None => {
-                        let _ = cpu.step(bus);
-                        self.stats.interp_steps += 1;
-                        continue;
                     }
                 }
             };
 
-            // Sync dynamic state into pinned JitContext before entering native code.
-            self.ctx.gpr_ptr = cpu.gpr.as_mut_ptr();
-            self.ctx.fpr_ptr = cpu.fpr.as_mut_ptr();
-            self.ctx.spr_ptr = cpu.spr.as_mut_ptr();
-            let mem1 = bus.mem1_mut();
-            self.ctx.mem1_ptr = mem1.as_mut_ptr();
-            self.ctx.mem1_len = mem1_len;
-            self.ctx.fast_mem1_mode = fast_mem1_mode;
+            // Sync only dynamic scalar fields into pinned JitContext before native entry.
+            self.ctx.fast_mem1_mode = flags.fast_mem1_mode;
             self.ctx.cr = cpu.cr;
             self.ctx.xer = cpu.xer;
             self.ctx.fpscr = cpu.fpscr;
+            self.ctx.msr = cpu.msr;
+            self.ctx.irq_pending = u32::from(ext_irq || cpu.exceptions != 0);
+            self.ctx.wait_skips = 0;
             self.ctx.mode = mode;
             self.ctx.pc = cpu.pc;
             self.ctx.exit_reason = exit_reason::LIMIT;
@@ -630,9 +725,11 @@ impl GekkoJit {
             cpu.cr = self.ctx.cr;
             cpu.xer = self.ctx.xer;
             cpu.fpscr = self.ctx.fpscr;
+            cpu.msr = self.ctx.msr;
             cpu.pc = self.ctx.pc;
             cpu.npc = self.ctx.pc;
             cpu.cycles = self.ctx.cycles;
+            self.stats.wait_skips += u64::from(self.ctx.wait_skips);
 
             match self.ctx.exit_reason {
                 exit_reason::LIMIT | exit_reason::UNCOMPILED => {}
@@ -658,16 +755,12 @@ impl GekkoJit {
         cpu.cycles.saturating_sub(start_cycles)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn compile_and_install<B: Bus>(
         &mut self,
         cpu: &mut Gekko,
         bus: &mut B,
         mode: u32,
-        fast_mem1_mode: u32,
-        mem1_len: u32,
-        fp_fast: bool,
-        ps_fast: bool,
+        flags: ModeFlags,
     ) -> Option<(*const u8, bool)> {
         let start_pc = cpu.pc;
         let start_phys = match cpu.translate(bus, start_pc, AccessKind::Execute) {
@@ -698,14 +791,7 @@ impl GekkoJit {
             self.scratch_insts.push(word);
         }
 
-        let compiled = Self::compile_native(
-            start_pc,
-            &self.scratch_insts,
-            fast_mem1_mode,
-            mem1_len,
-            fp_fast,
-            ps_fast,
-        )?;
+        let compiled = self.compile_native(start_pc, &self.scratch_insts, flags)?;
 
         // Ensure room in the ring-partitioned code cache, evicting & unlinking oldest partition if needed.
         if let Some(dropped) = self.code.as_mut()?.make_room() {
@@ -762,7 +848,6 @@ impl GekkoJit {
                 code: code_ptr,
                 insn_count: compiled.insn_count,
                 cycles: compiled.cycles,
-                is_self_spin: is_spin,
                 outgoing,
             },
         );
