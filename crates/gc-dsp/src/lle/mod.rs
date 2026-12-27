@@ -15,7 +15,7 @@ use forge_state::{StateIo, Stateful};
 use gc_types::DmaMemory;
 
 use crate::accelerator::Accelerator;
-use crate::lle::ops::DecodedInst;
+use crate::lle::ops::{CompiledLoop, DecodedInst};
 use crate::roms::{
     DSP_COEF_WORDS, DSP_DRAM_WORDS, DSP_IRAM_WORDS, DSP_IROM_WORDS, load_coef, load_irom,
 };
@@ -278,16 +278,18 @@ pub struct DspLle {
     pub irq_requested: bool,
     /// Total executed DSP instructions (diagnostic counter).
     pub step_counter: u64,
-    /// Deferred writeback values for extended parallel opcodes.
-    pub(crate) wb_val: [u16; 4],
-    /// Deferred writeback register indices.
-    pub(crate) wb_idx: [u8; 4],
-    /// Number of active deferred writebacks (`0..=4`).
-    pub(crate) wb_len: u8,
     /// Pre-decoded IRAM instruction cache (derived from `iram`, excluded from savestates/eq).
     pub(crate) iram_decoded: Box<[DecodedInst; DSP_IRAM_WORDS]>,
     /// Pre-decoded IROM instruction cache (derived from `irom`, excluded from savestates/eq).
     pub(crate) irom_decoded: Box<[DecodedInst; DSP_IROM_WORDS]>,
+    /// Per-word straight-line loop and dead-SR metadata for IRAM (derived, excluded from savestates/eq).
+    pub(crate) iram_flags: Box<[u8; DSP_IRAM_WORDS]>,
+    /// Per-word straight-line loop and dead-SR metadata for IROM (derived, excluded from savestates/eq).
+    pub(crate) irom_flags: Box<[u8; DSP_IROM_WORDS]>,
+    /// Direct-mapped cache of compiled straight-line hardware loop bodies (`<= 32` instructions).
+    pub(crate) hw_loop_cache: Box<[CompiledLoop; 64]>,
+    /// Monotonic counter incremented on every IRAM invalidation (derived, excluded from savestates/eq).
+    pub(crate) iram_gen: u32,
     /// Fixed-point-verified pure idle wait loop `(entry_pc, loop_cycles)`, cleared on any external event.
     pub(crate) verified_idle: Option<(u16, u8)>,
 }
@@ -363,9 +365,6 @@ impl Stateful for DspLle {
         self.step_counter.state(io);
         // `irom`, `coef` are immutable embedded ROMs; decoded caches & `verified_idle` are derived.
         if io.loading() {
-            self.wb_val = [0; 4];
-            self.wb_idx = [0; 4];
-            self.wb_len = 0;
             self.invalidate_iram_cache();
         }
     }
@@ -380,8 +379,10 @@ impl DspLle {
         let irom = load_irom();
         let mut iram_decoded = Box::new([DecodedInst::NOP; DSP_IRAM_WORDS]);
         let mut irom_decoded = Box::new([DecodedInst::NOP; DSP_IROM_WORDS]);
-        ops::decode_imem_bank(&iram, &mut iram_decoded, 0x0000);
-        ops::decode_imem_bank(&irom, &mut irom_decoded, 0x8000);
+        let mut iram_flags = Box::new([0u8; DSP_IRAM_WORDS]);
+        let mut irom_flags = Box::new([0u8; DSP_IROM_WORDS]);
+        ops::decode_imem_bank(&iram, &mut iram_decoded, &mut iram_flags, 0x0000);
+        ops::decode_imem_bank(&irom, &mut irom_decoded, &mut irom_flags, 0x8000);
 
         let mut dsp = Self {
             ar: [0; 4],
@@ -412,11 +413,12 @@ impl DspLle {
             coef: load_coef(),
             irq_requested: false,
             step_counter: 0,
-            wb_val: [0; 4],
-            wb_idx: [0; 4],
-            wb_len: 0,
             iram_decoded,
             irom_decoded,
+            iram_flags,
+            irom_flags,
+            hw_loop_cache: Box::new([CompiledLoop::EMPTY; 64]),
+            iram_gen: 0,
             verified_idle: None,
         };
         dsp.reset_vector();
@@ -428,7 +430,9 @@ impl DspLle {
     /// Called automatically on IRAM DMA, reset, and savestate load. Call after any
     /// direct write to `self.iram` in tests.
     pub fn invalidate_iram_cache(&mut self) {
-        ops::decode_imem_bank(&self.iram, &mut self.iram_decoded, 0x0000);
+        ops::decode_imem_bank(&self.iram, &mut self.iram_decoded, &mut self.iram_flags, 0x0000);
+        self.hw_loop_cache.fill(CompiledLoop::EMPTY);
+        self.iram_gen = self.iram_gen.wrapping_add(1);
         self.verified_idle = None;
     }
 
@@ -460,9 +464,6 @@ impl DspLle {
         self.dram.fill(0);
         self.irq_requested = false;
         self.step_counter = 0;
-        self.wb_val = [0; 4];
-        self.wb_idx = [0; 4];
-        self.wb_len = 0;
         self.invalidate_iram_cache();
     }
 

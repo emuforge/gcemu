@@ -139,7 +139,7 @@ impl DspLle {
     }
 
     /// Pushes `val` onto hardware stack `stack_reg` (`ST0..ST3`).
-    #[inline(always)]
+    #[inline]
     pub fn store_stack(&mut self, stack_reg: StackReg, val: u16) {
         let idx = stack_reg as usize;
         let ptr = self.reg_stack_ptrs[idx].wrapping_add(1) & DSP_STACK_MASK;
@@ -149,7 +149,7 @@ impl DspLle {
     }
 
     /// Pops and returns the top of hardware stack `stack_reg` (`ST0..ST3`).
-    #[inline(always)]
+    #[inline]
     pub fn pop_stack(&mut self, stack_reg: StackReg) -> u16 {
         let idx = stack_reg as usize;
         let val = self.st[idx];
@@ -426,7 +426,7 @@ impl DspLle {
     /// Reads a DSP register (`0x00..=0x1F`) with opcode side effects:
     /// reading `ST0..ST3` pops the corresponding stack, and reading `ACM0..1`
     /// saturates to `i16` when `SR_40_MODE_BIT` is set.
-    #[inline(always)]
+    #[inline]
     pub fn op_read_reg(&mut self, reg: usize) -> u16 {
         let reg = reg & 0x1f;
         match reg {
@@ -470,7 +470,7 @@ impl DspLle {
     /// writing `ST0..ST3` pushes the corresponding stack, `ACH` sign-extends
     /// its low 8 bits, `CR` masks to 8 bits, `SR` clears `SR_100`, and `PRODH`
     /// masks to 8 bits.
-    #[inline(always)]
+    #[inline]
     pub fn op_write_reg(&mut self, reg: usize, val: u16) {
         let reg = reg & 0x1f;
         match reg {

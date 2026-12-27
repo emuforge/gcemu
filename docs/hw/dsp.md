@@ -73,16 +73,26 @@ Core register file:
   and 25 parallel extended opcodes via an 8-byte pre-decoded instruction cache
   for both IRAM and IROM (`DecodedInst`, derived from raw words and invalidated
   automatically on IRAM DMA, reset, or savestate load), hardware loops
-  (`LOOP`/`LOOPI`/`BLOOP`/`BLOOPI`), circular addressing wrap (`WR0..3`),
-  exception vectors (`0x0002..0x000E`) with a masked-interrupt fast check
-  (`has_enabled_exception`), internal DMA, and the shared ARAM/ADPCM
-  accelerator (`0xFFD1..0xFFDF`). During IMEM decode, a bounded DFS statically
-  tags side-effect-free single- and multi-block polling cycles (`1..=16`
-  instructions, including jump-linked wait loops); at runtime, `run_cycles`
-  verifies dynamic purity and full register fixed-point idempotence before
-  fast-forwarding exact integer loop iterations in O(1) and suppressing idle
-  slice wakeups until an external mailbox, control, or interrupt event arrives,
-  keeping lazy catch-up 100% bit-identical to single-cycle stepping.
+  (`LOOP`/`LOOPI`/`BLOOP`/`BLOOPI`), circular addressing wrap (`WR0..3` with
+  non-wrapping `0xFFFF` fast paths), exception vectors (`0x0002..0x000E`) with
+  a masked-interrupt fast check (`has_enabled_exception`), internal DMA, and
+  the shared ARAM/ADPCM accelerator (`0xFFD1..0xFFDF`). Parallel extended
+  opcodes commit `AR0..3` immediately and defer register-only accumulator/AX
+  updates through a compact `ExtWb` enum instead of a general writeback log.
+  Straight-line hardware loops (`<= 32` instructions) are compiled on first
+  entry into a 64-slot Fibonacci-hashed derived cache (`CompiledLoop`) with
+  backward-liveness dead-`SR_CMP_MASK` elision (preserving sticky overflow),
+  compact 4-byte `PureOp` micro-ops (including run-length `MaddLdaxN` FIR tap
+  fusion and 2-op super-op fusion), hoisted local registers and `SR`/product
+  state, const-specialized `NO_WRAP` (`WR0..3 == 0xFFFF`) execution, and exact
+  cold IFX bailout before mutating architectural state. During IMEM decode, a
+  bounded DFS statically tags side-effect-free single- and multi-block polling
+  cycles (`1..=16` instructions, including jump-linked wait loops and inner
+  polls inside outer hardware loops); at runtime, `run_cycles` verifies dynamic
+  purity and full register fixed-point idempotence before fast-forwarding exact
+  integer loop iterations in O(1) and suppressing idle slice wakeups until an
+  external mailbox, control, or interrupt event arrives, keeping lazy catch-up
+  100% bit-identical to single-cycle stepping.
 - **Optional HLE backend (`DspMode::Hle`):** Implements retail GameCube
   microcodes only (`ROM`, `INIT`, `Zelda` including *Mario Kart: Double Dash!!*
   CRC `0x2FCDF1EC`, `AX` GameCube, `CARD`, and `GBA`) with a `MailHandler`

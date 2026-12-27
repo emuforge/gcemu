@@ -990,6 +990,203 @@ fn audio_dma_32khz_48khz_and_dtk_adpcm_mixing_with_ai_irq() {
 }
 
 #[test]
+fn lle_straight_line_hw_loop_burst_and_dead_sr_match_single_step_bit_for_bit() {
+    let mut mem = TestMem::new();
+    let mut dsp = Dsp::new(DspMode::Lle);
+    dsp.lle.control_reg = CR_INIT; // unhalted
+    dsp.lle.pc = 0x0100;
+    dsp.lle.sr = 0x4800; // SR_40_MODE_BIT | SR_INT_ENABLE
+    dsp.lle.ar = [0x0010, 0x0040, 0x0080, 0x0100];
+    dsp.lle.ix = [1, 2, 1, 1];
+    dsp.lle.wr = [0xffff, 0x000f, 0xffff, 0xffff]; // mix of non-wrapping and circular wrap
+    dsp.lle.ax_l = [0x1234, 0x5678];
+    dsp.lle.ax_h = [0x0100, 0xfedc];
+    dsp.lle.ac = [0x0000_1234_5678, -0x0000_0045_6789];
+    for i in 0..0x200usize {
+        dsp.lle.dram[i] = ((i as u16).wrapping_mul(0x1357)).wrapping_add(0x0246);
+    }
+
+    // Exercise Zelda-style hot BLOOPI FIR/mixing loop:
+    //   0x0100: BLOOPI #20, 0x0109
+    //   0x0102: MADD $AX0 + LDAX $AX0, $AR0
+    //   0x0103: MADD $AX0 + LDAX $AX0, $AR0
+    //   0x0104: MADD $AX0 + S $AR1, $ACM0
+    //   0x0105: ADDAX $AC0, $AX0 + LDAX $AX0, $AR0
+    //   0x0106: MULMVZ $AC0, $AX0 + LDAX $AX0, $AR0
+    //   0x0107: MULCAC $AC1, $ACM0, $AX1.H + LDAX $AX1, $AR1
+    //   0x0108: MOVR $AC0, $AX0.H + S $AR2, $ACM1
+    //   0x0109: ADDAX $AC0, $AX1
+    //   0x010a: HALT
+    let prog: [u16; 11] = [
+        0x1114, 0x0109, // BLOOPI #20, 0x0109
+        0xf2c3, // Madd + Ldax
+        0xf2c3, // Madd + Ldax
+        0xf231, // Madd + S
+        0x4bc3, // Addax + Ldax
+        0x92c3, // Mulmvz + Ldax
+        0xdcd3, // Mulcac + Ldax
+        0x6232, // Movr + S
+        0x4b00, // Addax
+        0x0021, // HALT
+    ];
+    for (i, &w) in prog.iter().enumerate() {
+        dsp.lle.iram[0x0100 + i] = w;
+    }
+    dsp.lle.invalidate_iram_cache();
+
+    // Test partial-slice, mid-loop, and full-completion execution against single-step reference.
+    let mut ref_lle = dsp.lle.clone();
+    for slice in [1u64, 3, 19, 41, 200] {
+        for _ in 0..slice {
+            if ref_lle.is_halted() {
+                break;
+            }
+            ref_lle.step(&mut mem);
+        }
+        dsp.lle.run_cycles(slice, &mut mem);
+        assert_eq!(dsp.lle, ref_lle, "mismatch after slice={slice}");
+    }
+    assert!(dsp.lle.is_halted());
+}
+
+#[test]
+fn lle_pure_loop_fir_madd_ldax_run_and_ifx_bailout_match_single_step() {
+    let mut mem = TestMem::new();
+    for (i, b) in mem.aram.iter_mut().take(0x200).enumerate() {
+        *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+    }
+
+    // 1. 8-tap FIR loop with `Mrr` writing AR3, `Clrp'Ldax`, 7x fused `Madd'Ldax`,
+    //    `Madd`, `Movpz`, `Srri`, followed by `Addax'S` 1-inst loop, and `Lrri` writing AR3.
+    let mut dsp = Dsp::new(DspMode::Lle);
+    dsp.lle.control_reg = CR_INIT;
+    dsp.lle.pc = 0x0100;
+    dsp.lle.sr = 0x4800; // SR_40_MODE_BIT | SR_INT_ENABLE
+    dsp.lle.ar = [0x0010, 0x0020, 0x0040, 0x1000];
+    dsp.lle.ix = [1, 1, 1, 1];
+    dsp.lle.wr = [0xffff; 4];
+    dsp.lle.ax_l = [0x1111, 0x2222];
+    dsp.lle.ax_h = [0x0333, 0xfccc];
+    dsp.lle.ac = [0x0000_0555_1234, -0x0000_0222_5678];
+    for i in 0..0x300usize {
+        dsp.lle.dram[i] = ((i as u16).wrapping_mul(0x0913)).wrapping_add(0x0041);
+    }
+    // Table of AR3 pointers for `Lrri $AR3, @$AR2` (staying in COEF `0x1000..0x1040`).
+    for i in 0..16usize {
+        dsp.lle.dram[0x0040 + i] = 0x1000 + (i as u16) * 4;
+    }
+
+    let prog: [u16; 27] = [
+        0x1106, 0x010d, // 0x0100: BLOOPI #6, 0x010d
+        0x1c61, // 0x0102: MRR $AR3, $AR1
+        0x84c3, // 0x0103: CLRP'LDAX $AX0, $AR1
+        0xf2c3, // 0x0104: MADD'LDAX x7
+        0xf2c3, // 0x0105
+        0xf2c3, // 0x0106
+        0xf2c3, // 0x0107
+        0xf2c3, // 0x0108
+        0xf2c3, // 0x0109
+        0xf2c3, // 0x010a
+        0xf200, // 0x010b: MADD
+        0xfe00, // 0x010c: MOVPZ $AC0
+        0x1b3e, // 0x010d: SRRI @$AR1, $ACM0
+        0x1105, 0x0110, // 0x010e: BLOOPI #5, 0x0110
+        0x4b2a, // 0x0110: ADDAX'S
+        0x1104, 0x0119, // 0x0111: BLOOPI #4, 0x0119
+        0xf2c3, // 0x0113: MADD'LDAX x2
+        0xf2c3, // 0x0114
+        0xf231, // 0x0115: MADD'S
+        0x1c1f, // 0x0116: MRR $AR0, $ACM1
+        0x1943, // 0x0117: LRRI $AR3, @$AR2
+        0x4bc3, // 0x0118: ADDAX'LDAX
+        0x92c3, // 0x0119: MULMVZ'LDAX
+        0x0021, // 0x011a: HALT
+    ];
+    for (i, &w) in prog.iter().enumerate() {
+        dsp.lle.iram[0x0100 + i] = w;
+    }
+    dsp.lle.invalidate_iram_cache();
+
+    let mut ref_lle = dsp.lle.clone();
+    for slice in [1u64, 5, 13, 37, 200] {
+        for _ in 0..slice {
+            if ref_lle.is_halted() {
+                break;
+            }
+            ref_lle.step(&mut mem);
+        }
+        dsp.lle.run_cycles(slice, &mut mem);
+        assert_eq!(dsp.lle, ref_lle, "FIR/MaddLdaxN mismatch after slice={slice}");
+    }
+    assert!(dsp.lle.is_halted());
+
+    // 2. Cold IFX bailout at `op_idx == 0` AND mid-tap inside `MaddLdaxN` when `AR3`
+    //    hits `0xFFDD` (accelerator sample read) and triggers `AccelSampleReadOverflow`!
+    let mut dsp2 = Dsp::new(DspMode::Lle);
+    dsp2.lle.control_reg = CR_INIT;
+    dsp2.lle.pc = 0x0200;
+    dsp2.lle.sr = crate::lle::SR_40_MODE_BIT | crate::lle::SR_INT_ENABLE;
+    dsp2.lle.ar = [0x0010, 0x0020, 0x0030, 0xffdb]; // op_idx=0 bails at 0xffdb, then hits 0xffdd -> ACCOV!
+    dsp2.lle.wr = [0xffff; 4];
+    dsp2.lle.accelerator.sample_format = 0x000a; // PCM16
+    dsp2.lle.accelerator.start_address = 0x0000_0000;
+    dsp2.lle.accelerator.end_address = 0x0000_0002;
+    dsp2.lle.accelerator.current_address = 0x0000_0002;
+    // Exception vector 0x000a (`AccelSampleReadOverflow`): LRI $AR2, #0x4242; HALT
+    dsp2.lle.iram[0x000a] = 0x0082;
+    dsp2.lle.iram[0x000b] = 0x4242;
+    dsp2.lle.iram[0x000c] = 0x0021;
+    let bail_prog: [u16; 8] = [
+        0x1104, 0x0206, // BLOOPI #4, 0x0206
+        0x84c3, // 0x0202: CLRP'LDAX
+        0xf2c3, // 0x0203: MADD'LDAX (tap 0: ar3=0xffdc)
+        0xf2c3, // 0x0204: MADD'LDAX (tap 1: ar3=0xffdd -> accelerator overflow!)
+        0xf2c3, // 0x0205: MADD'LDAX
+        0xfe00, // 0x0206: MOVPZ $AC0
+        0x0021, // 0x0207: HALT
+    ];
+    for (i, &w) in bail_prog.iter().enumerate() {
+        dsp2.lle.iram[0x0200 + i] = w;
+    }
+    dsp2.lle.invalidate_iram_cache();
+
+    let mut ref2 = dsp2.lle.clone();
+    for _ in 0..30 {
+        if ref2.is_halted() {
+            break;
+        }
+        ref2.step(&mut mem);
+    }
+    dsp2.lle.run_cycles(30, &mut mem);
+    assert_eq!(dsp2.lle, ref2, "cold IFX bailout with ACCOV must match single-step bit-for-bit");
+    assert!(dsp2.lle.is_halted());
+    assert_eq!(dsp2.lle.ar[2], 0x4242);
+
+    // 3. Mid-tap bailout inside `MaddLdaxN` (`ar3` crosses `0xefff -> 0xf000` at tap 1).
+    let mut dsp3 = Dsp::new(DspMode::Lle);
+    dsp3.lle.control_reg = CR_INIT;
+    dsp3.lle.pc = 0x0200;
+    dsp3.lle.sr = crate::lle::SR_40_MODE_BIT | crate::lle::SR_INT_ENABLE;
+    dsp3.lle.ar = [0x0010, 0x0020, 0x0030, 0xeffe];
+    dsp3.lle.wr = [0xffff; 4];
+    for (i, &w) in bail_prog.iter().enumerate() {
+        dsp3.lle.iram[0x0200 + i] = w;
+    }
+    dsp3.lle.invalidate_iram_cache();
+
+    let mut ref3 = dsp3.lle.clone();
+    for _ in 0..30 {
+        if ref3.is_halted() {
+            break;
+        }
+        ref3.step(&mut mem);
+    }
+    dsp3.lle.run_cycles(30, &mut mem);
+    assert_eq!(dsp3.lle, ref3, "mid-tap MaddLdaxN bailout must match single-step bit-for-bit");
+    assert!(dsp3.lle.is_halted());
+}
+
+#[test]
 fn lle_multiblock_pure_wait_loop_fast_forward_is_bit_exact_and_wakes_on_irq() {
     use crate::lle::{CR_EXTERNAL_INT, ExceptionType, SR_EXT_INT_ENABLE};
 
