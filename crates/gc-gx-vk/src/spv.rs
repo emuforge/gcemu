@@ -137,12 +137,16 @@ pub mod op {
     pub const S_GREATER_THAN: u16 = 173;
     /// `OpUGreaterThanEqual`
     pub const U_GREATER_THAN_EQUAL: u16 = 174;
+    /// `OpSGreaterThanEqual`
+    pub const S_GREATER_THAN_EQUAL: u16 = 175;
     /// `OpULessThan`
     pub const U_LESS_THAN: u16 = 176;
     /// `OpSLessThan`
     pub const S_LESS_THAN: u16 = 177;
     /// `OpULessThanEqual`
     pub const U_LESS_THAN_EQUAL: u16 = 178;
+    /// `OpSLessThanEqual`
+    pub const S_LESS_THAN_EQUAL: u16 = 179;
     /// `OpFOrdEqual`
     pub const F_ORD_EQUAL: u16 = 180;
     /// `OpFOrdNotEqual`
@@ -232,6 +236,8 @@ pub mod enums {
     pub const DEC_NON_WRITABLE: u32 = 24;
     /// Decoration `Location` (`30`).
     pub const DEC_LOCATION: u32 = 30;
+    /// Decoration `Index` (`32`, for dual-source blending).
+    pub const DEC_INDEX: u32 = 32;
     /// Decoration `Binding` (`33`).
     pub const DEC_BINDING: u32 = 33;
     /// Decoration `DescriptorSet` (`34`).
@@ -252,6 +258,8 @@ pub mod enums {
 
     /// GLSL.std.450 `FAbs` (`4`).
     pub const GLSL_FABS: u32 = 4;
+    /// GLSL.std.450 `Floor` (`8`).
+    pub const GLSL_FLOOR: u32 = 8;
     /// GLSL.std.450 `Pow` (`26`).
     pub const GLSL_POW: u32 = 26;
     /// GLSL.std.450 `Exp2` (`29`).
@@ -298,6 +306,7 @@ pub struct SpvBuilder {
     ty_u32: Option<u32>,
     ty_i32: Option<u32>,
     ty_f32: Option<u32>,
+    ty_sampled_image_2d: Option<u32>,
 }
 
 impl Default for SpvBuilder {
@@ -335,6 +344,7 @@ impl SpvBuilder {
             ty_u32: None,
             ty_i32: None,
             ty_f32: None,
+            ty_sampled_image_2d: None,
         };
         push_inst(&mut b.capabilities, op::CAPABILITY, &[enums::CAP_SHADER]);
         push_inst(
@@ -518,14 +528,18 @@ impl SpvBuilder {
         id
     }
 
-    /// Creates a 2D sampled image type (`sampler2D`).
+    /// Returns (and caches) a 2D sampled image type (`sampler2D`).
     pub fn ty_sampled_image_2d(&mut self) -> u32 {
+        if let Some(id) = self.ty_sampled_image_2d {
+            return id;
+        }
         let f32_ty = self.ty_f32();
         let img_ty = self.id();
         // OpTypeImage: SampledType=f32, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
         push_inst(&mut self.types_globals, op::TYPE_IMAGE, &[img_ty, f32_ty, 1, 0, 0, 0, 1, 0]);
         let si_ty = self.id();
         push_inst(&mut self.types_globals, op::TYPE_SAMPLED_IMAGE, &[si_ty, img_ty]);
+        self.ty_sampled_image_2d = Some(si_ty);
         si_ty
     }
 

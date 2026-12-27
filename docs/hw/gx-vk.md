@@ -13,62 +13,80 @@ block. All SPIR-V generation, pipeline keying, and texture caching live in safe 
 
 `gc-gx-vk` has zero external C/C++ `glslang` or `shaderc` dependencies. `spv.rs` implements a
 self-contained SPIR-V 1.3 (`0x0001_0300`, Vulkan 1.1 baseline) binary module builder and
-structural validator. `shaders.rs` generates five shader families, all verified against Khronos
+structural validator. `shaders.rs` generates six shader families, all verified against Khronos
 `spirv-val --target-env vulkan1.1`:
 
 1. **Uber-Vertex (`build_uber_vertex_spirv`):** Reads `GpuVertex` attributes from a storage buffer
-   (`set = 0, binding = 0`) using `gl_VertexIndex`, maps Flipper clip space (`-w <= z <= 0`,
-   inverted Y when `viewport.ht < 0`) into Vulkan NDC (`0 <= z <= w`), and forwards two color
-   channels and eight texture coordinates.
+   (`set = 0, binding = 0`) using `gl_VertexIndex` (supporting indexed drawing via
+   `vkCmdDrawIndexed`), maps Flipper clip space (`-w <= z <= 0`, inverted Y when `viewport.ht < 0`)
+   into Vulkan NDC (`0 <= z <= w`), and forwards two color channels and eight texture coordinates.
 2. **Uber-Fragment (`build_uber_fragment_spirv`):** Precompiled at context creation so frame 1
-   never stalls on shader compilation. Evaluates up to 16 Flipper TEV combiner stages, `KONST`
-   constants, `TEV_REGISTER 0..3`, `TEV_KSEL` RGBA channel swap tables, 8 bound `sampler2D`
-   texture units, two-clause alpha test (`OpKill`), Z-texture depth replacement/addition
-   (`BPMEM_ZTEX1` / `BPMEM_ZTEX2`, `U8`/`U16`/`U24`, `OpExecutionMode DepthReplacing` +
-   `BuiltIn FragDepth`), and fog from `TevUniforms` (`set = 0, binding = 1`).
-3. **Specialized TEV Fragment (`build_specialized_fragment_spirv`):** Emits streamlined unrolled
-   SPIR-V fragment shaders keyed by `PipelineKey` (exact active stage count, dead-code elimination
-   of disabled alpha test and fog, and conditional `DepthReplacing` emission only when
-   `ztex_op != 0 && !early_z` so normal 3D draws preserve hardware Early-Z), cached in memory and
-   backed by a disk-persisted `VkPipelineCache` at `<cache_dir>/vk-pipeline-cache.bin`.
-4. **Deinterlace and EFB-to-XFB Blit Compute (`build_deinterlace_blit_spirv`):** `8x8` compute
+   never stalls on shader compilation. Evaluates up to 4 indirect texturing stages (`BPMEM_IREF`,
+   `RAS1_SS0`/`RAS1_SS1`, `IND_MTX 0..2`, `IND_CMD 0..15`, wrapping, and `BUMP_ALPHA` channels
+   5/6), up to 16 Flipper TEV combiner stages with exact 8-bit unsigned input masking (`& 0xFF`)
+   and compare mode (`c_bias == 3` / `a_bias == 3`: `R8`, `GR16`, `BGR24`, `RGB8`, `A8`), `KONST`
+   constants, `TEV_REGISTER 0..3`, `TEV_KSEL` RGBA channel swap tables, single-sample binary-tree
+   texture dispatch across 8 bound `sampler2D` units, two-clause alpha test (`OpKill`), Z-texture
+   depth replacement/addition (`BPMEM_ZTEX1` / `BPMEM_ZTEX2`, `U8`/`U16`/`U24`, `DepthReplacing` +
+   `FragDepth`), full perspective (`FOG_B_MAG`/`FOG_B_EXP`), orthographic, and range-adjusted
+   (`FOG_RANGE`) fog across all 5 Flipper curves (`Lin`, `Exp`, `Exp2`, `BackExp`, `BackExp2`),
+   and constant destination alpha (`BPMEM_DSTALPHA`, including dual-source `Index 1` blending when
+   combined with `SrcAlpha`/`InvSrcAlpha` color blending).
+3. **Specialized TEV Fragment (`build_specialized_fragment_spirv_with_caps`):** Emits streamlined
+   unrolled SPIR-V fragment shaders keyed by `PipelineKey` (exact active stage count, dead-code
+   elimination of disabled indirect texturing, compare mode, alpha test, fog, dual-source output,
+   and conditional `DepthReplacing` emission only when `ztex_op != 0 && !early_z` so normal 3D
+   draws preserve hardware Early-Z), cached in memory and backed by a disk-persisted
+   `VkPipelineCache` at `<cache_dir>/vk-pipeline-cache.bin`.
+4. **GPU-Resident EFB-to-Texture Compute (`build_efb_copy_tex_spirv`):** `8x8` compute pass
+   converting raw EFB color (`R8G8B8A8_UNORM`) or depth (`D32_SFLOAT`) directly in GPU VRAM into
+   cached `R8G8B8A8_UNORM` textures, preserving exact alpha, channel swizzles (`R4`, `R8`, `RA4`,
+   `RA8`, `RGB565`, `RGB5A3`, `RGBA8`, `A8`, `G8`, `B8`, `RG8`, `GB8`), BT.601 `intensity_yuv`,
+   half-scale 2x2 box averaging, and depth formats with zero CPU readback or fence stall.
+5. **Deinterlace and EFB-to-XFB Blit Compute (`build_deinterlace_blit_spirv`):** `8x8` compute
    pass supporting progressive copy, `Bob`, `Blend` (vertical 50/50 scanline blend), and `Weave`
    (interleaving current and previous field buffers), forcing opaque alpha (`0xFF`) to match
    Flipper's alpha-less YUV422 XFB scanout.
-5. **Post-Process FXAA Compute (`build_fxaa_compute_spirv`):** `8x8` compute pass performing
+6. **Post-Process FXAA Compute (`build_fxaa_compute_spirv`):** `8x8` compute pass performing
    4-neighbor luma contrast edge detection and directional anti-aliasing.
 
-## Dedicated Render Thread (`gc-gx-vk`)
+## Blending, Rasterization, and Dedicated Render Thread (`gc-gx-vk`)
 
-Following emuforge's `MTGS` worker pattern (`worker.rs`):
-
-- All Vulkan handles (`VkContext`, render targets, framebuffers, pipelines, descriptor sets,
-  semaphores, and zero-copy rings) live exclusively on a dedicated `"gc-gx-vk"` OS thread.
-- The CPU/bus thread collects parsed draws, EFB clears, and dirty texture uploads into recycled
-  `GxFrameBatch` buffers sent over a bounded channel (`SyncSender<GxCmd>`) and returned via
-  `Receiver<GxFrameBatch>`, avoiding steady-state per-frame allocations.
-- Dual `FrameSlot`s with per-slot fences, 4,096-draw dynamic UBO rings, and per-slot resettable
-  descriptor pools (`ds_gfx_pool` + cached binding sets per distinct `[Option<(TextureKey, wrap_s, wrap_t)>; 8]`)
-  batch all draws between EFB copies into a single render pass with exact per-draw texture and
-  3x3 wrap-mode (`Clamp`/`Repeat`/`Mirror`) sampler bindings. EFB-to-XFB and EFB-to-Texture copies
-  synchronize cleanly when MEM1 readback is requested.
+- **Flipper Blending & Rasterization Parity (`vulkan.rs`):** Enables hardware `depthClamp`,
+  `logicOp` (all 16 Flipper logic ops + `NoOp` fast path), and `dualSrcBlend` when supported by
+  the physical device; implements Flipper alpha blend factor mapping (`RemoveDstAlphaUsage`,
+  `RemoveDstColorUsage`, `RemoveSrcColorUsage`, subtract alpha, and `BPMEM_DSTALPHA`); and forces
+  `CullMode::NONE` for `Points`, `Lines`, and `LineStrip`.
+- **Dedicated `MTGS` Render Thread (`worker.rs`):** All Vulkan handles live exclusively on the
+  `"gc-gx-vk"` OS thread. Recycled `GxFrameBatch` buffers carry flat vertex/index/draw arrays,
+  batched texture uploads (copied via per-slot persistently mapped `tex_staging` ring directly on
+  the active command buffer with in-place `Image2D` reuse and 2-slot deferred destruction, zero
+  `vkDeviceWaitIdle` or per-texture fence waits), and inline GPU EFB-to-Texture ops.
+- **Consecutive Draw-Call Coalescing & Indexed Drawing (`lib.rs`):** A fast state snapshot
+  (`LastDrawState`) merges contiguous display-list strips/quads with identical BP/XF/texture state
+  into single `vkCmdDrawIndexed` calls without rebuilding `TevUniforms` or querying `TextureCache`.
+- **XFB Snapshot Preservation & Async Pipelining:** `record_postprocess_copy` snapshots the
+  post-processed XFB output into `xfb_snapshot_buf` before any `post_clear` clears `efb_color`,
+  ensuring `PresentShared` and `PresentDmabuf` always display the complete frame (including 2D
+  HUD). Zero-copy presentation and `>1x`/FXAA runs submit XFB copies asynchronously
+  (`CopyXfbGpuOnly`) so GPU rendering overlaps with CPU/JIT and DSP execution, with lazy on-demand
+  snapshot readback for screenshots and savestates.
 
 ## Scaling, Filtering, Texture Cache, and Portability
 
-- **Internal Resolution Scaling (`1x` to `8x`):** EFB color (`R8G8B8A8_UNORM`) and depth
-  (`D32_SFLOAT`) attachments allocate at `640 * scale x 528 * scale` and recreate live on
-  `set_config`.
-- **Filtering and Anisotropy:** Supports `Native`, `Bilinear`, and `Nearest` sampler overrides and
-  `1x`..`16x` anisotropic filtering clamped to physical device limits.
-- **Flipper Texture Cache (`cache.rs`):** Decodes all GameCube block-tiled formats via
-  `gc-gx::texture`, keyed by `(addr, width, height, format, tlut_offset, tlut_format, manual_tmem)`
-  with FNV-1a content hashing and MEM1 dirty-range invalidation on EFB-to-Texture writes.
-- **MoltenVK Portability:** On macOS and iOS, `load_entry()` searches app bundle
-  `Frameworks/libMoltenVK.dylib` and Homebrew library paths before the system loader and enables
-  `VK_KHR_portability_enumeration` + `VK_KHR_portability_subset`.
-- **Zero-Copy Presentation (`share.rs`):** On Unix, `SharedRing` exports a 4-slot
-  `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` opaque-FD ring for `forge-app`'s
-  `Screen::share`, and `DmabufRing` exports a 4-slot Linux DRM PRIME DMA-BUF ring for streaming,
-  falling back cleanly to mapped host readback (`readout_rgba`) when headless or unsupported.
-- **Graceful Fallback:** `VulkanGxBackend::new` returns `Err(String)` when no Vulkan 1.1+ ICD is
-  available so `GpuMode::Automatic` seamlessly falls back to `gc-gx`'s `SoftwareGx`.
+- **Internal Resolution Scaling (`1x` to `8x`):** EFB color (`R8G8B8A8_UNORM`), EFB depth
+  (`D32_SFLOAT` with `TRANSFER_SRC`), and GPU-resident EFB-to-Texture copies scale cleanly at
+  `1x..=8x` and recreate live on `set_config`.
+- **Per-Unit Filtering and Anisotropy:** A 36-entry sampler table (`3 wrap_s x 3 wrap_t x 2 mag x
+  2 min`) honors each Flipper texture unit's `TX_SETMODE0` nearest/linear filter bits in `Native`
+  mode, `Bilinear`/`Nearest` overrides, and `1x`..`16x` anisotropic filtering clamped to device
+  limits.
+- **Flipper Texture Cache (`cache.rs`):** Decodes all GameCube block-tiled formats (including
+  split even-AR / odd-GB TMEM-preloaded `RGBA8`), tracks GPU-resident EFB-to-Texture entries with
+  MEM1 sentinel verification, uses fast 64-bit word hashing with O(1) epoch-validated draw-call
+  hits (`bump_epoch` on `GXInvalidateTexAll` / `GXLoadTlut` / frame end), and supports selective
+  paletted, TMEM, and MEM1 dirty-range invalidation.
+- **MoltenVK Portability & Zero-Copy Sharing (`share.rs`):** Searches macOS/iOS MoltenVK bundle
+  and Homebrew paths, enables `VK_KHR_portability_enumeration` + `VK_KHR_portability_subset`,
+  exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` and Linux DMA-BUF
+  4-slot rings, and falls back gracefully to `SoftwareGx` when no Vulkan 1.1+ ICD is available.

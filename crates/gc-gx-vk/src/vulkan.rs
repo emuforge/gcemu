@@ -17,12 +17,12 @@ use gc_types::TextureFilter;
 
 use crate::cache::{PipelineKey, load_pipeline_cache_bytes, save_pipeline_cache_bytes};
 use crate::shaders::{
-    build_deinterlace_blit_spirv, build_fxaa_compute_spirv, build_specialized_fragment_spirv,
-    build_uber_fragment_spirv, build_uber_vertex_spirv,
+    build_deinterlace_blit_spirv, build_efb_copy_tex_spirv, build_fxaa_compute_spirv,
+    build_specialized_fragment_spirv_with_caps, build_uber_fragment_spirv, build_uber_vertex_spirv,
 };
 
-/// Dynamic UBO stride in bytes (aligned to 256 bytes, exceeding `sizeof(TevUniforms)` = 976).
-pub const UBO_SLOT_STRIDE: u64 = 1024;
+/// Dynamic UBO stride in bytes (aligned to 256 bytes, exceeding `sizeof(TevUniforms)` = 1056).
+pub const UBO_SLOT_STRIDE: u64 = 1280;
 
 /// Physical Vulkan device classification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -303,6 +303,12 @@ pub struct VkContext {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     /// Maximum supported sampler anisotropy (`>= 1.0`).
     pub max_anisotropy: f32,
+    /// Whether physical device supports `depthClamp`.
+    pub supports_depth_clamp: bool,
+    /// Whether physical device supports `logicOp`.
+    pub supports_logic_op: bool,
+    /// Whether physical device supports `dualSrcBlend`.
+    pub supports_dual_src_blend: bool,
     /// Selected adapter metadata.
     pub device_info: DeviceInfo,
     /// Physical device UUID (for zero-copy GL/Vulkan sharing match).
@@ -338,6 +344,8 @@ pub struct VkContext {
     pub cp_deint: ComputePipeline,
     /// Compute pipeline for FXAA post-processing.
     pub cp_fxaa: ComputePipeline,
+    /// Compute pipeline for GPU-resident EFB-to-Texture conversion.
+    pub cp_efb_copy: ComputePipeline,
 }
 
 impl VkContext {
@@ -456,6 +464,18 @@ impl VkContext {
         } else {
             1.0
         };
+        let supports_depth_clamp = feats.depth_clamp != 0;
+        if supports_depth_clamp {
+            enabled_feats.depth_clamp = vk::TRUE;
+        }
+        let supports_logic_op = feats.logic_op != 0;
+        if supports_logic_op {
+            enabled_feats.logic_op = vk::TRUE;
+        }
+        let supports_dual_src_blend = feats.dual_src_blend != 0;
+        if supports_dual_src_blend {
+            enabled_feats.dual_src_blend = vk::TRUE;
+        }
 
         let priorities = [1.0f32];
         let q_info = vk::DeviceQueueCreateInfo::default()
@@ -523,10 +543,22 @@ impl VkContext {
         let (ds_layout_gfx, pipe_layout_gfx) = create_gfx_layouts(&device)?;
         let vert_uber_mod = create_shader_module(&device, &build_uber_vertex_spirv())?;
         let frag_uber_mod = create_shader_module(&device, &build_uber_fragment_spirv())?;
-        let cp_deint =
-            create_compute_pipeline(&device, pipeline_cache, &build_deinterlace_blit_spirv(), 4)?;
-        let cp_fxaa =
-            create_compute_pipeline(&device, pipeline_cache, &build_fxaa_compute_spirv(), 3)?;
+        let cp_deint = create_compute_pipeline(
+            &device,
+            pipeline_cache,
+            &build_deinterlace_blit_spirv(),
+            4,
+            false,
+        )?;
+        let cp_fxaa = create_compute_pipeline(
+            &device,
+            pipeline_cache,
+            &build_fxaa_compute_spirv(),
+            3,
+            false,
+        )?;
+        let cp_efb_copy =
+            create_compute_pipeline(&device, pipeline_cache, &build_efb_copy_tex_spirv(), 3, true)?;
 
         Ok(Self {
             _entry: entry,
@@ -537,6 +569,9 @@ impl VkContext {
             queue_family,
             mem_props,
             max_anisotropy,
+            supports_depth_clamp,
+            supports_logic_op,
+            supports_dual_src_blend,
             device_info,
             device_uuid,
             driver_uuid,
@@ -556,6 +591,7 @@ impl VkContext {
             frag_uber_mod,
             cp_deint,
             cp_fxaa,
+            cp_efb_copy,
         })
     }
 
@@ -626,11 +662,31 @@ impl VkContext {
         let alloc_info =
             vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
         // SAFETY: `alloc_info` uses valid size and memory type index from `req`.
-        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
-            // SAFETY: Clean up buffer on allocation failure.
-            unsafe { self.device.destroy_buffer(handle, None) };
-            format!("vkAllocateMemory failed: {e}")
-        })?;
+        let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+            Ok(m) => m,
+            Err(_) if !preferred.is_empty() => {
+                // Retry on plain `required` heap (e.g. system RAM when 256 MiB BAR is full).
+                let fallback_type = self.find_memory_type(
+                    req.memory_type_bits,
+                    required,
+                    vk::MemoryPropertyFlags::empty(),
+                )?;
+                let fb_alloc = vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(fallback_type);
+                // SAFETY: `fb_alloc` uses valid size and fallback memory type index from `req`.
+                unsafe { self.device.allocate_memory(&fb_alloc, None) }.map_err(|e| {
+                    // SAFETY: Clean up buffer on allocation failure.
+                    unsafe { self.device.destroy_buffer(handle, None) };
+                    format!("vkAllocateMemory failed: {e}")
+                })?
+            }
+            Err(e) => {
+                // SAFETY: Clean up buffer on allocation failure.
+                unsafe { self.device.destroy_buffer(handle, None) };
+                return Err(format!("vkAllocateMemory failed: {e}"));
+            }
+        };
         // SAFETY: `handle` and `memory` were just created with matching requirements.
         unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
             .map_err(|e| format!("vkBindBufferMemory failed: {e}"))?;
@@ -915,30 +971,34 @@ impl VkContext {
             .map_err(|e| format!("vkCreateFramebuffer failed: {e}"))
     }
 
-    /// Creates a texture sampler honoring `filter`, `anisotropy` (`1..=16`), and
-    /// Flipper wrap modes (`0 = Clamp`, `1 = Repeat`, `2 = Mirror`).
-    pub fn create_sampler_with_wrap(
+    /// Creates a texture sampler honoring explicit `(mag_linear, min_linear)` filters,
+    /// `anisotropy` (`1..=16`), and Flipper wrap modes (`0 = Clamp`, `1 = Repeat`, `2 = Mirror`).
+    pub fn create_sampler_with_filters(
         &self,
-        filter: TextureFilter,
+        mag_linear: bool,
+        min_linear: bool,
         anisotropy: u32,
         wrap_s: u8,
         wrap_t: u8,
     ) -> Result<vk::Sampler, String> {
-        let vk_filter = match filter {
-            TextureFilter::Nearest => vk::Filter::NEAREST,
-            TextureFilter::Native | TextureFilter::Bilinear => vk::Filter::LINEAR,
-        };
+        let mag_filter = if mag_linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
+        let min_filter = if min_linear { vk::Filter::LINEAR } else { vk::Filter::NEAREST };
         let map_wrap = |w: u8| match w & 3 {
             0 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
             1 => vk::SamplerAddressMode::REPEAT,
             _ => vk::SamplerAddressMode::MIRRORED_REPEAT,
         };
         let aniso_level = (anisotropy.clamp(1, 16) as f32).min(self.max_anisotropy);
-        let enable_aniso = aniso_level > 1.0 && self.max_anisotropy > 1.0;
+        let enable_aniso =
+            (mag_linear || min_linear) && aniso_level > 1.0 && self.max_anisotropy > 1.0;
         let info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk_filter)
-            .min_filter(vk_filter)
-            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .mag_filter(mag_filter)
+            .min_filter(min_filter)
+            .mipmap_mode(if min_linear {
+                vk::SamplerMipmapMode::LINEAR
+            } else {
+                vk::SamplerMipmapMode::NEAREST
+            })
             .address_mode_u(map_wrap(wrap_s))
             .address_mode_v(map_wrap(wrap_t))
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
@@ -948,6 +1008,19 @@ impl VkContext {
         // SAFETY: `device` is valid.
         unsafe { self.device.create_sampler(&info, None) }
             .map_err(|e| format!("vkCreateSampler failed: {e}"))
+    }
+
+    /// Creates a texture sampler honoring `filter`, `anisotropy` (`1..=16`), and
+    /// Flipper wrap modes (`0 = Clamp`, `1 = Repeat`, `2 = Mirror`).
+    pub fn create_sampler_with_wrap(
+        &self,
+        filter: TextureFilter,
+        anisotropy: u32,
+        wrap_s: u8,
+        wrap_t: u8,
+    ) -> Result<vk::Sampler, String> {
+        let linear = !matches!(filter, TextureFilter::Nearest);
+        self.create_sampler_with_filters(linear, linear, anisotropy, wrap_s, wrap_t)
     }
 
     /// Creates a descriptor pool sized for per-draw graphics texture binding sets.
@@ -990,10 +1063,14 @@ impl VkContext {
     /// Compiles a Vulkan graphics pipeline for `key` (using either the precompiled
     /// ubershader or a freshly emitted specialized TEV SPIR-V fragment shader).
     pub fn create_graphics_pipeline(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
+        let use_dual_src = !key.is_uber && self.supports_dual_src_blend && key.uses_dual_src();
         let spec_frag = if key.is_uber {
             None
         } else {
-            Some(create_shader_module(&self.device, &build_specialized_fragment_spirv(key))?)
+            Some(create_shader_module(
+                &self.device,
+                &build_specialized_fragment_spirv_with_caps(key, use_dual_src),
+            )?)
         };
         let frag_mod = spec_frag.unwrap_or(self.frag_uber_mod);
         let entry = c"main";
@@ -1022,6 +1099,7 @@ impl VkContext {
             _ => vk::CullModeFlags::NONE,
         };
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(self.supports_depth_clamp)
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(cull)
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
@@ -1035,37 +1113,99 @@ impl VkContext {
             .depth_write_enable(key.depth_write)
             .depth_compare_op(depth_op);
 
+        // Match Dolphin RenderState.cpp BlendingState::Generate exactly.
+        let mut color_update = key.color_write;
+        let mut alpha_update = key.alpha_write && key.target_has_alpha;
+        let dst_alpha = key.dst_alpha_enable && alpha_update;
+        let mut blend_enable = false;
+        let mut src_color = vk::BlendFactor::ONE;
+        let mut dst_color = vk::BlendFactor::ZERO;
+        let mut color_op = vk::BlendOp::ADD;
+        let mut src_alpha = vk::BlendFactor::ONE;
+        let mut dst_alpha_f = vk::BlendFactor::ZERO;
+        let mut alpha_op = vk::BlendOp::ADD;
+        let mut logic_op_enable = false;
+        let mut logic_op = vk::LogicOp::COPY;
+
+        if key.blend_enable {
+            blend_enable = true;
+            if key.blend_subtract {
+                src_color = vk::BlendFactor::ONE;
+                dst_color = vk::BlendFactor::ONE;
+                color_op = vk::BlendOp::REVERSE_SUBTRACT;
+                if dst_alpha {
+                    src_alpha = vk::BlendFactor::ONE;
+                    dst_alpha_f = vk::BlendFactor::ZERO;
+                    alpha_op = vk::BlendOp::ADD;
+                } else {
+                    src_alpha = vk::BlendFactor::ONE;
+                    dst_alpha_f = vk::BlendFactor::ONE;
+                    alpha_op = vk::BlendOp::REVERSE_SUBTRACT;
+                }
+            } else {
+                let sf = if key.target_has_alpha {
+                    key.src_factor
+                } else {
+                    strip_dst_alpha_factor(key.src_factor)
+                };
+                let df = if key.target_has_alpha {
+                    key.dst_factor
+                } else {
+                    strip_dst_alpha_factor(key.dst_factor)
+                };
+                src_color = map_src_blend(sf, use_dual_src);
+                dst_color = map_dst_blend(df, use_dual_src);
+                color_op = vk::BlendOp::ADD;
+                if dst_alpha {
+                    src_alpha = vk::BlendFactor::ONE;
+                    dst_alpha_f = vk::BlendFactor::ZERO;
+                } else {
+                    src_alpha = map_alpha_src_blend(sf);
+                    dst_alpha_f = map_alpha_dst_blend(df);
+                }
+                alpha_op = vk::BlendOp::ADD;
+            }
+        } else if key.logic_op_enable {
+            if key.logic_mode == 5 {
+                // LogicOp::NoOp fast path
+                color_update = false;
+                alpha_update = alpha_update && dst_alpha;
+            } else if self.supports_logic_op {
+                logic_op_enable = true;
+                logic_op = map_logic_op(key.logic_mode);
+            }
+        }
+
+        if !color_update {
+            src_color = vk::BlendFactor::ZERO;
+            dst_color = vk::BlendFactor::ONE;
+        }
+        if !alpha_update {
+            src_alpha = vk::BlendFactor::ZERO;
+            dst_alpha_f = vk::BlendFactor::ONE;
+        }
+
         let mut write_mask = vk::ColorComponentFlags::empty();
-        if key.color_write {
+        if color_update {
             write_mask |= vk::ColorComponentFlags::R
                 | vk::ColorComponentFlags::G
                 | vk::ColorComponentFlags::B;
         }
-        if key.alpha_write {
+        if alpha_update {
             write_mask |= vk::ColorComponentFlags::A;
         }
         let blend_att = vk::PipelineColorBlendAttachmentState::default()
-            .blend_enable(key.blend_enable)
-            .src_color_blend_factor(if key.blend_subtract {
-                vk::BlendFactor::ONE
-            } else {
-                map_src_blend(key.src_factor)
-            })
-            .dst_color_blend_factor(if key.blend_subtract {
-                vk::BlendFactor::ONE
-            } else {
-                map_dst_blend(key.dst_factor)
-            })
-            .color_blend_op(if key.blend_subtract {
-                vk::BlendOp::REVERSE_SUBTRACT
-            } else {
-                vk::BlendOp::ADD
-            })
-            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
-            .alpha_blend_op(vk::BlendOp::ADD)
+            .blend_enable(blend_enable)
+            .src_color_blend_factor(src_color)
+            .dst_color_blend_factor(dst_color)
+            .color_blend_op(color_op)
+            .src_alpha_blend_factor(src_alpha)
+            .dst_alpha_blend_factor(dst_alpha_f)
+            .alpha_blend_op(alpha_op)
             .color_write_mask(write_mask);
         let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(logic_op_enable)
+            .logic_op(logic_op)
             .attachments(std::slice::from_ref(&blend_att));
 
         let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -1272,6 +1412,9 @@ impl Drop for VkContext {
         self.wait_idle();
         // SAFETY: All GPU work has completed and `VkContext` owns all listed handles exclusively.
         unsafe {
+            self.device.destroy_pipeline(self.cp_efb_copy.pipeline, None);
+            self.device.destroy_pipeline_layout(self.cp_efb_copy.layout, None);
+            self.device.destroy_descriptor_set_layout(self.cp_efb_copy.ds_layout, None);
             self.device.destroy_pipeline(self.cp_fxaa.pipeline, None);
             self.device.destroy_pipeline_layout(self.cp_fxaa.layout, None);
             self.device.destroy_descriptor_set_layout(self.cp_fxaa.ds_layout, None);
@@ -1377,12 +1520,17 @@ fn create_compute_pipeline(
     cache: vk::PipelineCache,
     spirv: &[u32],
     binding_count: u32,
+    dynamic_ubo: bool,
 ) -> Result<ComputePipeline, String> {
     let mut bindings = Vec::with_capacity(binding_count as usize);
     bindings.push(
         vk::DescriptorSetLayoutBinding::default()
             .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_type(if dynamic_ubo {
+                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            } else {
+                vk::DescriptorType::UNIFORM_BUFFER
+            })
             .descriptor_count(1)
             .stage_flags(vk::ShaderStageFlags::COMPUTE),
     );
@@ -1434,28 +1582,103 @@ const fn map_compare_op(func: u8) -> vk::CompareOp {
     }
 }
 
-const fn map_src_blend(f: u8) -> vk::BlendFactor {
+const fn strip_dst_alpha_factor(f: u8) -> u8 {
+    match f & 7 {
+        6 => 1, // DstAlpha -> One
+        7 => 0, // InvDstAlpha -> Zero
+        x => x,
+    }
+}
+
+const fn map_src_blend(f: u8, dual_src: bool) -> vk::BlendFactor {
     match f & 7 {
         0 => vk::BlendFactor::ZERO,
         1 => vk::BlendFactor::ONE,
         2 => vk::BlendFactor::DST_COLOR,
         3 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
-        4 => vk::BlendFactor::SRC_ALPHA,
-        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        4 => {
+            if dual_src {
+                vk::BlendFactor::SRC1_ALPHA
+            } else {
+                vk::BlendFactor::SRC_ALPHA
+            }
+        }
+        5 => {
+            if dual_src {
+                vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+            } else {
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+            }
+        }
         6 => vk::BlendFactor::DST_ALPHA,
         _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
     }
 }
 
-const fn map_dst_blend(f: u8) -> vk::BlendFactor {
+const fn map_dst_blend(f: u8, dual_src: bool) -> vk::BlendFactor {
     match f & 7 {
         0 => vk::BlendFactor::ZERO,
         1 => vk::BlendFactor::ONE,
         2 => vk::BlendFactor::SRC_COLOR,
         3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
-        4 => vk::BlendFactor::SRC_ALPHA,
-        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        4 => {
+            if dual_src {
+                vk::BlendFactor::SRC1_ALPHA
+            } else {
+                vk::BlendFactor::SRC_ALPHA
+            }
+        }
+        5 => {
+            if dual_src {
+                vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+            } else {
+                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+            }
+        }
         6 => vk::BlendFactor::DST_ALPHA,
         _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+    }
+}
+
+const fn map_alpha_src_blend(f: u8) -> vk::BlendFactor {
+    match f & 7 {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 | 6 => vk::BlendFactor::DST_ALPHA,
+        3 | 7 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        _ => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+    }
+}
+
+const fn map_alpha_dst_blend(f: u8) -> vk::BlendFactor {
+    match f & 7 {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 | 4 => vk::BlendFactor::SRC_ALPHA,
+        3 | 5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_ALPHA,
+        _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+    }
+}
+
+const fn map_logic_op(mode: u8) -> vk::LogicOp {
+    match mode & 0x0F {
+        0 => vk::LogicOp::CLEAR,
+        1 => vk::LogicOp::AND,
+        2 => vk::LogicOp::AND_REVERSE,
+        3 => vk::LogicOp::COPY,
+        4 => vk::LogicOp::AND_INVERTED,
+        5 => vk::LogicOp::NO_OP,
+        6 => vk::LogicOp::XOR,
+        7 => vk::LogicOp::OR,
+        8 => vk::LogicOp::NOR,
+        9 => vk::LogicOp::EQUIVALENT,
+        10 => vk::LogicOp::INVERT,
+        11 => vk::LogicOp::OR_REVERSE,
+        12 => vk::LogicOp::COPY_INVERTED,
+        13 => vk::LogicOp::OR_INVERTED,
+        14 => vk::LogicOp::NAND,
+        _ => vk::LogicOp::SET,
     }
 }

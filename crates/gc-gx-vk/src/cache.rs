@@ -1,18 +1,23 @@
-//! Pipeline key specialization, Flipper block-tiled texture cache with content
-//! hashing and dirty-range invalidation, and disk-persisted `VkPipelineCache`
-//! helpers.
+//! Pipeline key specialization, Flipper block-tiled texture cache with fast
+//! 64-bit word content hashing, epoch-based draw-call caching, GPU-resident
+//! EFB-to-Texture tracking, and disk-persisted `VkPipelineCache` helpers.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use gc_gx::bp::{BpState, reg};
-use gc_gx::texture::{TextureFormat, TlutFormat, decode_texture};
+use gc_gx::bp::{BpState, PixelFormat, reg};
+use gc_gx::events::Primitive;
+use gc_gx::texture::{TextureFormat, TlutFormat, decode_texel_rgba8_tmem, decode_texture};
 
 /// Canonical key identifying a specialized Vulkan graphics pipeline for Flipper GX.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     /// Active TEV stage count (`1..=16`).
     pub num_tev_stages: u8,
+    /// True if indirect texturing stages are enabled (`num_ind_stages > 0`).
+    pub has_indirect: bool,
+    /// True if any active TEV stage uses compare mode (`c_bias == 3 || a_bias == 3`).
+    pub has_tev_compare: bool,
     /// True if alpha test can reject pixels (not `Always && Always`).
     pub alpha_test_enabled: bool,
     /// True if fog is enabled (`fog_type != 0`).
@@ -33,20 +38,36 @@ pub struct PipelineKey {
     pub src_factor: u8,
     /// Destination blend factor (`BLENDMODE[7:5]`).
     pub dst_factor: u8,
+    /// Logic op enabled (`!blend_enable && BLENDMODE[1]`).
+    pub logic_op_enable: bool,
+    /// Logic op mode (`BLENDMODE[15:12]`).
+    pub logic_mode: u8,
     /// Color write enabled (`BLENDMODE[3]`).
     pub color_write: bool,
     /// Alpha write enabled (`BLENDMODE[4]`).
     pub alpha_write: bool,
-    /// Cull mode (`GENMODE[15:14]`).
+    /// True if EFB pixel format carries an alpha channel (`RGBA6_Z24`).
+    pub target_has_alpha: bool,
+    /// True if constant destination alpha override (`BPMEM_DSTALPHA[8]`) is active.
+    pub dst_alpha_enable: bool,
+    /// Cull mode (`GENMODE[15:14]`, forced to `0` for points and lines).
     pub cull_mode: u8,
     /// True if using the full 16-stage ubershader instead of specialized shader.
     pub is_uber: bool,
 }
 
 impl PipelineKey {
-    /// Derives a [`PipelineKey`] directly from the current Flipper [`BpState`].
+    /// Derives a [`PipelineKey`] directly from the current Flipper [`BpState`]
+    /// assuming triangle topology.
     #[must_use]
     pub fn from_bp(bp: &BpState, is_uber: bool) -> Self {
+        Self::from_bp_with_prim(bp, Primitive::Triangles, is_uber)
+    }
+
+    /// Derives a [`PipelineKey`] from `bp` and the primitive topology `prim`,
+    /// disabling face culling for `Points`, `Lines`, and `LineStrip` per Flipper hardware.
+    #[must_use]
+    pub fn from_bp_with_prim(bp: &BpState, prim: Primitive, is_uber: bool) -> Self {
         let alpha_cmp = bp.regs[reg::ALPHA_COMPARE as usize];
         let comp0 = (alpha_cmp >> 16) & 7;
         let comp1 = (alpha_cmp >> 19) & 7;
@@ -58,37 +79,78 @@ impl PipelineKey {
         let zmode = bp.regs[reg::ZMODE as usize];
         let blend = bp.regs[reg::BLENDMODE as usize];
         let gen_mode = bp.regs[reg::GENMODE as usize];
+        let num_tev = bp.num_tev_stages();
+        let has_indirect = is_uber || bp.num_ind_stages() > 0;
+        let has_tev_compare = is_uber
+            || (0..num_tev).any(|s| {
+                let cc = bp.regs[reg::TEV_COLOR_ENV as usize + s * 2];
+                let ac = bp.regs[reg::TEV_ALPHA_ENV as usize + s * 2];
+                ((cc >> 16) & 3) == 3 || ((ac >> 16) & 3) == 3
+            });
+
+        let blend_enable = (blend & 1) != 0;
+        let logic_op_enable = !blend_enable && ((blend >> 1) & 1) != 0;
+        let target_has_alpha = bp.pixel_format() == PixelFormat::Rgba6Z24;
+        let alpha_write = ((blend >> 4) & 1) != 0;
+        let dst_alpha_enable = ((bp.regs[reg::CONSTANT_ALPHA as usize] >> 8) & 1) != 0
+            && alpha_write
+            && target_has_alpha;
+
+        let raw_cull = ((gen_mode >> 14) & 3) as u8;
+        let cull_mode = match prim {
+            Primitive::Lines | Primitive::LineStrip | Primitive::Points => 0,
+            _ => raw_cull,
+        };
 
         Self {
-            num_tev_stages: if is_uber { 16 } else { bp.num_tev_stages() as u8 },
+            num_tev_stages: if is_uber { 16 } else { num_tev as u8 },
+            has_indirect,
+            has_tev_compare,
             alpha_test_enabled: is_uber || !alpha_always,
             fog_enabled: is_uber || fog_type != 0,
             ztex_depth_write: is_uber || (ztex_op != 0 && !bp.early_z()),
             depth_test: (zmode & 1) != 0,
             depth_write: ((zmode >> 4) & 1) != 0,
             depth_func: ((zmode >> 1) & 7) as u8,
-            blend_enable: (blend & 1) != 0,
+            blend_enable,
             blend_subtract: ((blend >> 11) & 1) != 0,
             src_factor: ((blend >> 8) & 7) as u8,
             dst_factor: ((blend >> 5) & 7) as u8,
+            logic_op_enable,
+            logic_mode: ((blend >> 12) & 0x0F) as u8,
             color_write: ((blend >> 3) & 1) != 0,
-            alpha_write: ((blend >> 4) & 1) != 0,
-            cull_mode: ((gen_mode >> 14) & 3) as u8,
+            alpha_write,
+            target_has_alpha,
+            dst_alpha_enable,
+            cull_mode,
             is_uber,
         }
     }
+
+    /// Returns true if constant destination alpha is enabled alongside source-alpha
+    /// color blending, requiring dual-source blending output (`Index 1`).
+    #[must_use]
+    pub const fn uses_dual_src(&self) -> bool {
+        self.dst_alpha_enable
+            && self.blend_enable
+            && !self.blend_subtract
+            && (matches!(self.src_factor, 4 | 5) || matches!(self.dst_factor, 4 | 5))
+    }
 }
 
-/// Lookup key for a decoded GameCube block-tiled texture in MEM1/TMEM.
+/// Lookup key for a decoded GameCube block-tiled texture in MEM1/TMEM or a
+/// GPU-resident EFB-to-Texture copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TextureKey {
-    /// Physical MEM1 byte address (or TMEM offset when manually managed).
+    /// Physical MEM1 byte address (or TMEM even bank offset when manually managed).
     pub addr: u32,
+    /// TMEM odd bank offset for manually-managed split `RGBA8` textures (`0` otherwise).
+    pub odd_addr: u32,
     /// Texture width in texels (`1..=1024`).
     pub width: u16,
     /// Texture height in texels (`1..=1024`).
     pub height: u16,
-    /// Raw Flipper texture format code.
+    /// Raw Flipper texture format code (or `EfbCopyFormat` code when `is_efb_copy`).
     pub format_raw: u8,
     /// TLUT TMEM byte offset (for C4/C8/C14X2 formats).
     pub tlut_offset: u32,
@@ -96,6 +158,8 @@ pub struct TextureKey {
     pub tlut_format_raw: u8,
     /// True when texture resides in TMEM (`TX_SETIMAGE1[21]`).
     pub manual_tmem: bool,
+    /// True when backed by a GPU-resident EFB-to-Texture copy (no CPU upload).
+    pub is_efb_copy: bool,
 }
 
 /// Cached CPU-decoded RGBA8888 texture entry with content hash and MEM1 range.
@@ -103,43 +167,78 @@ pub struct TextureKey {
 pub struct CachedTextureEntry {
     /// Lookup key.
     pub key: TextureKey,
-    /// FNV-1a 64-bit hash of the encoded source bytes + active TLUT bytes.
+    /// Fast 64-bit hash of the encoded source bytes + active TLUT bytes.
     pub content_hash: u64,
     /// Encoded source byte length in MEM1 (for dirty-range overlap checks).
     pub byte_len: u32,
     /// Monotonic generation counter incremented whenever content changes.
     pub generation: u64,
+    /// Cache epoch on which `content_hash` was last verified against MEM1/TMEM.
+    pub validated_epoch: u64,
     /// Decoded linear RGBA8888 pixels (`width * height * 4`).
     pub rgba: Vec<u8>,
 }
 
-/// Content-hashed Flipper texture cache supporting all GC block-tiled formats
-/// and MEM1 dirty-range invalidation (for EFB-to-Texture writes).
-#[derive(Clone, Debug, Default)]
+/// Metadata tracking an active GPU-resident EFB-to-Texture copy at `dest_addr`.
+#[derive(Clone, Copy, Debug)]
+struct EfbTexRecord {
+    key: TextureKey,
+    byte_len: u32,
+    sentinel_hash: u64,
+}
+
+/// Result of resolving a texture unit in [`TextureCache::resolve_unit_or_efb`].
+#[derive(Debug)]
+pub enum ResolvedTexture<'a> {
+    /// Normal MEM1/TMEM CPU-decoded texture (`newly_updated` signals GPU upload).
+    Decoded(&'a CachedTextureEntry, bool),
+    /// GPU-resident EFB-to-Texture copy already live in Vulkan VRAM (zero upload).
+    GpuEfb(TextureKey),
+}
+
+/// Content-hashed Flipper texture cache supporting all GC block-tiled formats,
+/// TMEM-preloaded split `RGBA8`, epoch-based zero-hash draw hits, and
+/// GPU-resident EFB-to-Texture tracking.
+#[derive(Clone, Debug)]
 pub struct TextureCache {
     entries: HashMap<TextureKey, CachedTextureEntry>,
+    efb_copies: HashMap<u32, EfbTexRecord>,
     next_generation: u64,
+    epoch: u64,
     hits: u64,
     misses: u64,
+}
+
+impl Default for TextureCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TextureCache {
     /// Creates an empty Flipper texture cache.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: HashMap::new(),
+            efb_copies: HashMap::new(),
+            next_generation: 0,
+            epoch: 1,
+            hits: 0,
+            misses: 0,
+        }
     }
 
-    /// Number of currently cached texture entries.
+    /// Number of currently cached texture entries (MEM1/TMEM + GPU EFB copies).
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.efb_copies.len()
     }
 
     /// Returns true if the cache holds no entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.efb_copies.is_empty()
     }
 
     /// Cache hit counter.
@@ -154,14 +253,45 @@ impl TextureCache {
         self.misses
     }
 
-    /// Invalidates all entries (e.g. on console reset or `BPMEM_TEXINVALIDATE`).
-    pub fn invalidate_all(&mut self) {
-        self.entries.clear();
+    /// Current validation epoch (used for O(1) draw-state cache invalidation).
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
     }
 
-    /// Invalidates any MEM1-backed texture overlapping `[start_addr, start_addr + len)`.
+    /// Advances the validation epoch (O(1)) without evicting cached entries.
     ///
-    /// Called whenever an EFB-to-Texture or EFB-to-XFB copy writes into MEM1.
+    /// Called on `GXInvalidateTexAll` and frame boundaries so textures are
+    /// re-verified once on next bind via fast 64-bit word hashing, while
+    /// repeated draws within the same epoch hit in O(1) with zero hashing.
+    pub fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+    }
+
+    /// Invalidates all entries (e.g. on console reset or savestate load).
+    pub fn invalidate_all(&mut self) {
+        self.entries.clear();
+        self.efb_copies.clear();
+        self.bump_epoch();
+    }
+
+    /// Invalidates only paletted (`C4`/`C8`/`C14X2`) entries on `GXLoadTlut`,
+    /// preserving all non-paletted (`CMPR`/`RGB565`/`RGB5A3`/`RGBA8`/`I*`/`IA*`) textures.
+    pub fn invalidate_paletted(&mut self) {
+        self.entries.retain(|k, _| {
+            !matches!(
+                TextureFormat::from_raw(k.format_raw),
+                Some(TextureFormat::C4 | TextureFormat::C8 | TextureFormat::C14X2)
+            )
+        });
+    }
+
+    /// Invalidates only manually managed TMEM entries on `BPMEM_PRELOAD_MODE`.
+    pub fn invalidate_tmem(&mut self) {
+        self.entries.retain(|k, _| !k.manual_tmem);
+    }
+
+    /// Invalidates any MEM1-backed texture or EFB copy overlapping `[start_addr, start_addr + len)`.
     pub fn invalidate_range(&mut self, start_addr: u32, len: u32) {
         if len == 0 {
             return;
@@ -175,10 +305,94 @@ impl TextureCache {
             let e_end = e_start.saturating_add(entry.byte_len);
             e_end <= start_addr || e_start >= end_addr
         });
+        self.efb_copies.retain(|&addr, rec| {
+            let e_end = addr.saturating_add(rec.byte_len);
+            e_end <= start_addr || addr >= end_addr
+        });
     }
 
-    /// Resolves texture unit `unit_idx` (`0..8`) from `bp` and `mem1`, decoding
-    /// only on cache miss or content-hash change.
+    /// Registers a GPU-resident EFB-to-Texture copy at `dest_addr` so subsequent
+    /// draws sampling `dest_addr` bind the VRAM image directly with zero PCIe readback.
+    pub fn register_efb_copy(
+        &mut self,
+        dest_addr: u32,
+        dst_w: u16,
+        dst_h: u16,
+        copy_format_raw: u8,
+        byte_len: u32,
+        mem1: &[u8],
+    ) -> TextureKey {
+        self.invalidate_range(dest_addr, byte_len.max(32));
+        let key = TextureKey {
+            addr: dest_addr,
+            odd_addr: 0,
+            width: dst_w,
+            height: dst_h,
+            format_raw: copy_format_raw,
+            tlut_offset: 0,
+            tlut_format_raw: 0,
+            manual_tmem: false,
+            is_efb_copy: true,
+        };
+        let sentinel_hash = mem1_sentinel_hash(mem1, dest_addr);
+        self.efb_copies
+            .insert(dest_addr, EfbTexRecord { key, byte_len: byte_len.max(32), sentinel_hash });
+        key
+    }
+
+    /// Resolves texture unit `unit_idx` (`0..8`), checking GPU-resident EFB copies
+    /// first, then using the O(1) epoch-validated cache fast path, and falling back
+    /// to fast 64-bit word content-hash verification and decoding.
+    pub fn resolve_unit_or_efb(
+        &mut self,
+        bp: &BpState,
+        mem1: &[u8],
+        unit_idx: usize,
+    ) -> Option<ResolvedTexture<'_>> {
+        let unit = &bp.tex_units[unit_idx & 7];
+        let manual = unit.cache_manually_managed();
+        if !manual {
+            let addr = unit.image_base_addr();
+            if let Some(&rec) = self.efb_copies.get(&addr) {
+                // Verify CPU/DMA did not overwrite MEM1 at `addr` since the EFB copy.
+                let cur_sentinel = mem1_sentinel_hash(mem1, addr);
+                if cur_sentinel == rec.sentinel_hash {
+                    self.hits += 1;
+                    return Some(ResolvedTexture::GpuEfb(rec.key));
+                }
+                self.efb_copies.remove(&addr);
+            }
+        }
+        // O(1) zero-hash fast path when already validated in the current epoch.
+        let fmt = TextureFormat::from_raw(unit.format_raw())?;
+        let key = TextureKey {
+            addr: if manual { unit.tmem_even_addr() as u32 } else { unit.image_base_addr() },
+            odd_addr: if manual && fmt == TextureFormat::Rgba8 {
+                unit.tmem_odd_addr() as u32
+            } else {
+                0
+            },
+            width: unit.width() as u16,
+            height: unit.height() as u16,
+            format_raw: unit.format_raw(),
+            tlut_offset: unit.tlut_tmem_addr() as u32,
+            tlut_format_raw: unit.tlut_format_raw(),
+            manual_tmem: manual,
+            is_efb_copy: false,
+        };
+        if let Some(existing) = self.entries.get(&key)
+            && existing.validated_epoch == self.epoch
+        {
+            self.hits += 1;
+            return Some(ResolvedTexture::Decoded(self.entries.get(&key)?, false));
+        }
+
+        let (entry, updated) = self.resolve_unit(bp, mem1, unit_idx)?;
+        Some(ResolvedTexture::Decoded(entry, updated))
+    }
+
+    /// Resolves texture unit `unit_idx` (`0..8`) from `bp` and `mem1`, verifying
+    /// content hash and decoding only on cache miss or content-hash change.
     ///
     /// Returns `(entry, newly_updated)`.
     pub fn resolve_unit(
@@ -193,30 +407,42 @@ impl TextureCache {
         let height = unit.height() as usize;
         let manual = unit.cache_manually_managed();
         let addr = if manual { unit.tmem_even_addr() as u32 } else { unit.image_base_addr() };
+        let odd_addr =
+            if manual && fmt == TextureFormat::Rgba8 { unit.tmem_odd_addr() as u32 } else { 0 };
         let tlut_off = unit.tlut_tmem_addr() as u32;
         let tlut_fmt_raw = unit.tlut_format_raw();
 
         let key = TextureKey {
             addr,
+            odd_addr,
             width: width as u16,
             height: height as u16,
             format_raw: unit.format_raw(),
             tlut_offset: tlut_off,
             tlut_format_raw: tlut_fmt_raw,
             manual_tmem: manual,
+            is_efb_copy: false,
         };
 
         let byte_len = fmt.mip_byte_size(width, height);
-        let src_slice: &[u8] = if manual {
+        let is_split_rgba8 = manual && fmt == TextureFormat::Rgba8;
+        let (src_slice, src_gb_slice): (&[u8], &[u8]) = if is_split_rgba8 {
+            let half_len = byte_len / 2;
+            let even_start = (addr as usize).min(bp.tmem.len());
+            let even_end = even_start.saturating_add(half_len).min(bp.tmem.len());
+            let odd_start = (odd_addr as usize).min(bp.tmem.len());
+            let odd_end = odd_start.saturating_add(half_len).min(bp.tmem.len());
+            (&bp.tmem[even_start..even_end], &bp.tmem[odd_start..odd_end])
+        } else if manual {
             let start = (addr as usize).min(bp.tmem.len());
             let end = start.saturating_add(byte_len).min(bp.tmem.len());
-            &bp.tmem[start..end]
+            (&bp.tmem[start..end], &[])
         } else if mem1.is_empty() {
-            &[]
+            (&[], &[])
         } else {
             let start = (addr as usize) % mem1.len();
             let end = start.saturating_add(byte_len).min(mem1.len());
-            &mem1[start..end]
+            (&mem1[start..end], &[])
         };
 
         let tlut_slice = &bp.tmem[(tlut_off as usize).min(bp.tmem.len())..];
@@ -226,15 +452,19 @@ impl TextureCache {
             TextureFormat::C14X2 => 32768,
             _ => 0,
         };
-        let mut hash = fnv1a64(src_slice);
+        let mut hash = fast_hash64(src_slice);
+        if is_split_rgba8 {
+            hash = fast_hash64_extend(hash, src_gb_slice);
+        }
         if tlut_hash_len > 0 {
             let t_end = tlut_hash_len.min(tlut_slice.len());
-            hash = fnv1a64_extend(hash, &tlut_slice[..t_end]);
+            hash = fast_hash64_extend(hash, &tlut_slice[..t_end]);
         }
 
-        if let Some(existing) = self.entries.get(&key)
+        if let Some(existing) = self.entries.get_mut(&key)
             && existing.content_hash == hash
         {
+            existing.validated_epoch = self.epoch;
             self.hits += 1;
             return Some((self.entries.get(&key)?, false));
         }
@@ -243,15 +473,25 @@ impl TextureCache {
         self.next_generation += 1;
         let generation = self.next_generation;
         let mut rgba = vec![0u8; width * height * 4];
-        decode_texture(
-            &mut rgba,
-            src_slice,
-            width,
-            height,
-            fmt,
-            tlut_slice,
-            TlutFormat::from_raw(tlut_fmt_raw),
-        );
+        if is_split_rgba8 {
+            for y in 0..height {
+                for x in 0..width {
+                    let px = decode_texel_rgba8_tmem(src_slice, src_gb_slice, x, y, width);
+                    let off = (y * width + x) * 4;
+                    rgba[off..off + 4].copy_from_slice(&px);
+                }
+            }
+        } else {
+            decode_texture(
+                &mut rgba,
+                src_slice,
+                width,
+                height,
+                fmt,
+                tlut_slice,
+                TlutFormat::from_raw(tlut_fmt_raw),
+            );
+        }
 
         self.entries.insert(
             key,
@@ -260,6 +500,7 @@ impl TextureCache {
                 content_hash: hash,
                 byte_len: byte_len as u32,
                 generation,
+                validated_epoch: self.epoch,
                 rgba,
             },
         );
@@ -308,4 +549,41 @@ fn fnv1a64_extend(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
     }
     hash
+}
+
+/// Fast 64-bit word-at-a-time content hash (8 bytes per iteration).
+#[inline]
+fn fast_hash64(bytes: &[u8]) -> u64 {
+    fast_hash64_extend(0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64), bytes)
+}
+
+#[inline]
+fn fast_hash64_extend(mut h: u64, bytes: &[u8]) -> u64 {
+    const MUL: u64 = 0x517C_C1B7_2722_0A95;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let word = u64::from_le_bytes(c);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(MUL);
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(MUL);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h
+}
+
+#[inline]
+fn mem1_sentinel_hash(mem1: &[u8], addr: u32) -> u64 {
+    if mem1.is_empty() {
+        return 0;
+    }
+    let start = (addr as usize) % mem1.len();
+    let end = start.saturating_add(64).min(mem1.len());
+    fast_hash64(&mem1[start..end])
 }
