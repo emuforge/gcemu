@@ -1,0 +1,655 @@
+//! Flipper GP FIFO opcode parser, persistent byte staging buffer, display list
+//! (`CALL_DL`) execution, indexed XF loads, and MEM1 ring-buffer FIFO draining.
+
+use forge_state::{StateIo, Stateful};
+use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
+
+use crate::bp::{BP_GC_ADDR_MASK, BpSideEffect, BpState, PixelFormat, reg};
+use crate::cp::{CP_ADDR_MASK, CpArray, CpState, InputVertex, ctrl_bits, status_bits};
+use crate::events::{DrawPacket, EfbCopyRequest, GxEventSink, Primitive};
+use crate::pe::PeState;
+use crate::texture::EfbCopyFormat;
+use crate::xf::XfState;
+
+/// GX FIFO command opcode constants.
+pub mod opcode {
+    /// No-operation (`0x00`).
+    pub const NOP: u8 = 0x00;
+    /// Load CP internal register (`0x08`).
+    pub const LOAD_CP_REG: u8 = 0x08;
+    /// Load XF register(s) (`0x10`).
+    pub const LOAD_XF_REG: u8 = 0x10;
+    /// Load XF memory from CP array A (`0x20`).
+    pub const LOAD_INDX_A: u8 = 0x20;
+    /// Load XF memory from CP array B (`0x28`).
+    pub const LOAD_INDX_B: u8 = 0x28;
+    /// Load XF memory from CP array C (`0x30`).
+    pub const LOAD_INDX_C: u8 = 0x30;
+    /// Load XF memory from CP array D (`0x38`).
+    pub const LOAD_INDX_D: u8 = 0x38;
+    /// Execute a display list stored in MEM1 (`0x40`).
+    pub const CALL_DL: u8 = 0x40;
+    /// Unknown metrics command (`0x44`, 1-byte NOP on hardware).
+    pub const UNKNOWN_METRICS: u8 = 0x44;
+    /// Invalidate vertex cache (`0x48`, 1-byte command).
+    pub const INVAL_VERTEX_CACHE: u8 = 0x48;
+    /// Load Blitting Processor register (`0x61`).
+    pub const LOAD_BP_REG: u8 = 0x61;
+    /// First primitive draw opcode (`0x80`).
+    pub const PRIMITIVE_START: u8 = 0x80;
+    /// Last primitive draw opcode (`0xBF`).
+    pub const PRIMITIVE_END: u8 = 0xBF;
+}
+
+/// Initial pre-allocated staging capacity in bytes (64 KiB).
+const INITIAL_FIFO_CAPACITY: usize = 64 * 1024;
+/// Initial pre-allocated vertex decode buffer capacity.
+const INITIAL_VERTEX_CAPACITY: usize = 4096;
+/// Maximum nested `CALL_DL` depth (hardware forbids nesting; cap at 2 for safety).
+const MAX_DL_DEPTH: u8 = 2;
+
+/// Pre-allocated FIFO byte staging buffer preserving partial commands across WGP bursts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FifoBuffer {
+    bytes: Vec<u8>,
+    read_pos: usize,
+}
+
+impl Default for FifoBuffer {
+    fn default() -> Self {
+        Self { bytes: Vec::with_capacity(INITIAL_FIFO_CAPACITY), read_pos: 0 }
+    }
+}
+
+impl Stateful for FifoBuffer {
+    fn state(&mut self, io: &mut StateIo) {
+        if !io.loading() {
+            self.compact();
+        }
+        self.bytes.state(io);
+        self.read_pos.state(io);
+    }
+}
+
+impl FifoBuffer {
+    /// Clears all buffered unread bytes while preserving allocated capacity.
+    pub fn clear(&mut self) {
+        self.bytes.clear();
+        self.read_pos = 0;
+    }
+
+    /// Appends raw FIFO bytes into the staging buffer.
+    pub fn push(&mut self, data: &[u8]) {
+        if self.read_pos == self.bytes.len() {
+            self.bytes.clear();
+            self.read_pos = 0;
+        }
+        self.bytes.extend_from_slice(data);
+    }
+
+    /// Returns unread bytes currently buffered.
+    #[must_use]
+    pub fn unread(&self) -> &[u8] {
+        &self.bytes[self.read_pos..]
+    }
+
+    /// Advances the read cursor by `n` consumed bytes.
+    pub fn consume(&mut self, n: usize) {
+        self.read_pos = (self.read_pos + n).min(self.bytes.len());
+        if self.read_pos == self.bytes.len() {
+            self.bytes.clear();
+            self.read_pos = 0;
+        } else if self.read_pos >= 4096 && self.read_pos * 2 >= self.bytes.len() {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        if self.read_pos > 0 {
+            let rem = self.bytes.len() - self.read_pos;
+            self.bytes.copy_within(self.read_pos.., 0);
+            self.bytes.truncate(rem);
+            self.read_pos = 0;
+        }
+    }
+}
+
+/// Complete Flipper GX hardware state (CP + XF + BP + PE + FIFO staging).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GxState {
+    /// Command Processor registers & VCD/VAT state.
+    pub cp: CpState,
+    /// Transform Unit matrices, lights, viewport, and projection state.
+    pub xf: XfState,
+    /// Blitting Processor registers and 1 MiB TMEM.
+    pub bp: BpState,
+    /// Pixel Engine registers and 640x528 EFB color/depth buffers.
+    pub pe: PeState,
+    /// Persistent streaming FIFO staging buffer for partial bursts.
+    pub fifo: FifoBuffer,
+    /// Count of vertex cache invalidations (`0x48`).
+    pub vcache_invalidations: u64,
+}
+
+impl Stateful for GxState {
+    fn state(&mut self, io: &mut StateIo) {
+        io.section(*b"GXCP", 1, |io, _| self.cp.state(io));
+        io.section(*b"GXXF", 1, |io, _| self.xf.state(io));
+        io.section(*b"GXBP", 1, |io, _| self.bp.state(io));
+        io.section(*b"GXPE", 1, |io, _| self.pe.state(io));
+        io.section(*b"GXFF", 1, |io, _| {
+            self.fifo.state(io);
+            self.vcache_invalidations.state(io);
+        });
+    }
+}
+
+impl GxState {
+    /// Resets all Flipper GX subsystems to power-on defaults.
+    pub fn reset(&mut self) {
+        self.cp.reset();
+        self.xf.reset();
+        self.bp.reset();
+        self.pe.reset();
+        self.fifo.clear();
+        self.vcache_invalidations = 0;
+    }
+
+    /// Combined active PI interrupt mask (`PiIrq::CP | PiIrq::PE_TOKEN | PiIrq::PE_FINISH`).
+    #[must_use]
+    pub const fn irq_mask(&self) -> u32 {
+        self.cp.irq_mask() | self.pe.irq_mask()
+    }
+}
+
+/// Reusable Flipper GX frontend combining [`GxState`] with a pre-allocated
+/// decoded-vertex scratch buffer for zero-allocation command dispatch into any
+/// [`GxEventSink`].
+#[derive(Clone, Debug)]
+pub struct GxFrontend {
+    /// Full hardware state of CP, XF, BP, PE, TMEM, and EFB.
+    pub state: GxState,
+    /// Pre-allocated vertex staging buffer shared across draw calls.
+    vertex_scratch: Vec<InputVertex>,
+    /// Pre-allocated scratch copy buffer for `CALL_DL` display lists so MEM1 can stay `&mut [u8]`.
+    dl_scratch: Vec<u8>,
+}
+
+impl Default for GxFrontend {
+    fn default() -> Self {
+        Self {
+            state: GxState::default(),
+            vertex_scratch: Vec::with_capacity(INITIAL_VERTEX_CAPACITY),
+            dl_scratch: Vec::with_capacity(INITIAL_FIFO_CAPACITY),
+        }
+    }
+}
+
+impl Stateful for GxFrontend {
+    fn state(&mut self, io: &mut StateIo) {
+        self.state.state(io);
+    }
+}
+
+impl GxFrontend {
+    /// Resets hardware state while preserving pre-allocated scratch capacities.
+    pub fn reset(&mut self) {
+        self.state.reset();
+        self.vertex_scratch.clear();
+        self.dl_scratch.clear();
+    }
+
+    /// Feeds raw FIFO bytes (such as a 32-byte WGP burst) and executes all
+    /// complete commands into `sink`, retaining any trailing partial command.
+    pub fn submit_fifo_to<S: GxEventSink>(&mut self, bytes: &[u8], mem1: &mut [u8], sink: &mut S) {
+        self.state.fifo.push(bytes);
+        loop {
+            let consumed = self.step_fifo_slice(mem1, sink);
+            if consumed == 0 {
+                break;
+            }
+            self.state.fifo.consume(consumed);
+        }
+    }
+
+    /// Drains the CP ring buffer in MEM1 from `fifo_read_ptr` while `GPReadEnable`
+    /// is set, stopping at `fifo_breakpoint` (if `BPEnable`) or when `fifo_rw_distance == 0`.
+    pub fn process_gp_fifo_to<S: GxEventSink>(&mut self, mem1: &mut [u8], sink: &mut S) {
+        if mem1.is_empty() || (self.state.cp.ctrl & ctrl_bits::GP_READ_ENABLE) == 0 {
+            self.state.cp.refresh_watermarks();
+            return;
+        }
+        let base = self.state.cp.fifo_base & CP_ADDR_MASK;
+        let end = self.state.cp.fifo_end & CP_ADDR_MASK;
+        if end < base {
+            return;
+        }
+
+        let mut chunk = [0u8; 32];
+        while self.state.cp.fifo_rw_distance >= 32 {
+            if (self.state.cp.ctrl & ctrl_bits::BP_ENABLE) != 0
+                && self.state.cp.fifo_read_ptr == self.state.cp.fifo_breakpoint
+            {
+                self.state.cp.status |= status_bits::BREAKPOINT;
+                break;
+            }
+            let rptr = (self.state.cp.fifo_read_ptr as usize) % mem1.len();
+            let avail = (mem1.len() - rptr).min(32);
+            chunk[..avail].copy_from_slice(&mem1[rptr..rptr + avail]);
+            if avail < 32 {
+                chunk[avail..].fill(0);
+            }
+
+            if self.state.cp.fifo_read_ptr == end {
+                self.state.cp.fifo_read_ptr = base;
+            } else {
+                self.state.cp.fifo_read_ptr =
+                    self.state.cp.fifo_read_ptr.wrapping_add(32) & CP_ADDR_MASK;
+            }
+            self.state.cp.fifo_rw_distance -= 32;
+            self.submit_fifo_to(&chunk, mem1, sink);
+        }
+        self.state.cp.refresh_watermarks();
+    }
+
+    fn step_fifo_slice<S: GxEventSink>(&mut self, mem1: &mut [u8], sink: &mut S) -> usize {
+        // Parse command header without cloning unread data.
+        let avail = self.state.fifo.unread().len();
+        if avail == 0 {
+            return 0;
+        }
+        let cmd = self.state.fifo.unread()[0];
+        self.execute_command_from_fifo(cmd, mem1, sink, 0)
+    }
+
+    fn execute_command_from_fifo<S: GxEventSink>(
+        &mut self,
+        cmd: u8,
+        mem1: &mut [u8],
+        sink: &mut S,
+        dl_depth: u8,
+    ) -> usize {
+        let data = self.state.fifo.unread();
+        let avail = data.len();
+        match cmd {
+            opcode::NOP => {
+                let mut count = 1;
+                while count < avail && data[count] == opcode::NOP {
+                    count += 1;
+                }
+                count
+            }
+            opcode::UNKNOWN_METRICS => 1,
+            opcode::INVAL_VERTEX_CACHE => {
+                self.state.vcache_invalidations += 1;
+                1
+            }
+            opcode::LOAD_CP_REG => {
+                if avail < 6 {
+                    return 0;
+                }
+                let sub_cmd = data[1];
+                let val = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+                self.state.cp.load_cp_reg(sub_cmd, val);
+                6
+            }
+            opcode::LOAD_XF_REG => {
+                if avail < 5 {
+                    return 0;
+                }
+                let header = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+                let base_addr = (header & 0xFFFF) as u16;
+                let count = (((header >> 16) & 0x0F) + 1) as u8;
+                let total = 5 + usize::from(count) * 4;
+                if avail < total {
+                    return 0;
+                }
+                let words = &self.state.fifo.unread()[5..total];
+                // Copy into small stack buffer to release immutable borrow on fifo.
+                let mut stack_buf = [0u8; 64];
+                let len = words.len().min(64);
+                stack_buf[..len].copy_from_slice(&words[..len]);
+                self.state.xf.load_xf_regs(base_addr, count, &stack_buf[..len]);
+                total
+            }
+            opcode::LOAD_INDX_A
+            | opcode::LOAD_INDX_B
+            | opcode::LOAD_INDX_C
+            | opcode::LOAD_INDX_D => {
+                if avail < 5 {
+                    return 0;
+                }
+                let raw = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+                self.execute_indexed_xf_load(cmd, raw, mem1);
+                5
+            }
+            opcode::CALL_DL => {
+                if avail < 9 {
+                    return 0;
+                }
+                let addr = u32::from_be_bytes([data[1], data[2], data[3], data[4]]) & !31;
+                let size = u32::from_be_bytes([data[5], data[6], data[7], data[8]]) & !31;
+                if dl_depth < MAX_DL_DEPTH && size > 0 && !mem1.is_empty() {
+                    self.execute_display_list(addr, size, mem1, sink, dl_depth + 1);
+                }
+                9
+            }
+            opcode::LOAD_BP_REG => {
+                if avail < 5 {
+                    return 0;
+                }
+                let bp_reg = data[1];
+                let val24 =
+                    (u32::from(data[2]) << 16) | (u32::from(data[3]) << 8) | u32::from(data[4]);
+                self.execute_bp_write(bp_reg, val24, mem1, sink);
+                5
+            }
+            opcode::PRIMITIVE_START..=opcode::PRIMITIVE_END => {
+                if avail < 3 {
+                    return 0;
+                }
+                let prim = Primitive::from_opcode(cmd);
+                let vat = cmd & 7;
+                let num_verts = u16::from_be_bytes([data[1], data[2]]) as usize;
+                let vtx_size = self.state.cp.vertex_size(vat) as usize;
+                let total = 3 + num_verts * vtx_size;
+                if avail < total {
+                    return 0;
+                }
+                self.vertex_scratch.clear();
+                let vtx_bytes = &self.state.fifo.unread()[3..total];
+                for i in 0..num_verts {
+                    let start = i * vtx_size;
+                    let v =
+                        self.state.cp.decode_vertex(&vtx_bytes[start..start + vtx_size], vat, mem1);
+                    self.vertex_scratch.push(v);
+                }
+                sink.on_draw(
+                    DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
+                    &self.state.cp,
+                    &self.state.xf,
+                    &self.state.bp,
+                    &mut self.state.pe,
+                    mem1,
+                );
+                total
+            }
+            _ => 1,
+        }
+    }
+
+    fn execute_display_list<S: GxEventSink>(
+        &mut self,
+        addr: u32,
+        size: u32,
+        mem1: &mut [u8],
+        sink: &mut S,
+        dl_depth: u8,
+    ) {
+        let phys = (addr & BP_GC_ADDR_MASK) as usize;
+        if mem1.is_empty() {
+            return;
+        }
+        let start = phys % mem1.len();
+        let len = (size as usize).min(mem1.len() - start);
+        self.dl_scratch.clear();
+        self.dl_scratch.extend_from_slice(&mem1[start..start + len]);
+
+        let mut pos = 0usize;
+        while pos < self.dl_scratch.len() {
+            let consumed = self.execute_dl_command(pos, mem1, sink, dl_depth);
+            if consumed == 0 {
+                break;
+            }
+            pos += consumed;
+        }
+    }
+
+    fn execute_dl_command<S: GxEventSink>(
+        &mut self,
+        pos: usize,
+        mem1: &mut [u8],
+        sink: &mut S,
+        dl_depth: u8,
+    ) -> usize {
+        let data = &self.dl_scratch[pos..];
+        let avail = data.len();
+        if avail == 0 {
+            return 0;
+        }
+        let cmd = data[0];
+        match cmd {
+            opcode::NOP => {
+                let mut count = 1;
+                while count < avail && data[count] == opcode::NOP {
+                    count += 1;
+                }
+                count
+            }
+            opcode::UNKNOWN_METRICS => 1,
+            opcode::INVAL_VERTEX_CACHE => {
+                self.state.vcache_invalidations += 1;
+                1
+            }
+            opcode::LOAD_CP_REG => {
+                if avail < 6 {
+                    return 0;
+                }
+                let sub_cmd = data[1];
+                let val = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+                self.state.cp.load_cp_reg(sub_cmd, val);
+                6
+            }
+            opcode::LOAD_XF_REG => {
+                if avail < 5 {
+                    return 0;
+                }
+                let header = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+                let base_addr = (header & 0xFFFF) as u16;
+                let count = (((header >> 16) & 0x0F) + 1) as u8;
+                let total = 5 + usize::from(count) * 4;
+                if avail < total {
+                    return 0;
+                }
+                let mut stack_buf = [0u8; 64];
+                let len = (usize::from(count) * 4).min(64);
+                stack_buf[..len].copy_from_slice(&data[5..5 + len]);
+                self.state.xf.load_xf_regs(base_addr, count, &stack_buf[..len]);
+                total
+            }
+            opcode::LOAD_INDX_A
+            | opcode::LOAD_INDX_B
+            | opcode::LOAD_INDX_C
+            | opcode::LOAD_INDX_D => {
+                if avail < 5 {
+                    return 0;
+                }
+                let raw = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+                self.execute_indexed_xf_load(cmd, raw, mem1);
+                5
+            }
+            opcode::CALL_DL => {
+                if avail < 9 {
+                    return 0;
+                }
+                let _ = dl_depth; // Flipper hardware ignores nested CALL_DL inside a display list.
+                9
+            }
+            opcode::LOAD_BP_REG => {
+                if avail < 5 {
+                    return 0;
+                }
+                let bp_reg = data[1];
+                let val24 =
+                    (u32::from(data[2]) << 16) | (u32::from(data[3]) << 8) | u32::from(data[4]);
+                self.execute_bp_write(bp_reg, val24, mem1, sink);
+                5
+            }
+            opcode::PRIMITIVE_START..=opcode::PRIMITIVE_END => {
+                if avail < 3 {
+                    return 0;
+                }
+                let prim = Primitive::from_opcode(cmd);
+                let vat = cmd & 7;
+                let num_verts = u16::from_be_bytes([data[1], data[2]]) as usize;
+                let vtx_size = self.state.cp.vertex_size(vat) as usize;
+                let total = 3 + num_verts * vtx_size;
+                if avail < total {
+                    return 0;
+                }
+                self.vertex_scratch.clear();
+                for i in 0..num_verts {
+                    let start = pos + 3 + i * vtx_size;
+                    let v = self.state.cp.decode_vertex(
+                        &self.dl_scratch[start..start + vtx_size],
+                        vat,
+                        mem1,
+                    );
+                    self.vertex_scratch.push(v);
+                }
+                sink.on_draw(
+                    DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
+                    &self.state.cp,
+                    &self.state.xf,
+                    &self.state.bp,
+                    &mut self.state.pe,
+                    mem1,
+                );
+                total
+            }
+            _ => 1,
+        }
+    }
+
+    fn execute_indexed_xf_load(&mut self, cmd: u8, raw: u32, mem1: &[u8]) {
+        let index = raw >> 16;
+        let xf_addr = (raw & 0x0FFF) as u16;
+        let count = (((raw >> 12) & 0x0F) + 1) as u8;
+        let arr = CpArray::from_index((cmd / 8) + 8);
+        let mem_addr = self.state.cp.array_addr(arr, index);
+        if mem1.is_empty() {
+            return;
+        }
+        let byte_len = usize::from(count) * 4;
+        let start = mem_addr % mem1.len();
+        let avail = byte_len.min(mem1.len() - start);
+        self.state.xf.load_xf_regs(xf_addr, (avail / 4) as u8, &mem1[start..start + avail]);
+    }
+
+    fn execute_bp_write<S: GxEventSink>(
+        &mut self,
+        bp_reg: u8,
+        val24: u32,
+        mem1: &mut [u8],
+        sink: &mut S,
+    ) {
+        let effect = self.state.bp.write_reg(bp_reg, val24);
+        match effect {
+            BpSideEffect::None => {}
+            BpSideEffect::DrawDone => {
+                self.state.pe.set_finish();
+                sink.on_draw_done();
+            }
+            BpSideEffect::Token { token, raise_irq } => {
+                self.state.pe.set_token(token, raise_irq);
+                sink.on_pe_token(token, raise_irq);
+            }
+            BpSideEffect::TriggerEfbCopy => {
+                if let Some(req) = build_efb_copy_request(&self.state.bp) {
+                    if req.copy_to_xfb {
+                        self.state.pe.bbox_active = false;
+                    }
+                    sink.on_efb_copy(&req, &self.state.bp, &mut self.state.pe, mem1);
+                    if req.clear {
+                        self.state.pe.clear_rect(
+                            req.src_left,
+                            req.src_top,
+                            req.src_left.saturating_add(req.src_width),
+                            req.src_top.saturating_add(req.src_height),
+                            &self.state.bp,
+                        );
+                    }
+                }
+            }
+            BpSideEffect::ClearBBox { vertical, first, second } => {
+                self.state.pe.bbox_active = true;
+                if !vertical {
+                    self.state.pe.bbox[0] = first;
+                    self.state.pe.bbox[1] = second;
+                } else {
+                    self.state.pe.bbox[2] = first;
+                    self.state.pe.bbox[3] = second;
+                }
+            }
+            BpSideEffect::ClearPixelPerf => {
+                self.state.pe.perf_counters = [0; 6];
+            }
+            BpSideEffect::PreloadTmem => {
+                self.state.bp.preload_tmem_from_mem1(mem1);
+                sink.on_tmem_preload(&self.state.bp);
+            }
+            BpSideEffect::LoadTlut => {
+                self.state.bp.load_tlut_from_mem1(mem1);
+                sink.on_tlut_load(&self.state.bp);
+            }
+            BpSideEffect::InvalidateTex => {
+                sink.on_tex_invalidate(&self.state.bp);
+            }
+        }
+    }
+}
+
+fn build_efb_copy_request(bp: &BpState) -> Option<EfbCopyRequest> {
+    let tl = bp.regs[reg::EFB_TL as usize];
+    let wh = bp.regs[reg::EFB_WH as usize];
+    let left = (tl & 0x3FF) as u16;
+    let top = ((tl >> 10) & 0x3FF) as u16;
+    if left >= EFB_WIDTH || top >= EFB_HEIGHT {
+        return None;
+    }
+    let raw_w = ((wh & 0x3FF) + 1) as u16;
+    let raw_h = (((wh >> 10) & 0x3FF) + 1) as u16;
+    let width = raw_w.min(EFB_WIDTH - left);
+    let height = raw_h.min(EFB_HEIGHT - top);
+
+    let trig = bp.regs[reg::TRIGGER_EFB_COPY as usize];
+    let clamp_top = (trig & 1) != 0;
+    let clamp_bottom = ((trig >> 1) & 1) != 0;
+    let gamma = match (trig >> 7) & 3 {
+        0 => 1.0,
+        1 => 1.7,
+        _ => 2.2,
+    };
+    let half_scale = ((trig >> 9) & 1) != 0;
+    let scale_invert = ((trig >> 10) & 1) != 0;
+    let clear = ((trig >> 11) & 1) != 0;
+    let copy_to_xfb = ((trig >> 14) & 1) != 0;
+    let intensity_fmt = ((trig >> 15) & 1) != 0;
+    let auto_conv = ((trig >> 16) & 1) != 0;
+
+    let raw_yscale = (bp.regs[reg::COPY_Y_SCALE as usize] & 0x1FF).max(1) as f32;
+    let y_scale = if copy_to_xfb {
+        if scale_invert { 256.0 / raw_yscale } else { raw_yscale / 256.0 }
+    } else {
+        1.0
+    };
+
+    Some(EfbCopyRequest {
+        dest_addr: (bp.regs[reg::EFB_ADDR as usize] << 5) & BP_GC_ADDR_MASK,
+        dest_stride: bp.regs[reg::EFB_STRIDE as usize] << 5,
+        src_left: left,
+        src_top: top,
+        src_width: width,
+        src_height: height,
+        copy_to_xfb,
+        format: EfbCopyFormat::from_copy_reg(trig),
+        clear,
+        half_scale: !copy_to_xfb && half_scale,
+        intensity_yuv: !copy_to_xfb && intensity_fmt && auto_conv,
+        is_depth: bp.pixel_format() == PixelFormat::Z24,
+        y_scale,
+        gamma,
+        clamp_top,
+        clamp_bottom,
+    })
+}

@@ -13,4 +13,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+forge-state.workspace = true
 gc-types.workspace = true
