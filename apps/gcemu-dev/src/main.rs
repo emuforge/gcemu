@@ -3,12 +3,14 @@
 
 mod image;
 
+use std::collections::HashSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use gc_core::{Machine, identify_path};
+use gc_core::{FrameProfile, Machine, identify_path};
+use gc_gx::{BpState, CpState, DrawPacket, EfbCopyRequest, GxEventSink, PeState, XfState};
 use gc_types::{
     CpuMode, DeinterlaceMode, DiscSpeed, DspMode, GpuMode, GxRenderConfig, PadInput, PowerOn,
     TextureFilter, VideoStandard,
@@ -32,6 +34,8 @@ struct CliOptions {
     disc_speed: DiscSpeed,
     render_config: GxRenderConfig,
     cache_dir: Option<PathBuf>,
+    state_path: Option<PathBuf>,
+    profile: bool,
     check_jit: bool,
     dump_frame: Option<PathBuf>,
     trace: bool,
@@ -52,6 +56,8 @@ impl Default for CliOptions {
             disc_speed: DiscSpeed::Console,
             render_config: GxRenderConfig::default(),
             cache_dir: None,
+            state_path: None,
+            profile: false,
             check_jit: false,
             dump_frame: None,
             trace: false,
@@ -78,6 +84,8 @@ fn print_usage() {
          \x20 --deinterlace bob|blend|weave    Interlaced deinterlacing mode (default: bob)\n\
          \x20 --disc-speed console|fast        Optical drive timing (default: console)\n\
          \x20 --cache-dir <dir>                Vulkan vk-pipeline-cache.bin directory\n\
+         \x20 --state <path>                   Load forge-app slot or raw GCEM savestate before stepping\n\
+         \x20 --profile                        Print per-subsystem ms/frame and GX/JIT/DSP profile breakdown\n\
          \x20 --check-jit                      Run interpreter lockstep check against JIT\n\
          \x20 --dump-frame <path>              Write final RGBA framebuffer as .png or .ppm\n\
          \x20 --trace                          Print per-frame CPU/VI/GX/DSP/DI telemetry\n\
@@ -209,6 +217,12 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 let v = args.get(i).ok_or("--cache-dir requires a directory path")?;
                 opts.cache_dir = Some(PathBuf::from(v));
             }
+            "--state" => {
+                i += 1;
+                let v = args.get(i).ok_or("--state requires a savestate file path")?;
+                opts.state_path = Some(PathBuf::from(v));
+            }
+            "--profile" => opts.profile = true,
             "--check-jit" => opts.check_jit = true,
             "--dump-frame" => {
                 i += 1;
@@ -323,6 +337,37 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     };
     let boot_ms = boot_start.elapsed().as_secs_f64() * 1000.0;
 
+    if let Some(state_path) = &opts.state_path {
+        machine
+            .load_state_file(state_path)
+            .map_err(|e| format!("failed to load --state {}: {e}", state_path.display()))?;
+        // Re-apply CLI runtime engine/render overrides after loading the savestate.
+        machine.set_cpu_mode(opts.cpu_mode);
+        machine.set_dsp_mode(opts.dsp_mode);
+        machine.set_disc_speed(opts.disc_speed);
+        machine.set_gx_config(opts.render_config);
+        let _ = machine.refresh_framebuffer();
+        if let Some(ref_m) = &mut ref_machine {
+            ref_m
+                .load_state_file(state_path)
+                .map_err(|e| format!("reference --state load failed: {e}"))?;
+            ref_m.set_dsp_mode(opts.dsp_mode);
+            ref_m.set_disc_speed(opts.disc_speed);
+        }
+        if !opts.json {
+            println!(
+                "Loaded state: {} (frame_count={}, pc=0x{:08X})",
+                state_path.display(),
+                machine.frame_count,
+                machine.cpu.pc
+            );
+        }
+    }
+
+    if opts.profile {
+        machine.set_profiling(true);
+    }
+
     let cpu_label = if machine.using_jit() { "JIT" } else { "Interpreter" };
     let gpu_label = machine.gx.renderer_name();
 
@@ -361,6 +406,9 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let run_start = Instant::now();
     let mut total_audio_samples = 0usize;
     let mut total_cycles = 0u64;
+    let mut total_profile = FrameProfile::default();
+    let jit_before = machine.jit_stats();
+    let wait_before = machine.cpu.wait_stats();
     let mut first_non_black_frame: Option<u32> = None;
     let mut max_non_black_pixels = 0usize;
     let mut state_bytes_len = 0usize;
@@ -375,6 +423,9 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         let res = machine.step_frame(&pads);
         total_audio_samples += res.audio_samples;
         total_cycles += res.cycles;
+        if opts.profile {
+            total_profile.add_assign(machine.last_frame_profile());
+        }
         last_width = res.width;
         last_height = res.height;
         last_sample_rate = res.sample_rate;
@@ -461,6 +512,138 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
                 dump_path.display()
             );
         }
+    }
+
+    if opts.profile && opts.frames > 0 && !opts.json {
+        let nf = f64::from(opts.frames);
+        let to_ms = |ns: u64| (ns as f64) / 1_000_000.0 / nf;
+        let total_ms = to_ms(total_profile.total_ns);
+        let cpu_ms = to_ms(total_profile.cpu_ns);
+        let gx_ms = to_ms(total_profile.gx_fifo_ns);
+        let dsp_ms = to_ms(total_profile.dsp_ns);
+        let di_ms = to_ms(total_profile.di_ns);
+        let vi_ms = to_ms(total_profile.vi_bus_ns);
+        let scan_ms = to_ms(total_profile.scanout_ns);
+        let accounted_ms = cpu_ms + gx_ms + dsp_ms + di_ms + vi_ms + scan_ms;
+        let other_ms = (total_ms - accounted_ms).max(0.0);
+
+        let j_after = machine.jit_stats();
+        let w_after = machine.cpu.wait_stats();
+        let d_blocks = j_after.blocks_compiled.saturating_sub(jit_before.blocks_compiled);
+        let d_entries = j_after.entries.saturating_sub(jit_before.entries);
+        let d_smc = j_after.smc_hits.saturating_sub(jit_before.smc_hits);
+        let d_interp = j_after.interp_steps.saturating_sub(jit_before.interp_steps);
+        let d_wait = (w_after.skips + j_after.wait_skips)
+            .saturating_sub(wait_before.skips + jit_before.wait_skips);
+        let tex_cache_entries = machine.gx.as_vulkan().map_or(0, |vk| vk.tex_cache.len());
+
+        // Step one additional probe frame through a lightweight GxEventSink to count exact
+        // per-frame draws, vertices, EFB copies, texture ops, and unique TEV/BP configs.
+        #[derive(Default)]
+        struct GxProbeSink {
+            draws: u64,
+            verts: u64,
+            efb_to_tex: u64,
+            efb_to_xfb: u64,
+            tlut_loads: u64,
+            tmem_preloads: u64,
+            tex_invalidates: u64,
+            pe_tokens: u64,
+            draw_dones: u64,
+            unique_tev: HashSet<u64>,
+        }
+        impl GxEventSink for GxProbeSink {
+            fn on_draw(
+                &mut self,
+                packet: DrawPacket<'_>,
+                _cp: &CpState,
+                _xf: &XfState,
+                bp: &BpState,
+                _pe: &mut PeState,
+                _mem1: &[u8],
+            ) {
+                self.draws += 1;
+                self.verts += packet.vertices.len() as u64;
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for &r in &[bp.regs[0x00], bp.regs[0x40], bp.regs[0x41], bp.regs[0xF3]] {
+                    h ^= u64::from(r);
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                self.unique_tev.insert(h);
+            }
+            fn on_efb_copy(
+                &mut self,
+                req: &EfbCopyRequest,
+                _bp: &BpState,
+                _pe: &mut PeState,
+                _mem1: &mut [u8],
+            ) {
+                if req.copy_to_xfb {
+                    self.efb_to_xfb += 1;
+                } else {
+                    self.efb_to_tex += 1;
+                }
+            }
+            fn on_tlut_load(&mut self, _bp: &BpState) {
+                self.tlut_loads += 1;
+            }
+            fn on_tmem_preload(&mut self, _bp: &BpState) {
+                self.tmem_preloads += 1;
+            }
+            fn on_tex_invalidate(&mut self, _bp: &BpState) {
+                self.tex_invalidates += 1;
+            }
+            fn on_pe_token(&mut self, _token: u16, _raise_irq: bool) {
+                self.pe_tokens += 1;
+            }
+            fn on_draw_done(&mut self) {
+                self.draw_dones += 1;
+            }
+        }
+        let mut probe = GxProbeSink::default();
+        let _ = machine.step_frame_with_sink(&pads, &mut probe);
+
+        println!(
+            "Profile ({}f avg ms/frame): total={:.3} cpu_jit={:.3} ({:.1}%) gx_fifo={:.3} ({:.1}%) dsp={:.3} ({:.1}%) di={:.3} vi_bus={:.3} scanout={:.3} ({:.1}%) other={:.3}",
+            opts.frames,
+            total_ms,
+            cpu_ms,
+            if total_ms > 0.0 { cpu_ms * 100.0 / total_ms } else { 0.0 },
+            gx_ms,
+            if total_ms > 0.0 { gx_ms * 100.0 / total_ms } else { 0.0 },
+            dsp_ms,
+            if total_ms > 0.0 { dsp_ms * 100.0 / total_ms } else { 0.0 },
+            di_ms,
+            vi_ms,
+            scan_ms,
+            if total_ms > 0.0 { scan_ms * 100.0 / total_ms } else { 0.0 },
+            other_ms,
+        );
+        println!(
+            "Counters (/frame): wgp_bursts={:.1} gx_drains={:.1} dsp_mmio={:.1} jit(new_blks={}, entries/f={:.1}, smc={}, interp/f={:.1}, wait_skips/f={:.1}) vk_tex_cache={}",
+            total_profile.wgp_bursts as f64 / nf,
+            total_profile.gx_fifo_drains as f64 / nf,
+            total_profile.dsp_mmio_ops as f64 / nf,
+            d_blocks,
+            d_entries as f64 / nf,
+            d_smc,
+            d_interp as f64 / nf,
+            d_wait as f64 / nf,
+            tex_cache_entries,
+        );
+        println!(
+            "GX Probe (1f): draws={} verts={} efb_to_tex={} efb_to_xfb={} tlut={} tmem_preload={} tex_inv={} pe_tok={} draw_done={} unique_bp_states={}",
+            probe.draws,
+            probe.verts,
+            probe.efb_to_tex,
+            probe.efb_to_xfb,
+            probe.tlut_loads,
+            probe.tmem_preloads,
+            probe.tex_invalidates,
+            probe.pe_tokens,
+            probe.draw_dones,
+            probe.unique_tev.len(),
+        );
     }
 
     let reports = machine.osreport_lines();

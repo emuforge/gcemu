@@ -21,6 +21,7 @@ pub mod bridge;
 pub mod gx;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use forge_state::{StateIo, Stateful};
 use gc_bus::MemoryCard;
@@ -37,7 +38,7 @@ use gc_types::{
 };
 
 pub use boot::{BootError, BootSummary};
-pub use bridge::{BusState, CoreBus};
+pub use bridge::{BusState, CoreBus, FrameProfile};
 pub use gc_dvd::{DiscFormat, identify_bytes, identify_path};
 #[cfg(unix)]
 pub use gc_gx_vk::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
@@ -112,6 +113,10 @@ pub struct Machine {
     last_field_even: bool,
     /// Total frames completed since power-on or last load/reset.
     pub frame_count: u64,
+    /// When `true`, `step_frame` records per-subsystem wall-clock timings into `last_profile`.
+    profiling: bool,
+    /// Wall-clock breakdown from the most recent `step_frame` (non-savestate).
+    last_profile: FrameProfile,
 }
 
 impl Machine {
@@ -157,6 +162,8 @@ impl Machine {
             audio_samples: Vec::with_capacity(2048),
             last_field_even: false,
             frame_count: 0,
+            profiling: false,
+            last_profile: FrameProfile::default(),
         };
         let now = machine.cpu.cycles;
         machine.with_bridge(|b| {
@@ -181,6 +188,7 @@ impl Machine {
             pe_token_ready_at: &mut self.pe_token_ready_at,
             pe_finish_ready_at: &mut self.pe_finish_ready_at,
             wgp_reset_requested: false,
+            profile: None,
             field_ready: false,
             last_field_even: self.last_field_even,
         };
@@ -278,6 +286,17 @@ impl Machine {
     /// Configures optical drive timing (`DiscSpeed::Console` or `DiscSpeed::Fast`).
     pub fn set_disc_speed(&mut self, speed: DiscSpeed) {
         self.di.speed = speed;
+    }
+
+    /// Enables or disables per-frame wall-clock profiling (zero overhead when off).
+    pub const fn set_profiling(&mut self, enabled: bool) {
+        self.profiling = enabled;
+    }
+
+    /// Returns the wall-clock micro-profile recorded on the most recent `step_frame`.
+    #[must_use]
+    pub const fn last_frame_profile(&self) -> FrameProfile {
+        self.last_profile
     }
 
     /// Updates GX renderer settings live (scale, anisotropy, filter, FXAA, deinterlace).
@@ -619,6 +638,7 @@ impl Machine {
                     pe_token_ready_at: &mut self.pe_token_ready_at,
                     pe_finish_ready_at: &mut self.pe_finish_ready_at,
                     wgp_reset_requested: false,
+                    profile: None,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -640,6 +660,7 @@ impl Machine {
                     pe_token_ready_at: &mut self.pe_token_ready_at,
                     pe_finish_ready_at: &mut self.pe_finish_ready_at,
                     wgp_reset_requested: false,
+                    profile: None,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -662,6 +683,7 @@ impl Machine {
                     pe_token_ready_at: &mut self.pe_token_ready_at,
                     pe_finish_ready_at: &mut self.pe_finish_ready_at,
                     wgp_reset_requested: false,
+                    profile: None,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -702,6 +724,10 @@ impl Machine {
         self.bus.pads = *pads;
         let _ = self.bus.take_field_ready();
 
+        let prof_on = self.profiling;
+        let frame_t0 = if prof_on { Some(Instant::now()) } else { None };
+        let mut frame_prof = FrameProfile::default();
+
         let use_jit = self.using_jit();
         let start_cycles = self.cpu.cycles;
         let nominal_frame = self.video.gekko_cycles_per_frame();
@@ -721,6 +747,7 @@ impl Machine {
                 pe_token_ready_at: &mut self.pe_token_ready_at,
                 pe_finish_ready_at: &mut self.pe_finish_ready_at,
                 wgp_reset_requested: false,
+                profile: if prof_on { Some(&mut frame_prof) } else { None },
                 field_ready: false,
                 last_field_even: self.last_field_even,
             };
@@ -729,10 +756,24 @@ impl Machine {
             while self.cpu.cycles < hard_limit {
                 let next_evt = bridge.next_event().min(hard_limit);
                 let slice_end = next_evt.max(self.cpu.cycles.saturating_add(1));
+                let cpu_t0 = if prof_on { Some(Instant::now()) } else { None };
+                let (pre_gx, pre_dsp) = if let Some(p) = bridge.profile.as_deref() {
+                    (p.gx_fifo_ns, p.dsp_ns)
+                } else {
+                    (0, 0)
+                };
                 if use_jit {
                     let _ = self.jit.run_slice(&mut self.cpu, &mut bridge, slice_end);
                 } else {
                     let _ = self.cpu.run_slice(&mut bridge, slice_end);
+                }
+                if let (Some(t0), Some(p)) = (cpu_t0, bridge.profile.as_deref_mut()) {
+                    let wall = t0.elapsed().as_nanos() as u64;
+                    let nested = p
+                        .gx_fifo_ns
+                        .saturating_sub(pre_gx)
+                        .saturating_add(p.dsp_ns.saturating_sub(pre_dsp));
+                    p.cpu_ns = p.cpu_ns.saturating_add(wall.saturating_sub(nested));
                 }
                 if bridge.wgp_reset_requested {
                     bridge.wgp_reset_requested = false;
@@ -764,6 +805,7 @@ impl Machine {
         //   read out the upscaled / post-processed GPU RGBA framebuffer directly.
         // - Otherwise scan out the VI XFB from MEM1 (which Vulkan's `on_efb_copy` also
         //   mirrors at 1x, giving exact 1x parity and supporting CPU-written XFBs).
+        let scan_t0 = if prof_on { Some(Instant::now()) } else { None };
         let cfg = self.gx.config();
         let (w, h) = if self.gx.is_vulkan()
             && self.bus.vi.xfb_top != 0
@@ -778,6 +820,13 @@ impl Machine {
                 &mut self.framebuffer_rgba,
             )
         };
+        if let Some(t0) = scan_t0 {
+            frame_prof.scanout_ns = t0.elapsed().as_nanos() as u64;
+        }
+        if let Some(t0) = frame_t0 {
+            frame_prof.total_ns = t0.elapsed().as_nanos() as u64;
+            self.last_profile = frame_prof;
+        }
         self.fb_width = w;
         self.fb_height = h;
 
@@ -878,6 +927,25 @@ impl Machine {
         let mut io = StateIo::load(bytes);
         self.state(&mut io);
         if let Some(err) = io.failed() { Err(err.to_string()) } else { Ok(()) }
+    }
+
+    /// Loads either a `forge-app` packed slot `.state` file (`forge_state::pack`)
+    /// or a raw [`Self::save_state_bytes`] blob from `path` (strictly read-only).
+    ///
+    /// # Errors
+    /// Returns an error string if the file cannot be read, unpacked, or loaded.
+    pub fn load_state_file(&mut self, path: &Path) -> Result<(), String> {
+        let raw = std::fs::read(path)
+            .map_err(|e| format!("failed to read savestate {}: {e}", path.display()))?;
+        let payload = if raw.starts_with(&Self::STATE_TAG) {
+            raw
+        } else {
+            let game_id = self.identity.as_ref().map_or("", |id| id.id.as_str());
+            forge_state::unpack(&raw, "gcemu", game_id)
+                .map(<[u8]>::to_vec)
+                .map_err(|e| format!("failed to unpack slot savestate {}: {e}", path.display()))?
+        };
+        self.load_state_bytes(payload)
     }
 }
 
@@ -1051,6 +1119,7 @@ mod tests {
                 pe_token_ready_at: &mut machine.pe_token_ready_at,
                 pe_finish_ready_at: &mut machine.pe_finish_ready_at,
                 wgp_reset_requested: false,
+                profile: None,
                 field_ready: false,
                 last_field_even: false,
             };
@@ -1145,6 +1214,7 @@ mod tests {
                 pe_token_ready_at: &mut machine.pe_token_ready_at,
                 pe_finish_ready_at: &mut machine.pe_finish_ready_at,
                 wgp_reset_requested: false,
+                profile: None,
                 field_ready: false,
                 last_field_even: false,
             },

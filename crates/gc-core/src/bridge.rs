@@ -1,6 +1,8 @@
 //! Monomorphized [`gc_types::Bus`] bridge connecting the Gekko CPU to all
 //! Flipper hardware subsystems with zero dynamic dispatch on hot paths.
 
+use std::time::Instant;
+
 use forge_state::{StateIo, Stateful};
 use gc_bus::{
     AudioInterface, EventKind, EventScheduler, ExiDevice, ExpansionInterface, MemoryBacking,
@@ -153,6 +155,48 @@ impl ExiDevice for IplExiAdapter<'_> {
     }
 }
 
+/// Per-frame wall-clock micro-profile collected when `Machine::set_profiling(true)`
+/// is enabled (zero overhead when disabled).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameProfile {
+    /// Total wall-clock nanoseconds spent inside `Machine::step_frame`.
+    pub total_ns: u64,
+    /// Nanoseconds spent executing Gekko CPU/JIT instructions (excluding nested MMIO/GX).
+    pub cpu_ns: u64,
+    /// Nanoseconds spent draining GX GP FIFO (frontend + Vulkan/Software + EFB copies).
+    pub gx_fifo_ns: u64,
+    /// Nanoseconds spent in DSP LLE/HLE catch-up and DSP/AI MMIO.
+    pub dsp_ns: u64,
+    /// Nanoseconds spent in DI catch-up and DI MMIO.
+    pub di_ns: u64,
+    /// Nanoseconds spent in VI/SI/EXI/scheduler catch-up.
+    pub vi_bus_ns: u64,
+    /// Nanoseconds spent in end-of-frame RGBA readout / XFB scanout.
+    pub scanout_ns: u64,
+    /// Number of 32-byte Write Gather Pipe bursts received this frame.
+    pub wgp_bursts: u64,
+    /// Number of GX FIFO drains triggered this frame.
+    pub gx_fifo_drains: u64,
+    /// Number of DSP MMIO reads/writes serviced this frame.
+    pub dsp_mmio_ops: u64,
+}
+
+impl FrameProfile {
+    /// Accumulates `other` into `self`.
+    pub fn add_assign(&mut self, other: Self) {
+        self.total_ns = self.total_ns.saturating_add(other.total_ns);
+        self.cpu_ns = self.cpu_ns.saturating_add(other.cpu_ns);
+        self.gx_fifo_ns = self.gx_fifo_ns.saturating_add(other.gx_fifo_ns);
+        self.dsp_ns = self.dsp_ns.saturating_add(other.dsp_ns);
+        self.di_ns = self.di_ns.saturating_add(other.di_ns);
+        self.vi_bus_ns = self.vi_bus_ns.saturating_add(other.vi_bus_ns);
+        self.scanout_ns = self.scanout_ns.saturating_add(other.scanout_ns);
+        self.wgp_bursts = self.wgp_bursts.saturating_add(other.wgp_bursts);
+        self.gx_fifo_drains = self.gx_fifo_drains.saturating_add(other.gx_fifo_drains);
+        self.dsp_mmio_ops = self.dsp_mmio_ops.saturating_add(other.dsp_mmio_ops);
+    }
+}
+
 /// Minimum Gekko cycle delay before asserting `PE_TOKEN` / `PE_FINISH` onto PI
 /// (matching Dolphin `PixelEngine.cpp` single-core minimum delay so `GXSetDrawDone`
 /// / `GXSetDrawSync` can arm software wait flags after the WGP flush).
@@ -185,6 +229,8 @@ pub struct CoreBus<'a, 's> {
     pub pe_finish_ready_at: &'a mut Cycle,
     /// Set to `true` when `PI_FIFO_RESET` (`GXAbortFrame`) requests `Gekko::wgp_reset`.
     pub wgp_reset_requested: bool,
+    /// Optional per-frame wall-clock profiler (disabled on hot paths when `None`).
+    pub profile: Option<&'a mut FrameProfile>,
     /// True once VI completes a video field during the current step.
     pub field_ready: bool,
     /// Parity of the most recently completed VI field (`true` = even/bottom).
@@ -343,6 +389,7 @@ impl CoreBus<'_, '_> {
             self.sync_gx_irqs(now);
             return;
         }
+        let t0 = self.profile.as_ref().map(|_| Instant::now());
         let had_token_irq = self.gx.gx_state().pe.token_irq;
         let had_finish_irq = self.gx.gx_state().pe.finish_irq;
         if let Some(sink) = &mut self.gx_sink {
@@ -352,10 +399,15 @@ impl CoreBus<'_, '_> {
             self.gx.process_gp_fifo(&mut self.bus.mem.mem1);
         }
         self.note_new_pe_irqs(had_token_irq, had_finish_irq, now);
+        if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+            prof.gx_fifo_ns = prof.gx_fifo_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            prof.gx_fifo_drains = prof.gx_fifo_drains.saturating_add(1);
+        }
     }
 
     /// Feeds raw FIFO bytes directly into the GX frontend and active sink.
     fn submit_direct_fifo(&mut self, bytes: &[u8], now: Cycle) {
+        let t0 = self.profile.as_ref().map(|_| Instant::now());
         let had_token_irq = self.gx.gx_state().pe.token_irq;
         let had_finish_irq = self.gx.gx_state().pe.finish_irq;
         if let Some(sink) = &mut self.gx_sink {
@@ -365,6 +417,10 @@ impl CoreBus<'_, '_> {
             self.gx.submit_fifo_with_mem(bytes, &mut self.bus.mem.mem1);
         }
         self.note_new_pe_irqs(had_token_irq, had_finish_irq, now);
+        if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+            prof.gx_fifo_ns = prof.gx_fifo_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+            prof.gx_fifo_drains = prof.gx_fifo_drains.saturating_add(1);
+        }
     }
 
     #[inline]
@@ -412,6 +468,7 @@ impl CoreBus<'_, '_> {
         while let Some((kind, at)) = self.bus.scheduler.pop_due(to) {
             match kind {
                 EventKind::ViHalfLine => {
+                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                     let ev = self.bus.vi.catch_up_events(at);
                     for _ in 0..ev.si_polls {
                         self.bus.si.poll_devices(&self.bus.pads);
@@ -421,11 +478,16 @@ impl CoreBus<'_, '_> {
                         self.last_field_even = ev.finished_even_field;
                     }
                     self.bus.scheduler.schedule_at(EventKind::ViHalfLine, self.bus.vi.next_event());
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+                        prof.vi_bus_ns =
+                            prof.vi_bus_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 EventKind::ExiMemcardACmd
                 | EventKind::ExiMemcardADma
                 | EventKind::ExiMemcardBCmd
                 | EventKind::ExiMemcardBDma => {
+                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                     self.bus.exi.catch_up(at);
                     self.bus.scheduler.schedule_at(
                         EventKind::ExiMemcardACmd,
@@ -443,13 +505,25 @@ impl CoreBus<'_, '_> {
                         EventKind::ExiMemcardBDma,
                         self.bus.exi.memcards[1].dma_done_at,
                     );
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+                        prof.vi_bus_ns =
+                            prof.vi_bus_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 EventKind::External => {
+                    let t_di = self.profile.as_ref().map(|_| Instant::now());
                     self.di.set_dtk_sample_rate(self.dsp.ai.ais_sample_rate());
                     let drive = self.disc.as_mut().and_then(DiscImage::as_drive_mut);
                     let di_res = self.di.catch_up_with_dma(at, &mut self.bus.mem, drive);
                     self.apply_di_catch_up(di_res);
+                    if let (Some(t0), Some(prof)) = (t_di, self.profile.as_deref_mut()) {
+                        prof.di_ns = prof.di_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
+                    let t_dsp = self.profile.as_ref().map(|_| Instant::now());
                     self.dsp.catch_up(at, &mut self.bus.mem);
+                    if let (Some(t0), Some(prof)) = (t_dsp, self.profile.as_deref_mut()) {
+                        prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                     self.refresh_external_deadline(at);
                 }
                 EventKind::AiStream | EventKind::SiTransfer => {}
@@ -479,6 +553,7 @@ impl CoreBus<'_, '_> {
             PI_BASE => self.bus.pi.read16(phys - PI_BASE),
             MI_BASE => self.bus.mi.read16(phys - MI_BASE),
             DSP_BASE => {
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 // Step LLE/HLE DSP up to `now` on mailbox/control reads so CPU
                 // polling loops immediately observe DSP replies without stalling.
                 if now > self.dsp.at {
@@ -489,6 +564,10 @@ impl CoreBus<'_, '_> {
                 let val = self.dsp.read_mmio16((phys - DSP_BASE) as u16, now);
                 self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
                 self.refresh_external_deadline(now);
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+                    prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    prof.dsp_mmio_ops = prof.dsp_mmio_ops.saturating_add(1);
+                }
                 val
             }
             SI_BASE => {
@@ -630,6 +709,7 @@ impl CoreBus<'_, '_> {
                 self.bus.pi.set_irq(PiIrq::MI, self.bus.mi.irq_pending());
             }
             DSP_BASE => {
+                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 let off = (phys - DSP_BASE) as u16;
                 let pre_mm_addr = self.dsp.aram_dma.mm_addr & 0x01FF_FFFF;
                 let is_aram_to_mram_start = (off & 0x0FFF) == gc_dsp::AR_DMA_CNT_L
@@ -647,6 +727,10 @@ impl CoreBus<'_, '_> {
                 self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
                 self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
                 self.refresh_external_deadline(now);
+                if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+                    prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    prof.dsp_mmio_ops = prof.dsp_mmio_ops.saturating_add(1);
+                }
             }
             SI_BASE => {
                 self.bus.si.write16_with_pads(phys - SI_BASE, value, &self.bus.pads);
@@ -891,6 +975,9 @@ impl Bus for CoreBus<'_, '_> {
 
     #[inline]
     fn write_gather_pipe(&mut self, burst: &[u8; 32], now: Cycle) {
+        if let Some(prof) = self.profile.as_deref_mut() {
+            prof.wgp_bursts = prof.wgp_bursts.saturating_add(1);
+        }
         if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 {
             self.submit_direct_fifo(burst, now);
             return;
