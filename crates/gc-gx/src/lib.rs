@@ -1342,4 +1342,116 @@ mod tests {
         frontend.submit_fifo_to(&fifo, &mut mem1, &mut sw);
         assert_eq!(frontend.state.pe.get_color_rgba(2, 2, PixelFormat::Rgb8Z24), [255, 0, 0, 255]);
     }
+
+    #[test]
+    fn decode_vertices_raw_and_on_draw_raw_sink_path() {
+        struct RawSpySink {
+            raw_calls: usize,
+            cpu_calls: usize,
+            last_prim: Option<Primitive>,
+            last_raw: Vec<cp::RawGpuVertex>,
+        }
+        impl GxEventSink for RawSpySink {
+            fn needs_cpu_xf_transform(&self) -> bool {
+                false
+            }
+            fn on_draw(
+                &mut self,
+                _packet: DrawPacket<'_>,
+                _cp: &CpState,
+                _xf: &XfState,
+                _bp: &BpState,
+                _pe: &mut PeState,
+                _mem1: &[u8],
+            ) {
+                self.cpu_calls += 1;
+            }
+            fn on_efb_copy(
+                &mut self,
+                _req: &EfbCopyRequest,
+                _bp: &BpState,
+                _pe: &mut PeState,
+                _mem1: &mut [u8],
+            ) {
+            }
+            fn on_draw_raw(
+                &mut self,
+                primitive: Primitive,
+                vat: u8,
+                num_verts: usize,
+                vtx_bytes: &[u8],
+                cp: &CpState,
+                _xf: &XfState,
+                _bp: &BpState,
+                _pe: &mut PeState,
+                mem1: &[u8],
+            ) {
+                self.raw_calls += 1;
+                self.last_prim = Some(primitive);
+                self.last_raw.clear();
+                cp.decode_vertices_raw(vtx_bytes, num_verts, vat, 42, mem1, &mut self.last_raw);
+            }
+        }
+
+        let mut frontend = GxFrontend::default();
+        let mut mem1 = vec![0u8; 0x10000];
+
+        // Program CP: PosMatIdx + Pos Direct XYZ F32 + Normal Direct F32 + Color0 Direct RGBA8 + Tex0 Direct ST F32
+        let mut fifo = Vec::new();
+        push_cp(&mut fifo, 0x50, 1 | (1 << 9) | (1 << 11) | (1 << 13));
+        push_cp(&mut fifo, 0x60, 1);
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (4 << 10) | (5 << 14) | (1 << 21) | (4 << 22));
+
+        // Build a 3-vertex triangle inside a 32-byte aligned display list at 0x2000 as well.
+        let mut draw_cmd = Vec::new();
+        draw_cmd.push(0x90); // GX_DRAW_TRIANGLES, VAT 0
+        draw_cmd.extend_from_slice(&3u16.to_be_bytes());
+        let verts = [
+            (3u8, [-0.5f32, -0.5, -1.0], [0.0f32, 0.0, 1.0], [255u8, 128, 64, 255], [0.25f32, 0.5]),
+            (6u8, [0.5f32, -0.5, -1.0], [0.0f32, 1.0, 0.0], [10u8, 20, 30, 200], [0.75f32, 0.5]),
+            (9u8, [0.0f32, 0.5, -1.0], [1.0f32, 0.0, 0.0], [0u8, 255, 0, 255], [0.5f32, 0.0]),
+        ];
+        for (mtx, pos, nrm, col, uv) in verts {
+            draw_cmd.push(mtx);
+            for f in pos {
+                draw_cmd.extend_from_slice(&f.to_be_bytes());
+            }
+            for f in nrm {
+                draw_cmd.extend_from_slice(&f.to_be_bytes());
+            }
+            draw_cmd.extend_from_slice(&col);
+            for f in uv {
+                draw_cmd.extend_from_slice(&f.to_be_bytes());
+            }
+        }
+        let dl_len = (draw_cmd.len() + 31) & !31;
+        mem1[0x2000..0x2000 + draw_cmd.len()].copy_from_slice(&draw_cmd);
+
+        // Submit one direct draw + one CALL_DL draw.
+        fifo.extend_from_slice(&draw_cmd);
+        fifo.push(opcode::CALL_DL);
+        fifo.extend_from_slice(&0x0000_2000u32.to_be_bytes());
+        fifo.extend_from_slice(&(dl_len as u32).to_be_bytes());
+
+        let mut spy =
+            RawSpySink { raw_calls: 0, cpu_calls: 0, last_prim: None, last_raw: Vec::new() };
+        frontend.submit_fifo_to(&fifo, &mut mem1, &mut spy);
+
+        assert_eq!(spy.cpu_calls, 0);
+        assert_eq!(spy.raw_calls, 2);
+        assert_eq!(spy.last_prim, Some(Primitive::Triangles));
+        assert_eq!(spy.last_raw.len(), 3);
+
+        // Compare RawGpuVertex output against InputVertex decoding.
+        let mut ref_verts = Vec::new();
+        frontend.state.cp.decode_vertices_into(&draw_cmd[3..], 3, 0, &mem1, &mut ref_verts);
+        for (raw, iv) in spy.last_raw.iter().zip(ref_verts.iter()) {
+            assert_eq!(raw.pos, iv.position);
+            assert_eq!(raw.nrm0, iv.normal[0]);
+            assert_eq!(raw.color0, u32::from_le_bytes(iv.color[0]));
+            assert_eq!(raw.mtx_a & 0x3F, u32::from(iv.pos_mtx));
+            assert_eq!([raw.uv_pairs[0][0], raw.uv_pairs[0][1]], iv.tex_coords[0]);
+            assert_eq!(raw.xf_meta[0], 42);
+        }
+    }
 }

@@ -16,10 +16,18 @@ self-contained SPIR-V 1.3 (`0x0001_0300`, Vulkan 1.1 baseline) binary module bui
 structural validator. `shaders.rs` generates six shader families, all verified against Khronos
 `spirv-val --target-env vulkan1.1`:
 
-1. **Uber-Vertex (`build_uber_vertex_spirv`):** Reads `GpuVertex` attributes from a storage buffer
-   (`set = 0, binding = 0`) using `gl_VertexIndex` (supporting indexed drawing via
-   `vkCmdDrawIndexed`), maps Flipper clip space (`-w <= z <= 0`, inverted Y when `viewport.ht < 0`)
-   into Vulkan NDC (`0 <= z <= w`), and forwards two color channels and eight texture coordinates.
+1. **Flipper GPU-XF Vertex Shader (`build_uber_vertex_spirv`):** Reads compact 144-byte
+   `RawGpuVertex` records (`set = 0, binding = 0`) decoded directly from the GP FIFO by
+   `CpState::decode_vertices_raw` (bypassing CPU `XfState::transform_vertex` and `InputVertex`
+   staging completely) and a unified NaN-proof `uvec4[]` `XfPool` SSBO (`set = 0, binding = 3`)
+   addressed per-vertex via `xf_meta[0]`. Executes the full Flipper Transform Unit on the GPU:
+   modelview matrix skinning (`PosMatIdx`), perspective/orthographic projection into Vulkan NDC
+   (`0 <= z <= w`, inverted Y when `viewport.ht < 0`), line and point-sprite quad corner expansion,
+   conditional normal and NTB transformation, 2-channel 8-light Flipper hardware lighting (all
+   diffuse and attenuation modes + exact Flipper `(mat * (l + (l >> 7))) >> 8` integer modulation),
+   and 8-stage texture coordinate generation (Regular ST/STQ, Dual-Tex post-matrix with identity
+   skipping, Emboss bump mapping, Color0/Color1, `q == 0` handling, and BP `SU_SSIZE`/`SU_TSIZE`
+   scaling).
 2. **Uber-Fragment (`build_uber_fragment_spirv`):** Precompiled at context creation so frame 1
    never stalls on shader compilation. Evaluates up to 4 indirect texturing stages (`BPMEM_IREF`,
    `RAS1_SS0`/`RAS1_SS1`, `IND_MTX 0..2`, `IND_CMD 0..15`, wrapping, and `BUMP_ALPHA` channels
@@ -62,9 +70,14 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   batched texture uploads (copied via per-slot persistently mapped `tex_staging` ring directly on
   the active command buffer with in-place `Image2D` reuse and 2-slot deferred destruction, zero
   `vkDeviceWaitIdle` or per-texture fence waits), and inline GPU EFB-to-Texture ops.
-- **Consecutive Draw-Call Coalescing & Indexed Drawing (`lib.rs`):** A fast state snapshot
-  (`LastDrawState`) merges contiguous display-list strips/quads with identical BP/XF/texture state
-  into single `vkCmdDrawIndexed` calls without rebuilding `TevUniforms` or querying `TextureCache`.
+- **Incremental `XfPool` Arena and Cross-XF Draw Coalescing (`lib.rs`, `worker.rs`):**
+  `XfUniformCache` tracks dirty XF sub-blocks (`pos_matrices`, `normal_matrices`, `post_matrices`,
+  `lights`) via `XfState` generation counters and appends only changed sub-blocks plus an 18-word
+  header into a per-frame `uvec4[]` `XfPool` SSBO (`binding = 3`). Because each `RawGpuVertex`
+  carries its own `xf_hdr_offset` in `xf_meta[0]`, `LastDrawState` compares only O(1) BP/viewport/
+  texture/topology generations, merging consecutive display-list draws even across XF matrix,
+  light, and material register changes into single `vkCmdDrawIndexed` calls without rebuilding
+  `TevUniforms` or querying `TextureCache`.
 - **XFB Snapshot Preservation & Async Pipelining:** `record_postprocess_copy` snapshots the
   post-processed XFB output into `xfb_snapshot_buf` before any `post_clear` clears `efb_color`,
   ensuring `PresentShared` and `PresentDmabuf` always display the complete frame (including 2D

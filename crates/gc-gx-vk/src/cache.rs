@@ -175,6 +175,8 @@ pub struct CachedTextureEntry {
     pub generation: u64,
     /// Cache epoch on which `content_hash` was last verified against MEM1/TMEM.
     pub validated_epoch: u64,
+    /// Paletted cache epoch on which TLUT bytes were last verified.
+    pub validated_pal_epoch: u64,
     /// Decoded linear RGBA8888 pixels (`width * height * 4`).
     pub rgba: Vec<u8>,
 }
@@ -205,6 +207,7 @@ pub struct TextureCache {
     efb_copies: HashMap<u32, EfbTexRecord>,
     next_generation: u64,
     epoch: u64,
+    paletted_epoch: u64,
     hits: u64,
     misses: u64,
 }
@@ -224,6 +227,7 @@ impl TextureCache {
             efb_copies: HashMap::new(),
             next_generation: 0,
             epoch: 1,
+            paletted_epoch: 1,
             hits: 0,
             misses: 0,
         }
@@ -253,10 +257,10 @@ impl TextureCache {
         self.misses
     }
 
-    /// Current validation epoch (used for O(1) draw-state cache invalidation).
+    /// Current combined validation epoch tag (used for O(1) draw-state cache invalidation).
     #[must_use]
     pub const fn epoch(&self) -> u64 {
-        self.epoch
+        self.epoch ^ self.paletted_epoch.rotate_left(32)
     }
 
     /// Advances the validation epoch (O(1)) without evicting cached entries.
@@ -268,11 +272,19 @@ impl TextureCache {
         self.epoch = self.epoch.wrapping_add(1).max(1);
     }
 
+    /// Advances only the paletted TLUT validation epoch (O(1)) on `GXLoadTlut`
+    /// so non-paletted textures remain O(1)-valid with zero re-hashing while
+    /// paletted (`C4`/`C8`/`C14X2`) textures re-verify their TLUT hash on next bind.
+    pub fn bump_paletted_epoch(&mut self) {
+        self.paletted_epoch = self.paletted_epoch.wrapping_add(1).max(1);
+    }
+
     /// Invalidates all entries (e.g. on console reset or savestate load).
     pub fn invalidate_all(&mut self) {
         self.entries.clear();
         self.efb_copies.clear();
         self.bump_epoch();
+        self.bump_paletted_epoch();
     }
 
     /// Invalidates only paletted (`C4`/`C8`/`C14X2`) entries on `GXLoadTlut`,
@@ -380,14 +392,17 @@ impl TextureCache {
             manual_tmem: manual,
             is_efb_copy: false,
         };
+        let is_paletted =
+            matches!(fmt, TextureFormat::C4 | TextureFormat::C8 | TextureFormat::C14X2);
         if let Some(existing) = self.entries.get(&key)
             && existing.validated_epoch == self.epoch
+            && (!is_paletted || existing.validated_pal_epoch == self.paletted_epoch)
         {
             self.hits += 1;
             return Some(ResolvedTexture::Decoded(self.entries.get(&key)?, false));
         }
 
-        let (entry, updated) = self.resolve_unit(bp, mem1, unit_idx)?;
+        let (entry, updated) = self.resolve_unit_with_key(bp, mem1, unit, fmt, key)?;
         Some(ResolvedTexture::Decoded(entry, updated))
     }
 
@@ -403,26 +418,39 @@ impl TextureCache {
     ) -> Option<(&CachedTextureEntry, bool)> {
         let unit = &bp.tex_units[unit_idx & 7];
         let fmt = TextureFormat::from_raw(unit.format_raw())?;
-        let width = unit.width() as usize;
-        let height = unit.height() as usize;
         let manual = unit.cache_manually_managed();
         let addr = if manual { unit.tmem_even_addr() as u32 } else { unit.image_base_addr() };
         let odd_addr =
             if manual && fmt == TextureFormat::Rgba8 { unit.tmem_odd_addr() as u32 } else { 0 };
-        let tlut_off = unit.tlut_tmem_addr() as u32;
-        let tlut_fmt_raw = unit.tlut_format_raw();
-
         let key = TextureKey {
             addr,
             odd_addr,
-            width: width as u16,
-            height: height as u16,
+            width: unit.width() as u16,
+            height: unit.height() as u16,
             format_raw: unit.format_raw(),
-            tlut_offset: tlut_off,
-            tlut_format_raw: tlut_fmt_raw,
+            tlut_offset: unit.tlut_tmem_addr() as u32,
+            tlut_format_raw: unit.tlut_format_raw(),
             manual_tmem: manual,
             is_efb_copy: false,
         };
+        self.resolve_unit_with_key(bp, mem1, unit, fmt, key)
+    }
+
+    fn resolve_unit_with_key(
+        &mut self,
+        bp: &BpState,
+        mem1: &[u8],
+        _unit: &gc_gx::bp::TexUnit,
+        fmt: TextureFormat,
+        key: TextureKey,
+    ) -> Option<(&CachedTextureEntry, bool)> {
+        let width = usize::from(key.width);
+        let height = usize::from(key.height);
+        let manual = key.manual_tmem;
+        let addr = key.addr;
+        let odd_addr = key.odd_addr;
+        let tlut_off = key.tlut_offset;
+        let tlut_fmt_raw = key.tlut_format_raw;
 
         let byte_len = fmt.mip_byte_size(width, height);
         let is_split_rgba8 = manual && fmt == TextureFormat::Rgba8;
@@ -465,6 +493,7 @@ impl TextureCache {
             && existing.content_hash == hash
         {
             existing.validated_epoch = self.epoch;
+            existing.validated_pal_epoch = self.paletted_epoch;
             self.hits += 1;
             return Some((self.entries.get(&key)?, false));
         }
@@ -501,6 +530,7 @@ impl TextureCache {
                 byte_len: byte_len as u32,
                 generation,
                 validated_epoch: self.epoch,
+                validated_pal_epoch: self.paletted_epoch,
                 rgba,
             },
         );
@@ -559,18 +589,42 @@ fn fast_hash64(bytes: &[u8]) -> u64 {
 
 #[inline]
 fn fast_hash64_extend(mut h: u64, bytes: &[u8]) -> u64 {
-    const MUL: u64 = 0x517C_C1B7_2722_0A95;
-    let (chunks, rem) = bytes.as_chunks::<8>();
+    const MUL0: u64 = 0x517C_C1B7_2722_0A95;
+    const MUL1: u64 = 0x9E37_79B1_85EB_CA87;
+    const MUL2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const MUL3: u64 = 0x1656_67B1_9E37_79F9;
+
+    // 4-way parallel 32-byte stride for high ILP on modern x86-64/ARM64 pipelines.
+    let (blocks, tail32) = bytes.as_chunks::<32>();
+    if !blocks.is_empty() {
+        let mut h0 = h;
+        let mut h1 = h ^ MUL1;
+        let mut h2 = h ^ MUL2;
+        let mut h3 = h ^ MUL3;
+        for b in blocks {
+            let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+            let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+            let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+            h0 = (h0.rotate_left(5) ^ w0).wrapping_mul(MUL0);
+            h1 = (h1.rotate_left(7) ^ w1).wrapping_mul(MUL1);
+            h2 = (h2.rotate_left(11) ^ w2).wrapping_mul(MUL2);
+            h3 = (h3.rotate_left(13) ^ w3).wrapping_mul(MUL3);
+        }
+        h = (h0 ^ h1.rotate_left(17)).wrapping_mul(MUL0).wrapping_add(h2 ^ h3.rotate_left(29));
+    }
+
+    let (chunks, rem) = tail32.as_chunks::<8>();
     for &c in chunks {
         let word = u64::from_le_bytes(c);
-        h = (h.rotate_left(5) ^ word).wrapping_mul(MUL);
+        h = (h.rotate_left(5) ^ word).wrapping_mul(MUL0);
     }
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
             tail |= u64::from(b) << (i * 8);
         }
-        h = (h.rotate_left(5) ^ tail).wrapping_mul(MUL);
+        h = (h.rotate_left(5) ^ tail).wrapping_mul(MUL0);
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);

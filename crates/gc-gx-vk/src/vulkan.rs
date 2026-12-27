@@ -1028,7 +1028,7 @@ impl VkContext {
         let sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: max_sets,
+                descriptor_count: max_sets * 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
@@ -1502,6 +1502,11 @@ fn create_gfx_layouts(
             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(8)
             .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(3)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX),
     ];
     let ds_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     // SAFETY: `device` is valid.

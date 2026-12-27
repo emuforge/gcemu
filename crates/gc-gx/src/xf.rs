@@ -283,6 +283,20 @@ pub struct XfState {
 
     /// Derived pre-decoded lighting and texgen fast-path cache (not serialized).
     cache: XfCompiledCache,
+    /// Monotonic generation counter incremented on every XF state mutation (not serialized).
+    pub generation: u64,
+    /// Monotonic generation counter for `pos_matrices` (`0x0000..0x0100`, not serialized).
+    pub pos_mtx_gen: u64,
+    /// Monotonic generation counter for `normal_matrices` (`0x0400..0x0460`, not serialized).
+    pub norm_mtx_gen: u64,
+    /// Monotonic generation counter for `post_matrices` (`0x0500..0x0600`, not serialized).
+    pub post_mtx_gen: u64,
+    /// Monotonic generation counter for `lights` (`0x0600..0x0680`, not serialized).
+    pub lights_gen: u64,
+    /// Monotonic generation counter for scalar XF registers (`0x1000+`, not serialized).
+    pub regs_gen: u64,
+    /// Monotonic generation counter for viewport registers (`0x101A..=0x101F`, not serialized).
+    pub viewport_gen: u64,
 }
 
 impl PartialEq for XfState {
@@ -332,6 +346,13 @@ impl Default for XfState {
             tex_mtx_info: [0; 8],
             post_mtx_info: [0; 8],
             cache: XfCompiledCache::default(),
+            generation: 1,
+            pos_mtx_gen: 1,
+            norm_mtx_gen: 1,
+            post_mtx_gen: 1,
+            lights_gen: 1,
+            regs_gen: 1,
+            viewport_gen: 1,
         };
         // Initialize slot 0 matrices to identity so direct-clip-space draws work cleanly.
         s.pos_matrices[0] = 1.0;
@@ -371,6 +392,7 @@ impl Stateful for XfState {
         self.post_mtx_info.state(io);
         if io.loading() {
             self.rebuild_cache();
+            self.bump_all_gens();
         }
     }
 }
@@ -427,7 +449,57 @@ impl OutputVertex {
 impl XfState {
     /// Resets XF state to power-on defaults.
     pub fn reset(&mut self) {
+        let g = self.generation.wrapping_add(1);
         *self = Self::default();
+        self.generation = g;
+        self.pos_mtx_gen = g;
+        self.norm_mtx_gen = g;
+        self.post_mtx_gen = g;
+        self.lights_gen = g;
+        self.regs_gen = g;
+        self.viewport_gen = g;
+    }
+
+    #[inline]
+    fn bump_all_gens(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pos_mtx_gen = self.pos_mtx_gen.wrapping_add(1);
+        self.norm_mtx_gen = self.norm_mtx_gen.wrapping_add(1);
+        self.post_mtx_gen = self.post_mtx_gen.wrapping_add(1);
+        self.lights_gen = self.lights_gen.wrapping_add(1);
+        self.regs_gen = self.regs_gen.wrapping_add(1);
+        self.viewport_gen = self.viewport_gen.wrapping_add(1);
+    }
+
+    /// True if any active color/alpha channel requires transformed `normal[0]`.
+    #[inline]
+    #[must_use]
+    pub const fn need_norm0(&self) -> bool {
+        self.cache.need_norm0
+    }
+
+    /// True if any active texgen requires Emboss NTB normals (`normal[1..=2]`).
+    #[inline]
+    #[must_use]
+    pub const fn need_ntb(&self) -> bool {
+        self.cache.need_ntb
+    }
+
+    /// 8-bit mask where bit `i` is set when texgen `i` skips dual-texgen post-matrix
+    /// multiplication (either `dual_tex_enabled == false` or `post_matrices[i]` is identity
+    /// without normalization).
+    #[inline]
+    #[must_use]
+    pub const fn post_skip_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        let mut i = 0usize;
+        while i < 8 {
+            if self.cache.tex_gens[i].post_skip {
+                mask |= 1u8 << i;
+            }
+            i += 1;
+        }
+        mask
     }
 
     /// Rebuilds the derived lighting/texgen fast-path cache from raw XF registers.
@@ -492,100 +564,228 @@ impl XfState {
     /// Writes a single 32-bit word to XF address `reg`.
     pub fn write_reg(&mut self, reg: u16, val: u32) {
         if reg < 0x0100 {
-            self.pos_matrices[reg as usize] = f32::from_bits(val);
+            let slot = &mut self.pos_matrices[reg as usize];
+            if slot.to_bits() != val {
+                *slot = f32::from_bits(val);
+                self.generation = self.generation.wrapping_add(1);
+                self.pos_mtx_gen = self.pos_mtx_gen.wrapping_add(1);
+            }
             return;
         }
         if (0x0400..0x0460).contains(&reg) {
-            self.normal_matrices[(reg - 0x0400) as usize] = f32::from_bits(val);
+            let slot = &mut self.normal_matrices[(reg - 0x0400) as usize];
+            if slot.to_bits() != val {
+                *slot = f32::from_bits(val);
+                self.generation = self.generation.wrapping_add(1);
+                self.norm_mtx_gen = self.norm_mtx_gen.wrapping_add(1);
+            }
             return;
         }
         if (0x0500..0x0600).contains(&reg) {
-            self.post_matrices[(reg - 0x0500) as usize] = f32::from_bits(val);
-            if self.dual_tex_enabled {
-                self.refresh_need_ntb();
+            let slot = &mut self.post_matrices[(reg - 0x0500) as usize];
+            if slot.to_bits() != val {
+                *slot = f32::from_bits(val);
+                self.generation = self.generation.wrapping_add(1);
+                self.post_mtx_gen = self.post_mtx_gen.wrapping_add(1);
+                if self.dual_tex_enabled {
+                    self.refresh_need_ntb();
+                }
             }
             return;
         }
         if (0x0600..0x0680).contains(&reg) {
             let off = (reg - 0x0600) as usize;
             self.lights[off / 16].write_word(off % 16, val);
+            self.generation = self.generation.wrapping_add(1);
+            self.lights_gen = self.lights_gen.wrapping_add(1);
             return;
         }
         match reg {
             addr::CLIP_DISABLE => self.clip_disable = val & 7,
             addr::INVTXSPEC => self.invtxspec = val & 0xFF,
             addr::NUM_CHAN => {
-                self.num_chan = val & 3;
-                self.cache.num_chans = (self.num_chan as usize).min(2) as u8;
-                self.refresh_need_norm0();
+                let v = val & 3;
+                if self.num_chan != v {
+                    self.num_chan = v;
+                    self.cache.num_chans = (v as usize).min(2) as u8;
+                    self.refresh_need_norm0();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::AMB_COLOR_0 => {
-                self.amb_color[0] = val;
-                self.cache.amb_rgba[0] = val.to_be_bytes();
+                if self.amb_color[0] != val {
+                    self.amb_color[0] = val;
+                    self.cache.amb_rgba[0] = val.to_be_bytes();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::AMB_COLOR_1 => {
-                self.amb_color[1] = val;
-                self.cache.amb_rgba[1] = val.to_be_bytes();
+                if self.amb_color[1] != val {
+                    self.amb_color[1] = val;
+                    self.cache.amb_rgba[1] = val.to_be_bytes();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::MAT_COLOR_0 => {
-                self.mat_color[0] = val;
-                self.cache.mat_rgba[0] = val.to_be_bytes();
+                if self.mat_color[0] != val {
+                    self.mat_color[0] = val;
+                    self.cache.mat_rgba[0] = val.to_be_bytes();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::MAT_COLOR_1 => {
-                self.mat_color[1] = val;
-                self.cache.mat_rgba[1] = val.to_be_bytes();
+                if self.mat_color[1] != val {
+                    self.mat_color[1] = val;
+                    self.cache.mat_rgba[1] = val.to_be_bytes();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::COLOR_CHAN_0 => {
-                self.color_chan[0] = val;
-                self.cache.color_chans[0] = CompiledLightChan::from_reg(val);
-                self.refresh_need_norm0();
+                if self.color_chan[0] != val {
+                    self.color_chan[0] = val;
+                    self.cache.color_chans[0] = CompiledLightChan::from_reg(val);
+                    self.refresh_need_norm0();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::COLOR_CHAN_1 => {
-                self.color_chan[1] = val;
-                self.cache.color_chans[1] = CompiledLightChan::from_reg(val);
-                self.refresh_need_norm0();
+                if self.color_chan[1] != val {
+                    self.color_chan[1] = val;
+                    self.cache.color_chans[1] = CompiledLightChan::from_reg(val);
+                    self.refresh_need_norm0();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::ALPHA_CHAN_0 => {
-                self.alpha_chan[0] = val;
-                self.cache.alpha_chans[0] = CompiledLightChan::from_reg(val);
-                self.refresh_need_norm0();
+                if self.alpha_chan[0] != val {
+                    self.alpha_chan[0] = val;
+                    self.cache.alpha_chans[0] = CompiledLightChan::from_reg(val);
+                    self.refresh_need_norm0();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::ALPHA_CHAN_1 => {
-                self.alpha_chan[1] = val;
-                self.cache.alpha_chans[1] = CompiledLightChan::from_reg(val);
-                self.refresh_need_norm0();
+                if self.alpha_chan[1] != val {
+                    self.alpha_chan[1] = val;
+                    self.cache.alpha_chans[1] = CompiledLightChan::from_reg(val);
+                    self.refresh_need_norm0();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::DUAL_TEX => {
-                self.dual_tex_enabled = (val & 1) != 0;
-                self.refresh_need_ntb();
+                let enabled = (val & 1) != 0;
+                if self.dual_tex_enabled != enabled {
+                    self.dual_tex_enabled = enabled;
+                    self.refresh_need_ntb();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             addr::MATRIX_INDEX_A => self.matrix_index_a = val,
             addr::MATRIX_INDEX_B => self.matrix_index_b = val,
-            0x101A => self.viewport.wd = f32::from_bits(val),
-            0x101B => self.viewport.ht = f32::from_bits(val),
-            0x101C => self.viewport.z_range = f32::from_bits(val),
-            0x101D => self.viewport.x_orig = f32::from_bits(val),
-            0x101E => self.viewport.y_orig = f32::from_bits(val),
-            0x101F => self.viewport.far_z = f32::from_bits(val),
-            0x1020..=0x1025 => self.projection.raw[(reg - 0x1020) as usize] = f32::from_bits(val),
-            0x1026 => self.projection.ortho = (val & 1) != 0,
+            0x101A => {
+                if self.viewport.wd.to_bits() != val {
+                    self.viewport.wd = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.viewport_gen = self.viewport_gen.wrapping_add(1);
+                }
+            }
+            0x101B => {
+                if self.viewport.ht.to_bits() != val {
+                    let old_neg = self.viewport.ht < 0.0;
+                    self.viewport.ht = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.viewport_gen = self.viewport_gen.wrapping_add(1);
+                    if (self.viewport.ht < 0.0) != old_neg {
+                        self.regs_gen = self.regs_gen.wrapping_add(1);
+                    }
+                }
+            }
+            0x101C => {
+                if self.viewport.z_range.to_bits() != val {
+                    self.viewport.z_range = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.viewport_gen = self.viewport_gen.wrapping_add(1);
+                }
+            }
+            0x101D => {
+                if self.viewport.x_orig.to_bits() != val {
+                    self.viewport.x_orig = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.viewport_gen = self.viewport_gen.wrapping_add(1);
+                }
+            }
+            0x101E => {
+                if self.viewport.y_orig.to_bits() != val {
+                    self.viewport.y_orig = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.viewport_gen = self.viewport_gen.wrapping_add(1);
+                }
+            }
+            0x101F => {
+                if self.viewport.far_z.to_bits() != val {
+                    self.viewport.far_z = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.viewport_gen = self.viewport_gen.wrapping_add(1);
+                }
+            }
+            0x1020..=0x1025 => {
+                let slot = &mut self.projection.raw[(reg - 0x1020) as usize];
+                if slot.to_bits() != val {
+                    *slot = f32::from_bits(val);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
+            }
+            0x1026 => {
+                let ortho = (val & 1) != 0;
+                if self.projection.ortho != ortho {
+                    self.projection.ortho = ortho;
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
+            }
             addr::NUM_TEX_GENS => {
-                self.num_tex_gen = val & 0x0F;
-                self.cache.num_tex_gens = (self.num_tex_gen as usize).min(8) as u8;
-                self.refresh_need_ntb();
+                let v = val & 0x0F;
+                if self.num_tex_gen != v {
+                    self.num_tex_gen = v;
+                    self.cache.num_tex_gens = (v as usize).min(8) as u8;
+                    self.refresh_need_ntb();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             0x1040..=0x1047 => {
                 let idx = (reg - 0x1040) as usize;
-                self.tex_mtx_info[idx] = val;
-                self.cache.tex_gens[idx] = CompiledTexGen::from_regs(val, self.post_mtx_info[idx]);
-                self.refresh_need_ntb();
+                if self.tex_mtx_info[idx] != val {
+                    self.tex_mtx_info[idx] = val;
+                    self.cache.tex_gens[idx] =
+                        CompiledTexGen::from_regs(val, self.post_mtx_info[idx]);
+                    self.refresh_need_ntb();
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
+                }
             }
             0x1050..=0x1057 => {
                 let idx = (reg - 0x1050) as usize;
-                self.post_mtx_info[idx] = val;
-                self.cache.tex_gens[idx] = CompiledTexGen::from_regs(self.tex_mtx_info[idx], val);
-                if self.dual_tex_enabled {
-                    self.refresh_need_ntb();
+                if self.post_mtx_info[idx] != val {
+                    self.post_mtx_info[idx] = val;
+                    self.cache.tex_gens[idx] =
+                        CompiledTexGen::from_regs(self.tex_mtx_info[idx], val);
+                    if self.dual_tex_enabled {
+                        self.refresh_need_ntb();
+                    }
+                    self.generation = self.generation.wrapping_add(1);
+                    self.regs_gen = self.regs_gen.wrapping_add(1);
                 }
             }
             _ => {}

@@ -143,6 +143,32 @@ pub trait GxEventSink {
     fn needs_cpu_efb_clear(&self) -> bool {
         false
     }
+
+    /// Returns `true` if this sink expects CPU-decoded [`InputVertex`] slices for
+    /// CPU-side XF transformation (`SoftwareRenderer` returns `true`). Hardware
+    /// GPU-XF backends (such as `gc-gx-vk`) override this to `false` and implement
+    /// [`Self::on_draw_raw`] to decode FIFO vertices directly into GPU vertex buffers
+    /// in a single pass with zero CPU XF work.
+    fn needs_cpu_xf_transform(&self) -> bool {
+        true
+    }
+
+    /// Invoked for `DRAW_*` primitives when [`Self::needs_cpu_xf_transform`] returns
+    /// `false`, providing the raw FIFO vertex byte stream directly.
+    #[allow(clippy::too_many_arguments)]
+    fn on_draw_raw(
+        &mut self,
+        _primitive: Primitive,
+        _vat: u8,
+        _num_verts: usize,
+        _vtx_bytes: &[u8],
+        _cp: &CpState,
+        _xf: &XfState,
+        _bp: &BpState,
+        _pe: &mut PeState,
+        _mem1: &[u8],
+    ) {
+    }
 }
 
 /// No-op [`GxEventSink`] useful for pure state parsing or benchmarks.

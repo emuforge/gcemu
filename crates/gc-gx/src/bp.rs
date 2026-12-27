@@ -404,7 +404,7 @@ impl IndMtx {
 }
 
 /// Complete Blitting Processor (BP) register bank and 1 MiB Texture Memory (`TMEM`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct BpState {
     /// Raw 256 BP register backing store (`24-bit` hardware values).
     pub regs: [u32; 256],
@@ -420,7 +420,25 @@ pub struct BpState {
     pub tev_konst: [[i16; 4]; 4],
     /// 1 MiB Texture Memory (`TMEM`) storing preloaded textures and TLUTs.
     pub tmem: Box<[u8; TMEM_SIZE]>,
+    /// Monotonic generation counter incremented on every BP register mutation (not serialized).
+    pub generation: u64,
+    /// Monotonic generation counter for `SU_SSIZE`/`SU_TSIZE` and `LINE_PT_WIDTH` (not serialized).
+    pub tex_coord_gen: u64,
 }
+
+impl PartialEq for BpState {
+    fn eq(&self, other: &Self) -> bool {
+        self.regs == other.regs
+            && self.bp_mask == other.bp_mask
+            && self.tex_coords == other.tex_coords
+            && self.tex_units == other.tex_units
+            && self.tev_colors == other.tev_colors
+            && self.tev_konst == other.tev_konst
+            && self.tmem == other.tmem
+    }
+}
+
+impl Eq for BpState {}
 
 impl Default for BpState {
     fn default() -> Self {
@@ -450,6 +468,8 @@ impl Default for BpState {
             tev_colors: [[0; 4]; 4],
             tev_konst: [[0; 4]; 4],
             tmem: Box::new([0u8; TMEM_SIZE]),
+            generation: 1,
+            tex_coord_gen: 1,
         }
     }
 }
@@ -463,6 +483,10 @@ impl Stateful for BpState {
         self.tev_colors.state(io);
         self.tev_konst.state(io);
         io.bytes(&mut self.tmem[..]);
+        if io.loading() {
+            self.generation = self.generation.wrapping_add(1);
+            self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
+        }
     }
 }
 
@@ -513,6 +537,8 @@ impl BpState {
         self.tex_units = fresh.tex_units;
         self.tev_colors = fresh.tev_colors;
         self.tev_konst = fresh.tev_konst;
+        self.generation = self.generation.wrapping_add(1);
+        self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
     }
 
     /// Applies a `GX_LOAD_BP_REG` (`0x61 <reg> <val24>`) write, honoring `BPMEM_BP_MASK`.
@@ -531,53 +557,59 @@ impl BpState {
             masked
         };
 
-        // Mirror decoded structures
-        if (0x30..=0x3F).contains(&addr) {
-            let tc = ((addr - 0x30) >> 1) as usize;
-            if (addr & 1) == 0 {
-                self.tex_coords[tc].s = new_val;
-            } else {
-                self.tex_coords[tc].t = new_val;
-            }
-        } else if (0x80..=0xBF).contains(&addr) {
-            let full = addr & 0x3F;
-            let unit = ((full & 3) | ((full >> 3) & 4)) as usize;
-            let reg_kind = (full >> 2) & 7;
-            let u = &mut self.tex_units[unit];
-            match reg_kind {
-                0 => u.mode0 = new_val,
-                1 => u.mode1 = new_val,
-                2 => u.image0 = new_val,
-                3 => u.image1 = new_val,
-                4 => u.image2 = new_val,
-                5 => u.image3 = new_val,
-                6 => u.tlut = new_val,
-                _ => {}
-            }
-        } else if (0xE0..=0xE7).contains(&addr) {
-            let num = ((addr - 0xE0) >> 1) as usize;
-            let is_konst = ((new_val >> 23) & 1) != 0;
-            if (addr & 1) == 0 {
-                // RA: red[10:0], alpha[22:12]
-                let r = sign_extend_11(new_val) as i16;
-                let a = sign_extend_11(new_val >> 12) as i16;
-                if is_konst {
-                    self.tev_konst[num][0] = r & 0xFF;
-                    self.tev_konst[num][3] = a & 0xFF;
+        // Mirror decoded structures and bump generation only when the register value changed.
+        if new_val != old {
+            self.generation = self.generation.wrapping_add(1);
+            if (0x30..=0x3F).contains(&addr) {
+                self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
+                let tc = ((addr - 0x30) >> 1) as usize;
+                if (addr & 1) == 0 {
+                    self.tex_coords[tc].s = new_val;
                 } else {
-                    self.tev_colors[num][0] = r;
-                    self.tev_colors[num][3] = a;
+                    self.tex_coords[tc].t = new_val;
                 }
-            } else {
-                // BG: blue[10:0], green[22:12]
-                let b = sign_extend_11(new_val) as i16;
-                let g = sign_extend_11(new_val >> 12) as i16;
-                if is_konst {
-                    self.tev_konst[num][2] = b & 0xFF;
-                    self.tev_konst[num][1] = g & 0xFF;
+            } else if addr == reg::LINE_PT_WIDTH {
+                self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
+            } else if (0x80..=0xBF).contains(&addr) {
+                let full = addr & 0x3F;
+                let unit = ((full & 3) | ((full >> 3) & 4)) as usize;
+                let reg_kind = (full >> 2) & 7;
+                let u = &mut self.tex_units[unit];
+                match reg_kind {
+                    0 => u.mode0 = new_val,
+                    1 => u.mode1 = new_val,
+                    2 => u.image0 = new_val,
+                    3 => u.image1 = new_val,
+                    4 => u.image2 = new_val,
+                    5 => u.image3 = new_val,
+                    6 => u.tlut = new_val,
+                    _ => {}
+                }
+            } else if (0xE0..=0xE7).contains(&addr) {
+                let num = ((addr - 0xE0) >> 1) as usize;
+                let is_konst = ((new_val >> 23) & 1) != 0;
+                if (addr & 1) == 0 {
+                    // RA: red[10:0], alpha[22:12]
+                    let r = sign_extend_11(new_val) as i16;
+                    let a = sign_extend_11(new_val >> 12) as i16;
+                    if is_konst {
+                        self.tev_konst[num][0] = r & 0xFF;
+                        self.tev_konst[num][3] = a & 0xFF;
+                    } else {
+                        self.tev_colors[num][0] = r;
+                        self.tev_colors[num][3] = a;
+                    }
                 } else {
-                    self.tev_colors[num][2] = b;
-                    self.tev_colors[num][1] = g;
+                    // BG: blue[10:0], green[22:12]
+                    let b = sign_extend_11(new_val) as i16;
+                    let g = sign_extend_11(new_val >> 12) as i16;
+                    if is_konst {
+                        self.tev_konst[num][2] = b & 0xFF;
+                        self.tev_konst[num][1] = g & 0xFF;
+                    } else {
+                        self.tev_colors[num][2] = b;
+                        self.tev_colors[num][1] = g;
+                    }
                 }
             }
         }

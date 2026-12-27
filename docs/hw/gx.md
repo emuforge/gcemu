@@ -108,11 +108,21 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
 ## Backend Hook for `gc-gx-vk`
 
 `GxFrontend::submit_fifo_to` and `GxFrontend::process_gp_fifo_to` decode all CP/XF/BP/PE state and
-emit zero-allocation [`DrawPacket`], [`EfbCopyRequest`], TMEM/TLUT, and PE synchronization events
-to any `impl GxEventSink`. `GxEventSink::needs_cpu_efb_clear` defaults to `false` so hardware
-backends such as `gc-gx-vk` skip redundant CPU-side `640x528` EFB clears while `SoftwareRenderer`
-overrides it to `true`. `SoftwareRenderer` implements `GxEventSink` directly; `gc-gx-vk`
-(Layer 2) plugs into the exact same hook without duplicating FIFO or vertex parsing.
+emit zero-allocation [`DrawPacket`], raw vertex streams, [`EfbCopyRequest`], TMEM/TLUT, and PE
+synchronization events to any `impl GxEventSink`:
+
+- `GxEventSink::needs_cpu_xf_transform` defaults to `true` (`SoftwareRenderer`), running CPU
+  `XfState::transform_vertex` and delivering transformed vertices via `on_draw`. Hardware backends
+  such as `gc-gx-vk` override it to `false` so `GxFrontend` skips CPU XF transformation and
+  `InputVertex` staging completely, forwarding the raw FIFO/display-list byte slice directly to
+  `on_draw_raw`, where `CpState::decode_vertices_raw` decodes directly into GPU-ready 144-byte
+  `RawGpuVertex` records in a single pass.
+- `GxEventSink::needs_cpu_efb_clear` defaults to `false` so hardware backends skip redundant
+  CPU-side `640x528` EFB clears while `SoftwareRenderer` overrides it to `true`.
+- `BpState` and `XfState` maintain non-serialized monotonic generation counters (`generation`,
+  `tex_coord_gen`, `pos_mtx_gen`, `norm_mtx_gen`, `post_mtx_gen`, `lights_gen`, `regs_gen`,
+  `viewport_gen`) so hardware backends can detect dirty state blocks and coalesce consecutive draw
+  calls in O(1) time without affecting the `forge_state` layout.
 
 ## Savestate Layout
 

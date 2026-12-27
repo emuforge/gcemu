@@ -395,21 +395,35 @@ impl GxFrontend {
                     return 0;
                 }
                 let vtx_bytes = &self.state.fifo.unread()[3..total];
-                self.state.cp.decode_vertices_into(
-                    vtx_bytes,
-                    num_verts,
-                    vat,
-                    mem1,
-                    &mut self.vertex_scratch,
-                );
-                sink.on_draw(
-                    DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
-                    &self.state.cp,
-                    &self.state.xf,
-                    &self.state.bp,
-                    &mut self.state.pe,
-                    mem1,
-                );
+                if !sink.needs_cpu_xf_transform() {
+                    sink.on_draw_raw(
+                        prim,
+                        vat,
+                        num_verts,
+                        vtx_bytes,
+                        &self.state.cp,
+                        &self.state.xf,
+                        &self.state.bp,
+                        &mut self.state.pe,
+                        mem1,
+                    );
+                } else {
+                    self.state.cp.decode_vertices_into(
+                        vtx_bytes,
+                        num_verts,
+                        vat,
+                        mem1,
+                        &mut self.vertex_scratch,
+                    );
+                    sink.on_draw(
+                        DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
+                        &self.state.cp,
+                        &self.state.xf,
+                        &self.state.bp,
+                        &mut self.state.pe,
+                        mem1,
+                    );
+                }
                 total
             }
             _ => 1,
@@ -537,21 +551,35 @@ impl GxFrontend {
                     return 0;
                 }
                 let vtx_bytes = &self.dl_scratch[pos + 3..pos + total];
-                self.state.cp.decode_vertices_into(
-                    vtx_bytes,
-                    num_verts,
-                    vat,
-                    mem1,
-                    &mut self.vertex_scratch,
-                );
-                sink.on_draw(
-                    DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
-                    &self.state.cp,
-                    &self.state.xf,
-                    &self.state.bp,
-                    &mut self.state.pe,
-                    mem1,
-                );
+                if !sink.needs_cpu_xf_transform() {
+                    sink.on_draw_raw(
+                        prim,
+                        vat,
+                        num_verts,
+                        vtx_bytes,
+                        &self.state.cp,
+                        &self.state.xf,
+                        &self.state.bp,
+                        &mut self.state.pe,
+                        mem1,
+                    );
+                } else {
+                    self.state.cp.decode_vertices_into(
+                        vtx_bytes,
+                        num_verts,
+                        vat,
+                        mem1,
+                        &mut self.vertex_scratch,
+                    );
+                    sink.on_draw(
+                        DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
+                        &self.state.cp,
+                        &self.state.xf,
+                        &self.state.bp,
+                        &mut self.state.pe,
+                        mem1,
+                    );
+                }
                 total
             }
             _ => 1,

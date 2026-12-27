@@ -417,6 +417,44 @@ pub struct InputVertex {
     pub tex_coords: [[f32; 2]; 8],
 }
 
+/// Compact 144-byte raw object-space Flipper vertex (`std430` / `#[repr(C)]`)
+/// decoded directly from the GP FIFO for GPU-side XF vertex shaders (`gc-gx-vk`).
+///
+/// Layout (9 x 16-byte rows = 144 bytes, zero NaN-risk `f32`/`u32` aliasing):
+/// - `pos` (`vec3`) + `mtx_a` (`u32`: `pos_mtx | tex_mtx[0..4]` at 6 bits each)
+/// - `nrm0` (`vec3`) + `mtx_b` (`u32`: `tex_mtx[4..8]` at 6 bits each | corner_code << 24)
+/// - `nrm1` (`vec3`) + `color0` (`u32`: packed little-endian `RGBA8`)
+/// - `nrm2` (`vec3`) + `color1` (`u32`: packed little-endian `RGBA8`)
+/// - `uv_pairs` (`[vec4; 4]`: `[[s0, t0, s1, t1], [s2, t2, s3, t3], ...]`)
+/// - `xf_meta` (`[xf_hdr_offset, 0, 0, 0]`: per-vertex `vec4` offset into `XfPool` so draws
+///   with different XF matrices/lights still coalesce into one `vkCmdDrawIndexed`!)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RawGpuVertex {
+    /// Object-space vertex position `(x, y, z)`.
+    pub pos: [f32; 3],
+    /// Packed `pos_mtx` (bits 0..6) and `tex_mtx[0..4]` (bits 6..30).
+    pub mtx_a: u32,
+    /// Object-space primary normal `(nx, ny, nz)`.
+    pub nrm0: [f32; 3],
+    /// Packed `tex_mtx[4..8]` (bits 0..24) and optional line/point corner code (bits 24..27).
+    pub mtx_b: u32,
+    /// Object-space tangent / NTB vector 1.
+    pub nrm1: [f32; 3],
+    /// Unlit vertex color channel 0 packed as `r | (g << 8) | (b << 16) | (a << 24)`.
+    pub color0: u32,
+    /// Object-space binormal / NTB vector 2.
+    pub nrm2: [f32; 3],
+    /// Unlit vertex color channel 1 packed as `r | (g << 8) | (b << 16) | (a << 24)`.
+    pub color1: u32,
+    /// Up to 8 raw `(s, t)` texture coordinate pairs packed into 4 `vec4`s.
+    pub uv_pairs: [[f32; 4]; 4],
+    /// `[xf_hdr_offset, reserved, reserved, reserved]` (`uvec4` at offset 128).
+    pub xf_meta: [u32; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<RawGpuVertex>() == 144);
+
 /// Precompiled texture coordinate attribute descriptor for one active `VCD`
 /// texcoord slot (`0..8`), avoiding per-vertex bitfield extraction and float
 /// division in [`CpState::decode_vertex`] / [`CpState::decode_vertices_into`].
@@ -1052,6 +1090,345 @@ impl CpState {
         }
     }
 
+    /// Returns a default [`RawGpuVertex`] populated with the current CP default
+    /// matrix indices (`MATINDEX_A`/`MATINDEX_B`), default opaque black colors,
+    /// and the GPU `XfPool` header offset `xf_hdr_offset`.
+    #[inline]
+    #[must_use]
+    pub const fn default_raw_gpu_vertex(&self, xf_hdr_offset: u32) -> RawGpuVertex {
+        RawGpuVertex {
+            pos: [0.0; 3],
+            mtx_a: self.matrix_index_a & 0x3FFF_FFFF,
+            nrm0: [0.0; 3],
+            mtx_b: self.matrix_index_b & 0x00FF_FFFF,
+            nrm1: [0.0; 3],
+            color0: 0xFF00_0000,
+            nrm2: [0.0; 3],
+            color1: 0xFF00_0000,
+            uv_pairs: [[0.0; 4]; 4],
+            xf_meta: [xf_hdr_offset, 0, 0, 0],
+        }
+    }
+
+    /// Decodes `count` tightly packed vertices from `stream` directly into
+    /// [`RawGpuVertex`] entries appended to `out` in a single pass, bypassing
+    /// intermediate [`InputVertex`] staging for GPU-side XF hardware backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_vertices_raw(
+        &self,
+        stream: &[u8],
+        count: usize,
+        vat_idx: u8,
+        xf_hdr_offset: u32,
+        mem1: &[u8],
+        out: &mut Vec<RawGpuVertex>,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let template = self.default_raw_gpu_vertex(xf_hdr_offset);
+        out.reserve(count);
+
+        let compiled = &self.compiled_vats[(vat_idx & 7) as usize];
+        let mtx_mask = compiled.mtx_mask;
+        let pos_mode = compiled.pos_mode;
+        let pos_fmt = compiled.pos_fmt;
+        let pos_comps = compiled.pos_comps;
+        let pos_scale = compiled.pos_scale;
+        let pos_base = self.array_bases[CpArray::Position as usize];
+        let pos_stride = self.array_strides[CpArray::Position as usize];
+
+        let norm_mode = compiled.norm_mode;
+        let norm_fmt = compiled.norm_fmt;
+        let norm_scale = compiled.norm_scale;
+        let norm_is_ntb = compiled.norm_is_ntb;
+        let norm_base = self.array_bases[CpArray::Normal as usize];
+        let norm_stride = self.array_strides[CpArray::Normal as usize];
+
+        let col0_mode = compiled.col_mode[0];
+        let col0_fmt = compiled.col_fmt[0];
+        let col0_base = self.array_bases[CpArray::Color0 as usize];
+        let col0_stride = self.array_strides[CpArray::Color0 as usize];
+
+        let col1_mode = compiled.col_mode[1];
+        let col1_fmt = compiled.col_fmt[1];
+        let col1_base = self.array_bases[CpArray::Color1 as usize];
+        let col1_stride = self.array_strides[CpArray::Color1 as usize];
+
+        let active_tex = &compiled.active_tex[..compiled.active_tex_count as usize];
+
+        // Fast single-write path for the dominant GameCube 3D mesh layout:
+        // optional PosMatIdx only, XYZ position, optional single normal (non-NTB),
+        // optional Color0 (no Color1), and 0..=2 active 2D texture coordinates.
+        if mtx_mask <= 1
+            && pos_comps == 3
+            && !norm_is_ntb
+            && col1_mode == VertexCompFormat::NotPresent
+            && active_tex.len() <= 2
+            && active_tex.iter().all(|t| t.comps == 2)
+        {
+            let has_pos_mtx = mtx_mask == 1;
+            let t0 = active_tex.first().copied();
+            let t1 = active_tex.get(1).copied();
+            let (t0_base, t0_stride) = t0.map_or((0, 0), |t| {
+                (self.array_bases[t.array_idx as usize], self.array_strides[t.array_idx as usize])
+            });
+            let (t1_base, t1_stride) = t1.map_or((0, 0), |t| {
+                (self.array_bases[t.array_idx as usize], self.array_strides[t.array_idx as usize])
+            });
+            let mut cursor = 0usize;
+            out.extend((0..count).map(|_| {
+                let mut v = template;
+                if has_pos_mtx {
+                    let m = u32::from(read_u8(stream, &mut cursor) & 0x3F);
+                    v.mtx_a = (v.mtx_a & !0x3F) | m;
+                }
+                match pos_mode {
+                    VertexCompFormat::NotPresent => {}
+                    VertexCompFormat::Direct => {
+                        v.pos = read_vec3_scaled(stream, &mut cursor, pos_fmt, pos_scale);
+                    }
+                    VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                        let idx = read_index(stream, &mut cursor, pos_mode);
+                        let mut off = pos_base.wrapping_add(idx.wrapping_mul(pos_stride)) as usize;
+                        v.pos = read_vec3_scaled(mem1, &mut off, pos_fmt, pos_scale);
+                    }
+                }
+                match norm_mode {
+                    VertexCompFormat::NotPresent => {}
+                    VertexCompFormat::Direct => {
+                        v.nrm0 = read_vec3_scaled(stream, &mut cursor, norm_fmt, norm_scale);
+                    }
+                    VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                        let idx = read_index(stream, &mut cursor, norm_mode);
+                        let mut off =
+                            norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
+                        v.nrm0 = read_vec3_scaled(mem1, &mut off, norm_fmt, norm_scale);
+                    }
+                }
+                match col0_mode {
+                    VertexCompFormat::NotPresent => {}
+                    VertexCompFormat::Direct => {
+                        v.color0 = u32::from_le_bytes(read_color(stream, &mut cursor, col0_fmt));
+                    }
+                    VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                        let idx = read_index(stream, &mut cursor, col0_mode);
+                        let mut off =
+                            col0_base.wrapping_add(idx.wrapping_mul(col0_stride)) as usize;
+                        v.color0 = u32::from_le_bytes(read_color(mem1, &mut off, col0_fmt));
+                    }
+                }
+                if let Some(tc) = t0 {
+                    let st = match tc.mode {
+                        VertexCompFormat::Direct => {
+                            read_vec2_scaled(stream, &mut cursor, tc.fmt, tc.scale)
+                        }
+                        VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                            let idx = read_index(stream, &mut cursor, tc.mode);
+                            let mut off =
+                                t0_base.wrapping_add(idx.wrapping_mul(t0_stride)) as usize;
+                            read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale)
+                        }
+                        VertexCompFormat::NotPresent => [0.0, 0.0],
+                    };
+                    let pair = &mut v.uv_pairs[(tc.tex_idx >> 1) as usize];
+                    let lane = ((tc.tex_idx & 1) as usize) * 2;
+                    pair[lane] = st[0];
+                    pair[lane + 1] = st[1];
+                }
+                if let Some(tc) = t1 {
+                    let st = match tc.mode {
+                        VertexCompFormat::Direct => {
+                            read_vec2_scaled(stream, &mut cursor, tc.fmt, tc.scale)
+                        }
+                        VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                            let idx = read_index(stream, &mut cursor, tc.mode);
+                            let mut off =
+                                t1_base.wrapping_add(idx.wrapping_mul(t1_stride)) as usize;
+                            read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale)
+                        }
+                        VertexCompFormat::NotPresent => [0.0, 0.0],
+                    };
+                    let pair = &mut v.uv_pairs[(tc.tex_idx >> 1) as usize];
+                    let lane = ((tc.tex_idx & 1) as usize) * 2;
+                    pair[lane] = st[0];
+                    pair[lane + 1] = st[1];
+                }
+                v
+            }));
+            return;
+        }
+
+        let mut cursor = 0usize;
+        out.extend((0..count).map(|_| {
+            let mut v = template;
+            if mtx_mask != 0 {
+                if (mtx_mask & 1) != 0 {
+                    let m = u32::from(read_u8(stream, &mut cursor) & 0x3F);
+                    v.mtx_a = (v.mtx_a & !0x3F) | m;
+                }
+                let mut tex_bits = mtx_mask >> 1;
+                while tex_bits != 0 {
+                    let i = tex_bits.trailing_zeros() as usize;
+                    let m = u32::from(read_u8(stream, &mut cursor) & 0x3F);
+                    if i < 4 {
+                        let sh = 6 + i * 6;
+                        v.mtx_a = (v.mtx_a & !(0x3F << sh)) | (m << sh);
+                    } else {
+                        let sh = (i - 4) * 6;
+                        v.mtx_b = (v.mtx_b & !(0x3F << sh)) | (m << sh);
+                    }
+                    tex_bits &= tex_bits - 1;
+                }
+            }
+
+            // Position
+            match pos_mode {
+                VertexCompFormat::NotPresent => {}
+                VertexCompFormat::Direct => {
+                    if pos_comps == 3 {
+                        v.pos = read_vec3_scaled(stream, &mut cursor, pos_fmt, pos_scale);
+                    } else {
+                        let xy = read_vec2_scaled(stream, &mut cursor, pos_fmt, pos_scale);
+                        v.pos[0] = xy[0];
+                        v.pos[1] = xy[1];
+                    }
+                }
+                VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                    let idx = read_index(stream, &mut cursor, pos_mode);
+                    let mut off = pos_base.wrapping_add(idx.wrapping_mul(pos_stride)) as usize;
+                    if pos_comps == 3 {
+                        v.pos = read_vec3_scaled(mem1, &mut off, pos_fmt, pos_scale);
+                    } else {
+                        let xy = read_vec2_scaled(mem1, &mut off, pos_fmt, pos_scale);
+                        v.pos[0] = xy[0];
+                        v.pos[1] = xy[1];
+                    }
+                }
+            }
+
+            // Normal / NTB
+            if norm_mode != VertexCompFormat::NotPresent {
+                if norm_is_ntb {
+                    self.decode_ntb_normal_raw(stream, &mut cursor, compiled, mem1, &mut v);
+                } else {
+                    match norm_mode {
+                        VertexCompFormat::Direct => {
+                            v.nrm0 = read_vec3_scaled(stream, &mut cursor, norm_fmt, norm_scale);
+                        }
+                        VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                            let idx = read_index(stream, &mut cursor, norm_mode);
+                            let mut off =
+                                norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
+                            v.nrm0 = read_vec3_scaled(mem1, &mut off, norm_fmt, norm_scale);
+                        }
+                        VertexCompFormat::NotPresent => {}
+                    }
+                }
+            }
+
+            // Colors 0 & 1
+            match col0_mode {
+                VertexCompFormat::NotPresent => {}
+                VertexCompFormat::Direct => {
+                    v.color0 = u32::from_le_bytes(read_color(stream, &mut cursor, col0_fmt));
+                }
+                VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                    let idx = read_index(stream, &mut cursor, col0_mode);
+                    let mut off = col0_base.wrapping_add(idx.wrapping_mul(col0_stride)) as usize;
+                    v.color0 = u32::from_le_bytes(read_color(mem1, &mut off, col0_fmt));
+                }
+            }
+            match col1_mode {
+                VertexCompFormat::NotPresent => {}
+                VertexCompFormat::Direct => {
+                    v.color1 = u32::from_le_bytes(read_color(stream, &mut cursor, col1_fmt));
+                }
+                VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                    let idx = read_index(stream, &mut cursor, col1_mode);
+                    let mut off = col1_base.wrapping_add(idx.wrapping_mul(col1_stride)) as usize;
+                    v.color1 = u32::from_le_bytes(read_color(mem1, &mut off, col1_fmt));
+                }
+            }
+
+            // Active TexCoords only
+            for tc in active_tex {
+                let pair = &mut v.uv_pairs[(tc.tex_idx >> 1) as usize];
+                let lane = ((tc.tex_idx & 1) as usize) * 2;
+                match tc.mode {
+                    VertexCompFormat::NotPresent => {}
+                    VertexCompFormat::Direct => {
+                        if tc.comps == 2 {
+                            let st = read_vec2_scaled(stream, &mut cursor, tc.fmt, tc.scale);
+                            pair[lane] = st[0];
+                            pair[lane + 1] = st[1];
+                        } else {
+                            pair[lane] = read_component(stream, &mut cursor, tc.fmt) * tc.scale;
+                        }
+                    }
+                    VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                        let idx = read_index(stream, &mut cursor, tc.mode);
+                        let mut off = self.array_addr_raw(tc.array_idx as usize, idx);
+                        if tc.comps == 2 {
+                            let st = read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale);
+                            pair[lane] = st[0];
+                            pair[lane + 1] = st[1];
+                        } else {
+                            pair[lane] = read_component(mem1, &mut off, tc.fmt) * tc.scale;
+                        }
+                    }
+                }
+            }
+            v
+        }));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn decode_ntb_normal_raw(
+        &self,
+        stream: &[u8],
+        cursor: &mut usize,
+        compiled: &CompiledVat,
+        mem1: &[u8],
+        v: &mut RawGpuVertex,
+    ) {
+        match compiled.norm_mode {
+            VertexCompFormat::Direct => {
+                v.nrm0 = read_vec3_scaled(stream, cursor, compiled.norm_fmt, compiled.norm_scale);
+                v.nrm1 = read_vec3_scaled(stream, cursor, compiled.norm_fmt, compiled.norm_scale);
+                v.nrm2 = read_vec3_scaled(stream, cursor, compiled.norm_fmt, compiled.norm_scale);
+            }
+            VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                if compiled.norm_index3 {
+                    let elem = compiled.norm_fmt.byte_size() as usize;
+                    let idx0 = read_index(stream, cursor, compiled.norm_mode);
+                    let mut off0 = self.array_addr(CpArray::Normal, idx0);
+                    v.nrm0 =
+                        read_vec3_scaled(mem1, &mut off0, compiled.norm_fmt, compiled.norm_scale);
+                    let idx1 = read_index(stream, cursor, compiled.norm_mode);
+                    let mut off1 = self.array_addr(CpArray::Normal, idx1) + 3 * elem;
+                    v.nrm1 =
+                        read_vec3_scaled(mem1, &mut off1, compiled.norm_fmt, compiled.norm_scale);
+                    let idx2 = read_index(stream, cursor, compiled.norm_mode);
+                    let mut off2 = self.array_addr(CpArray::Normal, idx2) + 6 * elem;
+                    v.nrm2 =
+                        read_vec3_scaled(mem1, &mut off2, compiled.norm_fmt, compiled.norm_scale);
+                } else {
+                    let idx = read_index(stream, cursor, compiled.norm_mode);
+                    let mut off = self.array_addr(CpArray::Normal, idx);
+                    v.nrm0 =
+                        read_vec3_scaled(mem1, &mut off, compiled.norm_fmt, compiled.norm_scale);
+                    v.nrm1 =
+                        read_vec3_scaled(mem1, &mut off, compiled.norm_fmt, compiled.norm_scale);
+                    v.nrm2 =
+                        read_vec3_scaled(mem1, &mut off, compiled.norm_fmt, compiled.norm_scale);
+                }
+            }
+            VertexCompFormat::NotPresent => {}
+        }
+    }
+
     #[inline(always)]
     fn decode_vertex_into_compiled(
         &self,
@@ -1262,14 +1639,14 @@ fn normal_scale(fmt: ComponentFormat) -> f32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_u8(buf: &[u8], pos: &mut usize) -> u8 {
     let val = buf.get(*pos).copied().unwrap_or(0);
     *pos += 1;
     val
 }
 
-#[inline]
+#[inline(always)]
 fn read_u16_be(buf: &[u8], pos: &mut usize) -> u16 {
     let p = *pos;
     if let Some(s) = buf.get(p..p + 2) {
@@ -1282,7 +1659,7 @@ fn read_u16_be(buf: &[u8], pos: &mut usize) -> u16 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_u32_be(buf: &[u8], pos: &mut usize) -> u32 {
     let p = *pos;
     if let Some(s) = buf.get(p..p + 4) {
@@ -1297,7 +1674,7 @@ fn read_u32_be(buf: &[u8], pos: &mut usize) -> u32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_index(buf: &[u8], pos: &mut usize, mode: VertexCompFormat) -> u32 {
     match mode {
         VertexCompFormat::Index8 => u32::from(read_u8(buf, pos)),
@@ -1306,7 +1683,7 @@ fn read_index(buf: &[u8], pos: &mut usize, mode: VertexCompFormat) -> u32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_component(buf: &[u8], pos: &mut usize, fmt: ComponentFormat) -> f32 {
     match fmt {
         ComponentFormat::UByte => f32::from(read_u8(buf, pos)),
@@ -1317,7 +1694,7 @@ fn read_component(buf: &[u8], pos: &mut usize, fmt: ComponentFormat) -> f32 {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_vec2_scaled(buf: &[u8], pos: &mut usize, fmt: ComponentFormat, scale: f32) -> [f32; 2] {
     let p = *pos;
     match fmt {
@@ -1364,7 +1741,7 @@ fn read_vec2_scaled(buf: &[u8], pos: &mut usize, fmt: ComponentFormat, scale: f3
     [read_component(buf, pos, fmt) * scale, read_component(buf, pos, fmt) * scale]
 }
 
-#[inline]
+#[inline(always)]
 fn read_vec3_scaled(buf: &[u8], pos: &mut usize, fmt: ComponentFormat, scale: f32) -> [f32; 3] {
     let p = *pos;
     match fmt {
@@ -1446,7 +1823,7 @@ pub const fn convert_6_to_8(v: u8) -> u8 {
     (v << 2) | (v >> 4)
 }
 
-#[inline]
+#[inline(always)]
 fn read_color(buf: &[u8], pos: &mut usize, fmt: ColorFormat) -> [u8; 4] {
     match fmt {
         ColorFormat::Rgb565 => {

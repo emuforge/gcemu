@@ -119,6 +119,8 @@ pub mod op {
     pub const VECTOR_TIMES_SCALAR: u16 = 142;
     /// `OpDot`
     pub const DOT: u16 = 148;
+    /// `OpIsNan`
+    pub const IS_NAN: u16 = 156;
     /// `OpLogicalOr`
     pub const LOGICAL_OR: u16 = 166;
     /// `OpLogicalAnd`
@@ -221,6 +223,8 @@ pub mod enums {
     pub const SC_OUTPUT: u32 = 3;
     /// StorageClass `Function` (`7`).
     pub const SC_FUNCTION: u32 = 7;
+    /// StorageClass `PushConstant` (`9`).
+    pub const SC_PUSH_CONSTANT: u32 = 9;
     /// StorageClass `StorageBuffer` (`12`).
     pub const SC_STORAGE_BUFFER: u32 = 12;
 
@@ -266,8 +270,12 @@ pub mod enums {
     pub const GLSL_EXP2: u32 = 29;
     /// GLSL.std.450 `Sqrt` (`31`).
     pub const GLSL_SQRT: u32 = 31;
+    /// GLSL.std.450 `InverseSqrt` (`32`).
+    pub const GLSL_INVERSE_SQRT: u32 = 32;
     /// GLSL.std.450 `FMin` (`37`).
     pub const GLSL_FMIN: u32 = 37;
+    /// GLSL.std.450 `UMin` (`38`).
+    pub const GLSL_UMIN: u32 = 38;
     /// GLSL.std.450 `FMax` (`40`).
     pub const GLSL_FMAX: u32 = 40;
     /// GLSL.std.450 `FClamp` (`43`).
@@ -688,6 +696,15 @@ impl SpvBuilder {
     /// Emits `OpCompositeConstruct`.
     pub fn construct(&mut self, res_ty: u32, elems: &[u32]) -> u32 {
         self.emit_res(op::COMPOSITE_CONSTRUCT, res_ty, elems)
+    }
+
+    /// Emits `OpVectorShuffle`.
+    pub fn shuffle(&mut self, res_ty: u32, v1: u32, v2: u32, comps: &[u32]) -> u32 {
+        let mut ops = Vec::with_capacity(2 + comps.len());
+        ops.push(v1);
+        ops.push(v2);
+        ops.extend_from_slice(comps);
+        self.emit_res(op::VECTOR_SHUFFLE, res_ty, &ops)
     }
 
     /// Emits `OpLabel`.

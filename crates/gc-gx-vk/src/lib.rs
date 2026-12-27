@@ -20,128 +20,262 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use gc_gx::bp::{BpState, PixelFormat, reg};
-use gc_gx::cp::CpState;
+use gc_gx::cp::{CpState, RawGpuVertex};
 use gc_gx::events::{DrawPacket, EfbCopyRequest, GxEventSink, Primitive};
 use gc_gx::fifo::{GxFrontend, GxState};
 use gc_gx::pe::PeState;
 use gc_gx::texture::{XfbScratch, encode_efb_to_xfb};
-use gc_gx::xf::{OutputVertex, XfState};
+use gc_gx::xf::XfState;
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
 
 use crate::cache::{PipelineKey, ResolvedTexture, TextureCache};
-use crate::shaders::{GpuVertex, TevUniforms};
+use crate::shaders::{GpuVertex, TevUniforms, XF_HDR_WORDS};
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 pub use crate::worker::WorkerInitInfo;
 use crate::worker::{
     BoundTexSlot, EfbClearCmd, GpuDrawCall, GpuEfbCopyTexCmd, GxBatchOp, GxCmd, GxFrameBatch,
-    MAX_SLOT_DRAWS, MAX_SLOT_EFB_COPIES, MAX_SLOT_INDICES, MAX_SLOT_VERTICES, TextureUpload,
-    pack_sampler_idx, spawn_worker,
+    MAX_SLOT_DRAWS, MAX_SLOT_EFB_COPIES, MAX_SLOT_INDICES, MAX_SLOT_VERTICES,
+    MAX_SLOT_XF_POOL_WORDS, TextureUpload, pack_sampler_idx, spawn_worker,
 };
 
-/// Fast snapshot of the GX state used by the most recent draw call so consecutive
-/// display-list primitives with identical state coalesce in ~35 ns without rebuilding
-/// `TevUniforms`, recomputing `PipelineKey`, or looking up `TextureCache`.
-#[derive(Clone, Debug)]
+/// O(1) generation-counter snapshot of the most recent draw call so consecutive
+/// display-list primitives with identical BP/viewport state coalesce in ~3 ns
+/// even when XF matrices, lights, or material colors change between every object
+/// (because each vertex carries its own `XfPool` header offset!).
+#[derive(Clone, Copy, Debug, Default)]
 struct LastDrawState {
     valid: bool,
-    bp_regs: [u32; 256],
-    tev_colors: [[i16; 4]; 4],
-    tev_konst: [[i16; 4]; 4],
-    tex_unit_words: [[u32; 7]; 8],
-    vp_bits: [u32; 6],
+    bp_gen: u64,
+    vp_gen: u64,
     prim_is_pt_line: bool,
     tex_epoch: u64,
     render_scale: u32,
 }
 
-impl Default for LastDrawState {
-    fn default() -> Self {
-        Self {
-            valid: false,
-            bp_regs: [0; 256],
-            tev_colors: [[0; 4]; 4],
-            tev_konst: [[0; 4]; 4],
-            tex_unit_words: [[0; 7]; 8],
-            vp_bits: [0; 6],
-            prim_is_pt_line: false,
-            tex_epoch: 0,
-            render_scale: 0,
-        }
-    }
-}
-
 impl LastDrawState {
     #[inline]
-    fn matches(
+    const fn matches(
         &self,
-        xf: &XfState,
-        bp: &BpState,
+        vp_gen: u64,
+        bp_gen: u64,
         prim_is_pt_line: bool,
         tex_epoch: u64,
         render_scale: u32,
     ) -> bool {
-        if !self.valid
-            || self.prim_is_pt_line != prim_is_pt_line
-            || self.tex_epoch != tex_epoch
-            || self.render_scale != render_scale
-        {
-            return false;
-        }
-        let vp = [
-            xf.viewport.wd.to_bits(),
-            xf.viewport.ht.to_bits(),
-            xf.viewport.z_range.to_bits(),
-            xf.viewport.x_orig.to_bits(),
-            xf.viewport.y_orig.to_bits(),
-            xf.viewport.far_z.to_bits(),
-        ];
-        if self.vp_bits != vp
-            || self.tev_colors != bp.tev_colors
-            || self.tev_konst != bp.tev_konst
-            || self.bp_regs != bp.regs
-        {
-            return false;
-        }
-        for (i, tu) in bp.tex_units.iter().enumerate() {
-            let cur = [tu.mode0, tu.mode1, tu.image0, tu.image1, tu.image2, tu.image3, tu.tlut];
-            if self.tex_unit_words[i] != cur {
-                return false;
-            }
-        }
-        true
+        self.valid
+            && self.bp_gen == bp_gen
+            && self.vp_gen == vp_gen
+            && self.prim_is_pt_line == prim_is_pt_line
+            && self.tex_epoch == tex_epoch
+            && self.render_scale == render_scale
     }
 
     #[inline]
     fn capture(
         &mut self,
-        xf: &XfState,
-        bp: &BpState,
+        vp_gen: u64,
+        bp_gen: u64,
         prim_is_pt_line: bool,
         tex_epoch: u64,
         render_scale: u32,
     ) {
         self.valid = true;
-        self.bp_regs = bp.regs;
-        self.tev_colors = bp.tev_colors;
-        self.tev_konst = bp.tev_konst;
-        for (i, tu) in bp.tex_units.iter().enumerate() {
-            self.tex_unit_words[i] =
-                [tu.mode0, tu.mode1, tu.image0, tu.image1, tu.image2, tu.image3, tu.tlut];
-        }
-        self.vp_bits = [
-            xf.viewport.wd.to_bits(),
-            xf.viewport.ht.to_bits(),
-            xf.viewport.z_range.to_bits(),
-            xf.viewport.x_orig.to_bits(),
-            xf.viewport.y_orig.to_bits(),
-            xf.viewport.far_z.to_bits(),
-        ];
+        self.bp_gen = bp_gen;
+        self.vp_gen = vp_gen;
         self.prim_is_pt_line = prim_is_pt_line;
         self.tex_epoch = tex_epoch;
         self.render_scale = render_scale;
+    }
+}
+
+/// Incremental arena allocator into `batch.xf_pool` (`Vec<[u32; 4]>`), appending
+/// ONLY the XF sub-blocks (`pos_matrices`, `normal_matrices`, `post_matrices`,
+/// `lights`) whose generation counters advanced since the previous draw, plus a
+/// compact 18-word (`288`-byte) draw header!
+#[derive(Clone, Copy, Debug, Default)]
+struct XfUniformCache {
+    batch_valid: bool,
+    last_hdr_off: u32,
+    pos_off: u32,
+    norm_off: u32,
+    post_off: u32,
+    lights_off: u32,
+    pos_mtx_gen: u64,
+    norm_mtx_gen: u64,
+    post_mtx_gen: u64,
+    lights_gen: u64,
+    regs_gen: u64,
+    bp_tc_gen: u64,
+}
+
+#[inline]
+fn f4_to_u4(v: [f32; 4]) -> [u32; 4] {
+    [v[0].to_bits(), v[1].to_bits(), v[2].to_bits(), v[3].to_bits()]
+}
+
+impl XfUniformCache {
+    #[inline]
+    fn invalidate_batch(&mut self) {
+        self.batch_valid = false;
+    }
+
+    #[inline]
+    fn reset_all(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Ensures the current `xf` + `bp` texgen state is present in `xf_pool`,
+    /// returning the `uvec4` word offset of its 18-word header with zero copies
+    /// when unchanged.
+    #[inline]
+    fn sync_and_push(&mut self, xf: &XfState, bp: &BpState, xf_pool: &mut Vec<[u32; 4]>) -> u32 {
+        let fresh = !self.batch_valid;
+        let pos_dirty = fresh || self.pos_mtx_gen != xf.pos_mtx_gen;
+        let norm_dirty = fresh || self.norm_mtx_gen != xf.norm_mtx_gen;
+        let post_dirty = fresh || self.post_mtx_gen != xf.post_mtx_gen;
+        let lights_dirty = fresh || self.lights_gen != xf.lights_gen;
+        let regs_dirty = fresh || self.regs_gen != xf.regs_gen;
+        let tc_dirty = fresh || self.bp_tc_gen != bp.tex_coord_gen;
+
+        if !(pos_dirty || norm_dirty || post_dirty || lights_dirty || regs_dirty || tc_dirty) {
+            return self.last_hdr_off;
+        }
+
+        if pos_dirty {
+            self.pos_mtx_gen = xf.pos_mtx_gen;
+            self.pos_off = xf_pool.len() as u32;
+            let (rows, _) = xf.pos_matrices.as_chunks::<4>();
+            xf_pool.extend(rows.iter().map(|&r| f4_to_u4(r)));
+        }
+        if norm_dirty {
+            self.norm_mtx_gen = xf.norm_mtx_gen;
+            self.norm_off = xf_pool.len() as u32;
+            let (rows, _) = xf.normal_matrices.as_chunks::<3>();
+            xf_pool.extend(rows.iter().map(|&r| f4_to_u4([r[0], r[1], r[2], 0.0])));
+        }
+        if post_dirty {
+            self.post_mtx_gen = xf.post_mtx_gen;
+            self.post_off = xf_pool.len() as u32;
+            let (rows, _) = xf.post_matrices.as_chunks::<4>();
+            xf_pool.extend(rows.iter().map(|&r| f4_to_u4(r)));
+        }
+        if lights_dirty {
+            self.lights_gen = xf.lights_gen;
+            self.lights_off = xf_pool.len() as u32;
+            xf_pool.reserve(40);
+            for l in &xf.lights {
+                xf_pool.push(f4_to_u4([
+                    f32::from(l.color[0]),
+                    f32::from(l.color[1]),
+                    f32::from(l.color[2]),
+                    f32::from(l.color[3]),
+                ]));
+                xf_pool.push(f4_to_u4([l.cos_att[0], l.cos_att[1], l.cos_att[2], 0.0]));
+                xf_pool.push(f4_to_u4([l.dist_att[0], l.dist_att[1], l.dist_att[2], 0.0]));
+                xf_pool.push(f4_to_u4([l.pos[0], l.pos[1], l.pos[2], 0.0]));
+                xf_pool.push(f4_to_u4([l.dir[0], l.dir[1], l.dir[2], 0.0]));
+            }
+        }
+        self.regs_gen = xf.regs_gen;
+        self.bp_tc_gen = bp.tex_coord_gen;
+
+        let hdr_off = xf_pool.len() as u32;
+        xf_pool.reserve(XF_HDR_WORDS);
+
+        // 0: sub-block offsets
+        xf_pool.push([self.pos_off, self.norm_off, self.post_off, self.lights_off]);
+        // 1..2: projection + ortho + y_flip
+        let p = &xf.projection.raw;
+        xf_pool.push(f4_to_u4([p[0], p[1], p[2], p[3]]));
+        xf_pool.push(f4_to_u4([
+            p[4],
+            p[5],
+            if xf.projection.ortho { 1.0 } else { 0.0 },
+            if xf.viewport.ht < 0.0 { -1.0 } else { 1.0 },
+        ]));
+        // 3: meta
+        let flags = u32::from(xf.dual_tex_enabled)
+            | (u32::from(xf.need_norm0()) << 1)
+            | (u32::from(xf.need_ntb()) << 2)
+            | (u32::from(xf.post_skip_mask()) << 8);
+        xf_pool.push([
+            (xf.num_chan as usize).min(2) as u32,
+            (xf.num_tex_gen as usize).min(8) as u32,
+            flags,
+            0,
+        ]);
+        // 4..5: amb_color[0..2]
+        for amb in xf.amb_color {
+            let a = amb.to_be_bytes();
+            xf_pool.push(f4_to_u4([
+                f32::from(a[0]),
+                f32::from(a[1]),
+                f32::from(a[2]),
+                f32::from(a[3]),
+            ]));
+        }
+        // 6..7: mat_color[0..2]
+        for mat in xf.mat_color {
+            let m = mat.to_be_bytes();
+            xf_pool.push(f4_to_u4([
+                f32::from(m[0]),
+                f32::from(m[1]),
+                f32::from(m[2]),
+                f32::from(m[3]),
+            ]));
+        }
+        // 8: chan_ctrl
+        xf_pool.push([xf.color_chan[0], xf.color_chan[1], xf.alpha_chan[0], xf.alpha_chan[1]]);
+        // 9..10: tex_mtx_info
+        xf_pool.push([
+            xf.tex_mtx_info[0],
+            xf.tex_mtx_info[1],
+            xf.tex_mtx_info[2],
+            xf.tex_mtx_info[3],
+        ]);
+        xf_pool.push([
+            xf.tex_mtx_info[4],
+            xf.tex_mtx_info[5],
+            xf.tex_mtx_info[6],
+            xf.tex_mtx_info[7],
+        ]);
+        // 11..12: post_mtx_info
+        xf_pool.push([
+            xf.post_mtx_info[0],
+            xf.post_mtx_info[1],
+            xf.post_mtx_info[2],
+            xf.post_mtx_info[3],
+        ]);
+        xf_pool.push([
+            xf.post_mtx_info[4],
+            xf.post_mtx_info[5],
+            xf.post_mtx_info[6],
+            xf.post_mtx_info[7],
+        ]);
+        // 13..16: tex_scales
+        for i in 0..4 {
+            let t0 = &bp.tex_coords[i * 2];
+            let t1 = &bp.tex_coords[i * 2 + 1];
+            xf_pool.push(f4_to_u4([
+                ((t0.s & 0xFFFF) + 1) as f32,
+                ((t0.t & 0xFFFF) + 1) as f32,
+                ((t1.s & 0xFFFF) + 1) as f32,
+                ((t1.t & 0xFFFF) + 1) as f32,
+            ]));
+        }
+        // 17: line_pt
+        let lp = bp.regs[reg::LINE_PT_WIDTH as usize];
+        let line_half_ndc = ((lp & 0xFF).max(6) as f32) / (12.0 * 320.0);
+        let pt_rx = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 320.0);
+        let pt_ry = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 240.0);
+        xf_pool.push(f4_to_u4([line_half_ndc, pt_rx, pt_ry, 0.0]));
+
+        self.last_hdr_off = hdr_off;
+        self.batch_valid = true;
+        hdr_off
     }
 }
 
@@ -161,7 +295,8 @@ pub struct VulkanGxBackend {
     recycle_rx: mpsc::Receiver<GxFrameBatch>,
     worker_handle: Option<JoinHandle<()>>,
     active_batch: GxFrameBatch,
-    last_draw_state: Box<LastDrawState>,
+    last_draw_state: LastDrawState,
+    xf_cache: XfUniformCache,
     xfb_scratch: XfbScratch,
     xfb_rgba_scratch: Vec<u8>,
     last_rgba: Vec<u8>,
@@ -217,7 +352,8 @@ impl VulkanGxBackend {
             recycle_rx: spawned.recycle_rx,
             worker_handle: Some(spawned.handle),
             active_batch: GxFrameBatch::new(),
-            last_draw_state: Box::default(),
+            last_draw_state: LastDrawState::default(),
+            xf_cache: XfUniformCache::default(),
             xfb_scratch: XfbScratch::default(),
             xfb_rgba_scratch: Vec::with_capacity((EFB_WIDTH as usize) * (EFB_HEIGHT as usize) * 4),
             last_rgba: vec![0u8; (init_w as usize) * (init_h as usize) * 4],
@@ -267,6 +403,7 @@ impl VulkanGxBackend {
             tex_cache: &mut self.tex_cache,
             batch: &mut self.active_batch,
             last_draw_state: &mut self.last_draw_state,
+            xf_cache: &mut self.xf_cache,
             cmd_tx: &self.cmd_tx,
             recycle_rx: &self.recycle_rx,
             xfb_scratch: &mut self.xfb_scratch,
@@ -291,6 +428,7 @@ impl VulkanGxBackend {
             tex_cache: &mut self.tex_cache,
             batch: &mut self.active_batch,
             last_draw_state: &mut self.last_draw_state,
+            xf_cache: &mut self.xf_cache,
             cmd_tx: &self.cmd_tx,
             recycle_rx: &self.recycle_rx,
             xfb_scratch: &mut self.xfb_scratch,
@@ -414,6 +552,7 @@ impl VulkanGxBackend {
 
     fn take_active_batch(&mut self) -> GxFrameBatch {
         self.last_draw_state.valid = false;
+        self.xf_cache.invalidate_batch();
         let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
         std::mem::replace(&mut self.active_batch, replacement)
     }
@@ -496,6 +635,7 @@ impl GxBackend for VulkanGxBackend {
         self.tex_cache.invalidate_all();
         self.active_batch.clear();
         self.last_draw_state.valid = false;
+        self.xf_cache.reset_all();
         self.used_shared_present = false;
         self.snapshot_dirty = false;
         let (tx, rx) = mpsc::sync_channel(1);
@@ -515,6 +655,7 @@ struct VkBatchCollector<'a> {
     tex_cache: &'a mut TextureCache,
     batch: &'a mut GxFrameBatch,
     last_draw_state: &'a mut LastDrawState,
+    xf_cache: &'a mut XfUniformCache,
     cmd_tx: &'a mpsc::SyncSender<GxCmd>,
     recycle_rx: &'a mpsc::Receiver<GxFrameBatch>,
     xfb_scratch: &'a mut XfbScratch,
@@ -536,6 +677,7 @@ impl VkBatchCollector<'_> {
             return;
         }
         self.last_draw_state.valid = false;
+        self.xf_cache.invalidate_batch();
         let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
         let flushed = std::mem::replace(self.batch, replacement);
         let _ = self.cmd_tx.send(GxCmd::SubmitBatch { batch: flushed });
@@ -574,59 +716,33 @@ impl VkBatchCollector<'_> {
             }
         }
     }
-}
-
-impl GxEventSink for VkBatchCollector<'_> {
-    fn on_draw(
+    fn finish_draw(
         &mut self,
-        packet: DrawPacket<'_>,
-        _cp: &CpState,
+        primitive: Primitive,
+        first_index: u32,
+        index_count: u32,
         xf: &XfState,
         bp: &BpState,
-        _pe: &mut PeState,
         mem1: &[u8],
     ) {
-        let n = packet.vertices.len();
-        if n == 0 {
-            return;
-        }
-
-        // Flush batch early if approaching per-slot draw, vertex, or index limits.
-        let est_verts = match packet.primitive {
-            Primitive::Points => n.saturating_mul(4),
-            Primitive::Lines | Primitive::LineStrip => n.saturating_mul(4),
-            _ => n,
-        };
-        let est_indices = n.saturating_mul(6);
-        if self.batch.draws.len() >= MAX_SLOT_DRAWS
-            || self.batch.vertices.len().saturating_add(est_verts) >= MAX_SLOT_VERTICES
-            || self.batch.indices.len().saturating_add(est_indices) >= MAX_SLOT_INDICES
-        {
-            self.flush_batch_async();
-        }
-
-        let first_index = self.batch.indices.len() as u32;
-        emit_topology_indexed(
-            packet.primitive,
-            packet.vertices,
-            xf,
-            bp,
-            &mut self.batch.vertices,
-            &mut self.batch.indices,
-        );
-        let index_count = (self.batch.indices.len() as u32) - first_index;
         if index_count == 0 {
             return;
         }
 
-        // Fast ~35 ns draw-coalescing path: when BP/XF/viewport/epoch match the immediately
-        // preceding draw, extend its index range directly without rebuilding TevUniforms,
-        // PipelineKey, or querying TextureCache.
+        // Fast ~3 ns draw-coalescing path via O(1) generation counters: when BP/viewport/epoch
+        // match the immediately preceding draw, extend its index range directly even if XF
+        // matrices, lights, or material colors changed (each vertex carries its own `xf_hdr_off`).
         let prim_is_pt_line =
-            matches!(packet.primitive, Primitive::Lines | Primitive::LineStrip | Primitive::Points);
+            matches!(primitive, Primitive::Lines | Primitive::LineStrip | Primitive::Points);
         let tex_epoch = self.tex_cache.epoch();
         if let Some(&GxBatchOp::Draw(prev_idx)) = self.batch.ops.last()
-            && self.last_draw_state.matches(xf, bp, prim_is_pt_line, tex_epoch, self.render_scale)
+            && self.last_draw_state.matches(
+                xf.viewport_gen,
+                bp.generation,
+                prim_is_pt_line,
+                tex_epoch,
+                self.render_scale,
+            )
         {
             let prev = &mut self.batch.draws[prev_idx];
             if prev.first_index.saturating_add(prev.index_count) == first_index {
@@ -655,7 +771,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             }
         }
 
-        let key = PipelineKey::from_bp_with_prim(bp, packet.primitive, !self.use_specialized);
+        let key = PipelineKey::from_bp_with_prim(bp, primitive, !self.use_specialized);
         let uniforms = build_tev_uniforms(xf, bp, self.render_scale);
 
         let (x_off, y_off) = bp.scissor_offset();
@@ -670,7 +786,13 @@ impl GxEventSink for VkBatchCollector<'_> {
         let depth_range = [near_z, far_z];
         let scissor = [sc_l, sc_t, (sc_r - sc_l).max(1), (sc_b - sc_t).max(1)];
 
-        self.last_draw_state.capture(xf, bp, prim_is_pt_line, tex_epoch, self.render_scale);
+        self.last_draw_state.capture(
+            xf.viewport_gen,
+            bp.generation,
+            prim_is_pt_line,
+            tex_epoch,
+            self.render_scale,
+        );
 
         // Secondary coalescing check when an unrelated BP register changed without altering
         // effective PipelineKey/TevUniforms/textures.
@@ -701,6 +823,99 @@ impl GxEventSink for VkBatchCollector<'_> {
             bound_textures,
         });
         self.batch.ops.push(GxBatchOp::Draw(draw_idx));
+    }
+}
+
+impl GxEventSink for VkBatchCollector<'_> {
+    #[inline]
+    fn needs_cpu_xf_transform(&self) -> bool {
+        false
+    }
+
+    fn on_draw_raw(
+        &mut self,
+        primitive: Primitive,
+        vat: u8,
+        num_verts: usize,
+        vtx_bytes: &[u8],
+        cp: &CpState,
+        xf: &XfState,
+        bp: &BpState,
+        _pe: &mut PeState,
+        mem1: &[u8],
+    ) {
+        if num_verts == 0 {
+            return;
+        }
+        let est_verts = match primitive {
+            Primitive::Points | Primitive::Lines | Primitive::LineStrip => {
+                num_verts.saturating_mul(4)
+            }
+            _ => num_verts,
+        };
+        let est_indices = num_verts.saturating_mul(6);
+        if self.batch.draws.len() >= MAX_SLOT_DRAWS
+            || self.batch.xf_pool.len().saturating_add(256) >= MAX_SLOT_XF_POOL_WORDS
+            || self.batch.vertices.len().saturating_add(est_verts) >= MAX_SLOT_VERTICES
+            || self.batch.indices.len().saturating_add(est_indices) >= MAX_SLOT_INDICES
+        {
+            self.flush_batch_async();
+        }
+
+        let xf_hdr_off = self.xf_cache.sync_and_push(xf, bp, &mut self.batch.xf_pool);
+        let first_index = self.batch.indices.len() as u32;
+        emit_raw_topology_indexed(
+            primitive,
+            vat,
+            num_verts,
+            vtx_bytes,
+            xf_hdr_off,
+            cp,
+            mem1,
+            &mut self.batch.vertices,
+            &mut self.batch.indices,
+        );
+        let index_count = (self.batch.indices.len() as u32) - first_index;
+        self.finish_draw(primitive, first_index, index_count, xf, bp, mem1);
+    }
+
+    fn on_draw(
+        &mut self,
+        packet: DrawPacket<'_>,
+        _cp: &CpState,
+        xf: &XfState,
+        bp: &BpState,
+        _pe: &mut PeState,
+        mem1: &[u8],
+    ) {
+        let n = packet.vertices.len();
+        if n == 0 {
+            return;
+        }
+        let est_verts = match packet.primitive {
+            Primitive::Points | Primitive::Lines | Primitive::LineStrip => n.saturating_mul(4),
+            _ => n,
+        };
+        let est_indices = n.saturating_mul(6);
+        if self.batch.draws.len() >= MAX_SLOT_DRAWS
+            || self.batch.xf_pool.len().saturating_add(256) >= MAX_SLOT_XF_POOL_WORDS
+            || self.batch.vertices.len().saturating_add(est_verts) >= MAX_SLOT_VERTICES
+            || self.batch.indices.len().saturating_add(est_indices) >= MAX_SLOT_INDICES
+        {
+            self.flush_batch_async();
+        }
+
+        let xf_hdr_off = self.xf_cache.sync_and_push(xf, bp, &mut self.batch.xf_pool);
+        let first_index = self.batch.indices.len() as u32;
+        emit_input_topology_indexed(
+            packet.primitive,
+            packet.vertices,
+            xf_hdr_off,
+            &mut self.batch.vertices,
+            &mut self.batch.indices,
+        );
+        let index_count = (self.batch.indices.len() as u32) - first_index;
+        self.finish_draw(packet.primitive, first_index, index_count, xf, bp, mem1);
     }
 
     fn on_efb_copy(
@@ -750,6 +965,7 @@ impl GxEventSink for VkBatchCollector<'_> {
 
         // EFB-to-XFB presentation copy (`copy_to_xfb == true`).
         self.last_draw_state.valid = false;
+        self.xf_cache.invalidate_batch();
         let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
         let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
         let batch = std::mem::replace(self.batch, replacement);
@@ -851,11 +1067,11 @@ impl GxEventSink for VkBatchCollector<'_> {
     }
 
     fn on_tlut_load(&mut self, _bp: &BpState) {
-        // Bump epoch (O(1)): `resolve_unit` hashes TLUT bytes into `content_hash`, so
-        // paletted textures whose TLUT actually changed re-decode while unchanged ones
-        // and all non-paletted textures remain cached with zero GPU re-upload.
+        // Bump only the paletted TLUT epoch (O(1)): non-paletted textures remain O(1)-valid
+        // with zero re-hashing, while paletted textures re-verify their TLUT hash and
+        // re-decode ONLY if TLUT bytes actually changed.
         self.last_draw_state.valid = false;
-        self.tex_cache.bump_epoch();
+        self.tex_cache.bump_paletted_epoch();
     }
 
     fn on_tmem_preload(&mut self, _bp: &BpState) {
@@ -933,84 +1149,67 @@ fn write_rgba_to_xfb_mem1(
 }
 
 #[inline]
-fn to_gpu_vertex(v: &OutputVertex) -> GpuVertex {
-    const INV255: f32 = 1.0 / 255.0;
-    let mut uv = [[0.0f32; 4]; 8];
-    for i in 0..8 {
-        uv[i] = [v.tex_coords[i][0], v.tex_coords[i][1], v.tex_coords[i][2], 0.0];
-    }
-    GpuVertex {
-        clip_pos: v.clip_pos,
-        color0: [
-            v.color[0][0] * INV255,
-            v.color[0][1] * INV255,
-            v.color[0][2] * INV255,
-            v.color[0][3] * INV255,
+fn pack_input_vertex(v: &gc_gx::cp::InputVertex, xf_hdr_off: u32) -> RawGpuVertex {
+    let mtx_a = u32::from(v.pos_mtx & 0x3F)
+        | (u32::from(v.tex_mtx[0] & 0x3F) << 6)
+        | (u32::from(v.tex_mtx[1] & 0x3F) << 12)
+        | (u32::from(v.tex_mtx[2] & 0x3F) << 18)
+        | (u32::from(v.tex_mtx[3] & 0x3F) << 24);
+    let mtx_b = u32::from(v.tex_mtx[4] & 0x3F)
+        | (u32::from(v.tex_mtx[5] & 0x3F) << 6)
+        | (u32::from(v.tex_mtx[6] & 0x3F) << 12)
+        | (u32::from(v.tex_mtx[7] & 0x3F) << 18);
+    RawGpuVertex {
+        pos: v.position,
+        mtx_a,
+        nrm0: v.normal[0],
+        mtx_b,
+        nrm1: v.normal[1],
+        color0: u32::from_le_bytes(v.color[0]),
+        nrm2: v.normal[2],
+        color1: u32::from_le_bytes(v.color[1]),
+        uv_pairs: [
+            [v.tex_coords[0][0], v.tex_coords[0][1], v.tex_coords[1][0], v.tex_coords[1][1]],
+            [v.tex_coords[2][0], v.tex_coords[2][1], v.tex_coords[3][0], v.tex_coords[3][1]],
+            [v.tex_coords[4][0], v.tex_coords[4][1], v.tex_coords[5][0], v.tex_coords[5][1]],
+            [v.tex_coords[6][0], v.tex_coords[6][1], v.tex_coords[7][0], v.tex_coords[7][1]],
         ],
-        color1: [
-            v.color[1][0] * INV255,
-            v.color[1][1] * INV255,
-            v.color[1][2] * INV255,
-            v.color[1][3] * INV255,
-        ],
-        uv,
+        xf_meta: [xf_hdr_off, 0, 0, 0],
     }
 }
 
-fn emit_topology_indexed(
+#[inline]
+fn emit_indices_for_raw_range(
     prim: Primitive,
-    input_verts: &[gc_gx::cp::InputVertex],
-    xf: &XfState,
-    bp: &BpState,
+    base: u32,
+    count: usize,
     out_verts: &mut Vec<GpuVertex>,
     out_indices: &mut Vec<u32>,
 ) {
-    let n = input_verts.len();
     match prim {
         Primitive::Quads | Primitive::Quads2 => {
-            if n < 4 {
-                return;
-            }
-            let base = out_verts.len() as u32;
-            let count = n & !3;
-            out_verts.reserve(count);
-            for v in &input_verts[..count] {
-                out_verts.push(to_gpu_vertex(&xf.transform_vertex(v, bp)));
-            }
-            out_indices.reserve((count / 4) * 6);
+            let valid = count & !3;
+            out_indices.reserve((valid / 4) * 6);
             let mut i = 0u32;
-            while i + 3 < count as u32 {
+            while i + 3 < valid as u32 {
                 let b = base + i;
                 out_indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
                 i += 4;
             }
         }
         Primitive::Triangles => {
-            if n < 3 {
-                return;
-            }
-            let base = out_verts.len() as u32;
-            let count = (n / 3) * 3;
-            out_verts.reserve(count);
-            for v in &input_verts[..count] {
-                out_verts.push(to_gpu_vertex(&xf.transform_vertex(v, bp)));
-            }
-            out_indices.reserve(count);
-            for i in 0..count as u32 {
+            let valid = (count / 3) * 3;
+            out_indices.reserve(valid);
+            for i in 0..valid as u32 {
                 out_indices.push(base + i);
             }
         }
         Primitive::TriangleStrip => {
-            if n < 3 {
+            if count < 3 {
                 return;
             }
-            let base = out_verts.len() as u32;
-            out_verts.reserve(n);
-            for v in input_verts {
-                out_verts.push(to_gpu_vertex(&xf.transform_vertex(v, bp)));
-            }
-            out_indices.reserve((n - 2) * 3);
-            for i in 2..n as u32 {
+            out_indices.reserve((count - 2) * 3);
+            for i in 2..count as u32 {
                 if (i & 1) == 0 {
                     out_indices.extend_from_slice(&[base + i - 2, base + i - 1, base + i]);
                 } else {
@@ -1019,79 +1218,140 @@ fn emit_topology_indexed(
             }
         }
         Primitive::TriangleFan => {
-            if n < 3 {
+            if count < 3 {
                 return;
             }
-            let base = out_verts.len() as u32;
-            out_verts.reserve(n);
-            for v in input_verts {
-                out_verts.push(to_gpu_vertex(&xf.transform_vertex(v, bp)));
-            }
-            out_indices.reserve((n - 2) * 3);
-            for i in 2..n as u32 {
+            out_indices.reserve((count - 2) * 3);
+            for i in 2..count as u32 {
                 out_indices.extend_from_slice(&[base, base + i - 1, base + i]);
             }
         }
         Primitive::Lines | Primitive::LineStrip => {
-            if n < 2 {
+            if count < 2 {
                 return;
             }
-            let lp = bp.regs[reg::LINE_PT_WIDTH as usize];
-            let half_ndc = ((lp & 0xFF).max(6) as f32) / (12.0 * 320.0);
+            // Duplicate the `count` decoded vertices with corner_code=1 (+Y line thickness offset)
+            let b_us = base as usize;
+            let dup_base = out_verts.len() as u32;
+            out_verts.reserve(count);
+            for k in 0..count {
+                let mut v = out_verts[b_us + k];
+                v.mtx_b = (v.mtx_b & 0x00FF_FFFF) | (1u32 << 24);
+                out_verts.push(v);
+            }
             let step = if prim == Primitive::Lines { 2 } else { 1 };
-            let mut i = 0;
-            while i + 1 < n {
-                let a = to_gpu_vertex(&xf.transform_vertex(&input_verts[i], bp));
-                let b = to_gpu_vertex(&xf.transform_vertex(&input_verts[i + 1], bp));
-                let mut a2 = a;
-                a2.clip_pos[1] += half_ndc * a.clip_pos[3];
-                let mut b2 = b;
-                b2.clip_pos[1] += half_ndc * b.clip_pos[3];
-                let base = out_verts.len() as u32;
-                out_verts.extend_from_slice(&[a, b, b2, a2]);
-                out_indices.extend_from_slice(&[
-                    base,
-                    base + 1,
-                    base + 2,
-                    base,
-                    base + 2,
-                    base + 3,
-                ]);
+            let mut i = 0u32;
+            while i + 1 < count as u32 {
+                let a = base + i;
+                let b_v = base + i + 1;
+                let a2 = dup_base + i;
+                let b2 = dup_base + i + 1;
+                out_indices.extend_from_slice(&[a, b_v, b2, a, b2, a2]);
                 i += step;
             }
         }
         Primitive::Points => {
-            let lp = bp.regs[reg::LINE_PT_WIDTH as usize];
-            let rx = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 320.0);
-            let ry = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 240.0);
-            for v in input_verts {
-                let c = to_gpu_vertex(&xf.transform_vertex(v, bp));
-                let w = c.clip_pos[3];
-                let mut ll = c;
-                ll.clip_pos[0] -= rx * w;
-                ll.clip_pos[1] -= ry * w;
-                let mut lr = c;
-                lr.clip_pos[0] += rx * w;
-                lr.clip_pos[1] -= ry * w;
-                let mut ur = c;
-                ur.clip_pos[0] += rx * w;
-                ur.clip_pos[1] += ry * w;
-                let mut ul = c;
-                ul.clip_pos[0] -= rx * w;
-                ul.clip_pos[1] += ry * w;
-                let base = out_verts.len() as u32;
-                out_verts.extend_from_slice(&[ll, ul, lr, ur]);
-                out_indices.extend_from_slice(&[
-                    base,
-                    base + 1,
-                    base + 2,
-                    base + 3,
-                    base + 2,
-                    base + 1,
-                ]);
+            // Expand each decoded point vertex into 4 quad corners (corner codes 2..=5).
+            let b_us = base as usize;
+            out_verts.reserve(count * 3);
+            out_indices.reserve(count * 6);
+            for k in 0..count {
+                let mut ll = out_verts[b_us + k];
+                let clean_b = ll.mtx_b & 0x00FF_FFFF;
+                ll.mtx_b = clean_b | (2u32 << 24);
+                out_verts[b_us + k] = ll;
+                let mut lr = ll;
+                lr.mtx_b = clean_b | (3u32 << 24);
+                let mut ur = ll;
+                ur.mtx_b = clean_b | (4u32 << 24);
+                let mut ul = ll;
+                ul.mtx_b = clean_b | (5u32 << 24);
+                let p_ll = base + k as u32;
+                let p_lr = out_verts.len() as u32;
+                out_verts.extend_from_slice(&[lr, ur, ul]);
+                let p_ur = p_lr + 1;
+                let p_ul = p_lr + 2;
+                out_indices.extend_from_slice(&[p_ll, p_ul, p_lr, p_ur, p_lr, p_ul]);
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_raw_topology_indexed(
+    prim: Primitive,
+    vat: u8,
+    num_verts: usize,
+    vtx_bytes: &[u8],
+    xf_hdr_off: u32,
+    cp: &CpState,
+    mem1: &[u8],
+    out_verts: &mut Vec<GpuVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let valid_count = match prim {
+        Primitive::Quads | Primitive::Quads2 => num_verts & !3,
+        Primitive::Triangles => (num_verts / 3) * 3,
+        Primitive::TriangleStrip | Primitive::TriangleFan => {
+            if num_verts < 3 {
+                0
+            } else {
+                num_verts
+            }
+        }
+        Primitive::Lines | Primitive::LineStrip => {
+            if num_verts < 2 {
+                0
+            } else {
+                num_verts
+            }
+        }
+        Primitive::Points => num_verts,
+    };
+    if valid_count == 0 {
+        return;
+    }
+    let base = out_verts.len() as u32;
+    cp.decode_vertices_raw(vtx_bytes, valid_count, vat, xf_hdr_off, mem1, out_verts);
+    emit_indices_for_raw_range(prim, base, valid_count, out_verts, out_indices);
+}
+
+fn emit_input_topology_indexed(
+    prim: Primitive,
+    input_verts: &[gc_gx::cp::InputVertex],
+    xf_hdr_off: u32,
+    out_verts: &mut Vec<GpuVertex>,
+    out_indices: &mut Vec<u32>,
+) {
+    let n = input_verts.len();
+    let valid_count = match prim {
+        Primitive::Quads | Primitive::Quads2 => n & !3,
+        Primitive::Triangles => (n / 3) * 3,
+        Primitive::TriangleStrip | Primitive::TriangleFan => {
+            if n < 3 {
+                0
+            } else {
+                n
+            }
+        }
+        Primitive::Lines | Primitive::LineStrip => {
+            if n < 2 {
+                0
+            } else {
+                n
+            }
+        }
+        Primitive::Points => n,
+    };
+    if valid_count == 0 {
+        return;
+    }
+    let base = out_verts.len() as u32;
+    out_verts.reserve(valid_count);
+    for v in &input_verts[..valid_count] {
+        out_verts.push(pack_input_vertex(v, xf_hdr_off));
+    }
+    emit_indices_for_raw_range(prim, base, valid_count, out_verts, out_indices);
 }
 
 fn build_tev_uniforms(xf: &XfState, bp: &BpState, render_scale: u32) -> TevUniforms {
@@ -2193,5 +2453,299 @@ mod tests {
             let present = shared.expect("expected shared frame from preserved XFB snapshot");
             assert_eq!(present.frame.size, (640, 480));
         }
+    }
+
+    #[test]
+    fn headless_vulkan_gpu_xf_lighting_dual_tex_points_and_coalescing() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let mut mem1 = vec![0u8; 0x20_0000];
+        // 4x4 RGBA8 checkerboard texture at 0x4000:
+        // top half (y=0..2): RED, bottom half (y=2..4): GREEN.
+        for y in 0..4usize {
+            for x in 0..4usize {
+                let idx = (y * 4 + x) * 2;
+                let is_green = y >= 2;
+                mem1[0x4000 + idx] = 255; // A
+                mem1[0x4000 + idx + 1] = if is_green { 0 } else { 255 }; // R
+                mem1[0x4000 + 32 + idx] = if is_green { 255 } else { 0 }; // G
+                mem1[0x4000 + 32 + idx + 1] = 0; // B
+            }
+        }
+
+        let mut fifo = Vec::new();
+        let push_cp = |buf: &mut Vec<u8>, sub: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(sub);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val24: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.push(reg);
+            buf.push(((val24 >> 16) & 0xFF) as u8);
+            buf.push(((val24 >> 8) & 0xFF) as u8);
+            buf.push((val24 & 0xFF) as u8);
+        };
+        let push_xf = |buf: &mut Vec<u8>, base: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            let hdr = (((words.len() as u32) - 1) << 16) | u32::from(base);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+
+        // Load two position matrices:
+        // Slot 0 (idx 0): translate (-0.5, 0.0, 0.0)
+        // Slot 1 (idx 3 -> offset 12): translate (+0.5, 0.0, 0.0)
+        let mtx_left: [u32; 12] = [
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            (-0.5f32).to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+        ];
+        let mtx_right: [u32; 12] = [
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.5f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+        ];
+        push_xf(&mut fifo, 0x0000, &mtx_left);
+        push_xf(&mut fifo, 0x000C, &mtx_right);
+        // Load identity normal matrices for slots 3 (0x0409) and 6 (0x0412) too.
+        let nrm_ident: [u32; 9] = [
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+        ];
+        push_xf(&mut fifo, 0x0409, &nrm_ident);
+        push_xf(&mut fifo, 0x0412, &nrm_ident);
+
+        // Dual-texgen post-matrix 0 (XF 0x0500): translate T by +0.75 so input UV (0.25, 0.0)
+        // maps into the bottom GREEN half of the checkerboard texture!
+        let post_mtx: [u32; 12] = [
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+            0.75f32.to_bits(),
+            0.0f32.to_bits(),
+            0.0f32.to_bits(),
+            1.0f32.to_bits(),
+            0.0f32.to_bits(),
+        ];
+        push_xf(&mut fifo, 0x0500, &post_mtx);
+
+        // XF lighting: 1 color channel, material=register(0xFF8040FF), ambient=0,
+        // light 0 white at (0, 0, 10), diffuse=Clamp(2), attn=Dir(2).
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut fifo, xf::addr::MAT_COLOR_0, &[0xFF80_40FF]);
+        push_xf(&mut fifo, xf::addr::AMB_COLOR_0, &[0x0000_00FF]);
+        push_xf(&mut fifo, xf::addr::COLOR_CHAN_0, &[(1 << 1) | (1 << 2) | (2 << 7) | (2 << 9)]);
+        push_xf(&mut fifo, xf::addr::ALPHA_CHAN_0, &[0]);
+        push_xf(&mut fifo, xf::addr::LIGHTS + 3, &[0xFFFF_FFFF]);
+        push_xf(
+            &mut fifo,
+            xf::addr::LIGHTS + 10,
+            &[0.0f32.to_bits(), 0.0f32.to_bits(), 10.0f32.to_bits()],
+        );
+        push_xf(&mut fifo, xf::addr::NUM_TEX_GENS, &[1]);
+        push_xf(&mut fifo, xf::addr::DUAL_TEX, &[1]);
+        push_xf(&mut fifo, xf::addr::TEX_MTX_INFO, &[5 << 7]); // Regular ST from Tex0
+        push_xf(&mut fifo, xf::addr::POST_MTX_INFO, &[0]); // post_mtx idx 0
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1,
+            ],
+        );
+
+        // BP: TEV stage 0 multiplies TexColor * RasColor (left/right quads)
+        push_bp(&mut fifo, bp::reg::GENMODE, 1 | (1 << 4));
+        push_bp(&mut fifo, bp::reg::SU_SSIZE, 3);
+        push_bp(&mut fifo, bp::reg::SU_SSIZE + 1, 3);
+        push_bp(&mut fifo, 0x88, 3 | (3 << 10) | (6 << 20)); // unit 0: 4x4 RGBA8
+        push_bp(&mut fifo, 0x94, 0x4000 >> 5);
+        push_bp(&mut fifo, bp::reg::TREF, 1 << 6);
+        // a=ZERO(15), b=TEXC(8), c=RASC(10), d=ZERO(15), clamp=1
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            15 | (10 << 4) | (8 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+
+        // CP: PosMatIdx + Pos XYZ F32 + Normal F32 + Tex0 ST F32
+        push_cp(&mut fifo, 0x50, 1 | (1 << 9) | (1 << 11));
+        push_cp(&mut fifo, 0x60, 1);
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (4 << 10) | (1 << 21) | (4 << 22));
+
+        let push_lit_quad = |buf: &mut Vec<u8>, pos_mtx: u8| {
+            buf.push(0x80); // GX_DRAW_QUADS
+            buf.extend_from_slice(&4u16.to_be_bytes());
+            for p in [[-0.2f32, 0.2, -0.5], [-0.2, -0.2, -0.5], [0.2, -0.2, -0.5], [0.2, 0.2, -0.5]]
+            {
+                buf.push(pos_mtx);
+                for f in p {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+                for f in [0.0f32, 0.0, 1.0] {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+                // Input UV (0.25, 0.0) -> dual-tex post-matrix shifts T to 0.75 (GREEN half)
+                for f in [0.25f32, 0.0] {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+            }
+        };
+
+        // Draw 1 (left, pos_mtx=0) + XF pos_matrix write + Draw 2 (right, pos_mtx=3):
+        // Both share identical BP state so unified XfPool must coalesce them into ONE GpuDrawCall!
+        push_lit_quad(&mut fifo, 0);
+        // Mutate an unused pos_matrix slot (offset 24) to force xf.generation bump between draws.
+        push_xf(&mut fifo, 0x0018, &[1.0f32.to_bits()]);
+        push_lit_quad(&mut fifo, 3);
+
+        // First submit ONLY the two coalesced quads to VulkanGxBackend and verify active_batch.draws.len() == 1!
+        let mut vk_gx =
+            VulkanGxBackend::new(GxRenderConfig::default()).expect("Vulkan init failed");
+        let mut vk_mem1 = mem1.clone();
+        vk_gx.submit_fifo_with_mem(&fifo, &mut vk_mem1);
+        assert_eq!(
+            vk_gx.active_batch.draws.len(),
+            1,
+            "expected consecutive draws across XF pos_matrix writes to coalesce into 1 GpuDrawCall"
+        );
+
+        // Now add a white Point sprite at screen center (320, 240) and EFB-to-XFB copy.
+        let mut fifo_tail = Vec::new();
+        push_xf(&mut fifo_tail, xf::addr::MAT_COLOR_0, &[0xFFFF_FFFF]);
+        push_bp(&mut fifo_tail, bp::reg::TREF, 0);
+        push_bp(
+            &mut fifo_tail,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(&mut fifo_tail, bp::reg::LINE_PT_WIDTH, (48 << 8) | 12); // 8px point sprite
+        // Use identity pos_matrix slot 6 (offset 24): put identity at offset 24
+        push_xf(
+            &mut fifo_tail,
+            0x0018,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+            ],
+        );
+        fifo_tail.push(0xB8); // GX_DRAW_POINTS
+        fifo_tail.extend_from_slice(&1u16.to_be_bytes());
+        fifo_tail.push(6); // PosMatIdx = 6 (identity at offset 24)
+        for f in [0.0f32, 0.0, -0.5] {
+            fifo_tail.extend_from_slice(&f.to_be_bytes());
+        }
+        for f in [0.0f32, 0.0, 1.0] {
+            fifo_tail.extend_from_slice(&f.to_be_bytes());
+        }
+        for f in [0.0f32, 0.0] {
+            fifo_tail.extend_from_slice(&f.to_be_bytes());
+        }
+
+        push_bp(&mut fifo_tail, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo_tail, bp::reg::EFB_WH, (479 << 10) | 639);
+        push_bp(&mut fifo_tail, bp::reg::EFB_ADDR, 0x0001_0000 >> 5);
+        push_bp(&mut fifo_tail, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo_tail, bp::reg::COPY_Y_SCALE, 256);
+        push_bp(&mut fifo_tail, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | 3);
+
+        vk_gx.submit_fifo_with_mem(&fifo_tail, &mut vk_mem1);
+        let mut vk_rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut vk_rgba);
+        assert_eq!((w, h), (640, 480));
+
+        // Compare pixel-for-pixel against SoftwareGx!
+        let mut sw = SoftwareGx::new(GxRenderConfig::default());
+        let mut sw_mem1 = mem1;
+        sw.submit_fifo_with_mem(&fifo, &mut sw_mem1);
+        sw.submit_fifo_with_mem(&fifo_tail, &mut sw_mem1);
+        let mut sw_rgba = Vec::new();
+        sw.readout_rgba(&mut sw_rgba);
+
+        // Left (160, 240) and Right (480, 240): GREEN texture (0, 255, 0) * lit material (255, 128, 64)
+        // = (0, ~128, 0) proving PosMatIdx + GPU XF lighting + Dual-Tex post-matrix all match SoftwareGx!
+        for (label, x) in [("left", 160usize), ("right", 480usize)] {
+            let p = (240 * 640 + x) * 4;
+            assert!(
+                sw_rgba[p] < 10 && (115..=140).contains(&sw_rgba[p + 1]) && sw_rgba[p + 2] < 10,
+                "SoftwareGx {label} lit+dual-tex pixel unexpected: {:?}",
+                &sw_rgba[p..p + 4]
+            );
+            assert!(
+                vk_rgba[p] < 10
+                    && vk_rgba[p + 1].abs_diff(sw_rgba[p + 1]) <= 4
+                    && vk_rgba[p + 2] < 10,
+                "Vulkan {label} GPU-XF parity mismatch: vk={:?} sw={:?}",
+                &vk_rgba[p..p + 4],
+                &sw_rgba[p..p + 4]
+            );
+        }
+
+        // Center (320, 240): white 8px point sprite expanded in GPU-XF vertex shader!
+        let center = (240 * 640 + 320) * 4;
+        assert!(
+            vk_rgba[center] > 240 && vk_rgba[center + 1] > 240 && vk_rgba[center + 2] > 240,
+            "Vulkan point sprite mismatch: vk={:?} sw={:?}",
+            &vk_rgba[center..center + 4],
+            &sw_rgba[center..center + 4]
+        );
     }
 }

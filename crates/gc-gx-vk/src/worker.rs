@@ -20,12 +20,14 @@ use crate::shaders::{EfbCopyParams, GpuVertex, PostParams, TevUniforms};
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{Buffer, BufferMem, DeviceInfo, Image2D, UBO_SLOT_STRIDE, VkContext};
 
-/// Vertex buffer capacity per frame slot (`131,072` vertices = ~22 MiB).
+/// Vertex buffer capacity per frame slot (`131,072` raw GPU vertices = 18 MiB).
 pub(crate) const MAX_SLOT_VERTICES: usize = 131_072;
 /// Index buffer capacity per frame slot (`524,288` indices = 2 MiB).
 pub(crate) const MAX_SLOT_INDICES: usize = 524_288;
 /// Uniform slot count per frame slot (`4,096` draws x `1280` bytes = 5 MiB).
 pub(crate) const MAX_SLOT_DRAWS: usize = 4096;
+/// Unified GPU `XfPool` capacity in 16-byte `uvec4` words per frame slot (`524,288` = 8 MiB).
+pub(crate) const MAX_SLOT_XF_POOL_WORDS: usize = 524_288;
 /// Maximum per-slot distinct texture binding descriptor sets.
 const MAX_SLOT_GFX_SETS: u32 = MAX_SLOT_DRAWS as u32;
 /// Maximum GPU EFB-to-Texture ops per frame slot (`64` x `256` bytes = 16 KiB UBO).
@@ -116,6 +118,7 @@ pub(crate) enum GxBatchOp {
 pub(crate) struct GxFrameBatch {
     pub(crate) vertices: Vec<GpuVertex>,
     pub(crate) indices: Vec<u32>,
+    pub(crate) xf_pool: Vec<[u32; 4]>,
     pub(crate) draws: Vec<GpuDrawCall>,
     pub(crate) ops: Vec<GxBatchOp>,
     pub(crate) texture_uploads: Vec<TextureUpload>,
@@ -127,6 +130,7 @@ impl GxFrameBatch {
         Self {
             vertices: Vec::with_capacity(8192),
             indices: Vec::with_capacity(16384),
+            xf_pool: Vec::with_capacity(16384),
             draws: Vec::with_capacity(512),
             ops: Vec::with_capacity(512),
             texture_uploads: Vec::with_capacity(32),
@@ -137,6 +141,7 @@ impl GxFrameBatch {
     pub(crate) fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
+        self.xf_pool.clear();
         self.draws.clear();
         self.ops.clear();
         self.texture_uploads.clear();
@@ -284,6 +289,7 @@ struct FrameSlot {
     fence: vk::Fence,
     vtx_buf: Buffer,
     idx_buf: Buffer,
+    xf_buf: Buffer,
     ubo_buf: Buffer,
     post_ubo: Buffer,
     efb_copy_ubo: Buffer,
@@ -1036,6 +1042,11 @@ impl GpuWorker {
             offset: 0,
             range: std::mem::size_of::<TevUniforms>() as u64,
         };
+        let xf_info = vk::DescriptorBufferInfo {
+            buffer: self.slots[slot_idx].xf_buf.handle,
+            offset: 0,
+            range: self.slots[slot_idx].xf_buf.size,
+        };
         let default_sampler = self.samplers[pack_sampler_idx(1, 1, true, true) as usize];
         let mut img_infos = [vk::DescriptorImageInfo {
             sampler: default_sampler,
@@ -1066,6 +1077,11 @@ impl GpuWorker {
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&img_infos),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(std::slice::from_ref(&xf_info)),
         ];
         // SAFETY: `ds` is freshly allocated for this idle slot and all handles are valid.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
@@ -1080,7 +1096,7 @@ impl GpuWorker {
         }
         let scale = self.config.render_scale.clamp(1, 8) as f32;
 
-        // Upload vertices, indices, and per-draw UBOs once up front.
+        // Upload vertices, indices, unified XF pool, and per-draw UBOs once up front.
         if !batch.vertices.is_empty() {
             let vtx_count = batch.vertices.len().min(MAX_SLOT_VERTICES);
             self.slots[slot_idx].vtx_buf.write_slice(0, &batch.vertices[..vtx_count]);
@@ -1088,6 +1104,10 @@ impl GpuWorker {
         if !batch.indices.is_empty() {
             let idx_count = batch.indices.len().min(MAX_SLOT_INDICES);
             self.slots[slot_idx].idx_buf.write_slice(0, &batch.indices[..idx_count]);
+        }
+        if !batch.xf_pool.is_empty() {
+            let xf_words = batch.xf_pool.len().min(MAX_SLOT_XF_POOL_WORDS);
+            self.slots[slot_idx].xf_buf.write_slice(0, &batch.xf_pool[..xf_words]);
         }
         let idx_buf_handle = self.slots[slot_idx].idx_buf.handle;
 
@@ -1911,6 +1931,7 @@ impl GpuWorker {
             }
             self.ctx.destroy_buffer(slot.vtx_buf);
             self.ctx.destroy_buffer(slot.idx_buf);
+            self.ctx.destroy_buffer(slot.xf_buf);
             self.ctx.destroy_buffer(slot.ubo_buf);
             self.ctx.destroy_buffer(slot.post_ubo);
             self.ctx.destroy_buffer(slot.efb_copy_ubo);
@@ -2075,6 +2096,7 @@ fn create_frame_slot(
     let fence = ctx.create_fence(true)?;
     let vtx_bytes = (MAX_SLOT_VERTICES * std::mem::size_of::<GpuVertex>()) as u64;
     let idx_bytes = (MAX_SLOT_INDICES * std::mem::size_of::<u32>()) as u64;
+    let xf_bytes = (MAX_SLOT_XF_POOL_WORDS * std::mem::size_of::<[u32; 4]>()) as u64;
     let ubo_bytes = (MAX_SLOT_DRAWS as u64) * UBO_SLOT_STRIDE;
     let efb_copy_ubo_bytes = (MAX_SLOT_EFB_COPIES as u64) * EFB_COPY_UBO_STRIDE;
 
@@ -2082,6 +2104,8 @@ fn create_frame_slot(
         ctx.create_buffer(vtx_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, BufferMem::HostUpload)?;
     let idx_buf =
         ctx.create_buffer(idx_bytes, vk::BufferUsageFlags::INDEX_BUFFER, BufferMem::HostUpload)?;
+    let xf_buf =
+        ctx.create_buffer(xf_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, BufferMem::HostUpload)?;
     let ubo_buf =
         ctx.create_buffer(ubo_bytes, vk::BufferUsageFlags::UNIFORM_BUFFER, BufferMem::HostUpload)?;
     let post_ubo =
@@ -2112,6 +2136,7 @@ fn create_frame_slot(
         fence,
         vtx_buf,
         idx_buf,
+        xf_buf,
         ubo_buf,
         post_ubo,
         efb_copy_ubo,
