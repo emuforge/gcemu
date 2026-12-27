@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=gcemu
+Comment=Nintendo GameCube emulator
+Exec=gcemu %f
+Icon=gcemu
+Categories=Game;Emulator;
+Terminal=false
+StartupWMClass=gcemu

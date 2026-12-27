@@ -1,0 +1,266 @@
+version = 1
+emulator = "gcemu"
+viewbox = [400, 260]
+title = "GameCube Controller"
+
+[[control]]
+id = "up"
+label = "D-Up"
+group = "dpad"
+default_pad = "up"
+shape = "dpad_arm"
+x = 0.3800
+y = 0.6385
+r = 0.0220
+analog = false
+
+[[control]]
+id = "down"
+label = "D-Down"
+group = "dpad"
+default_pad = "down"
+shape = "dpad_arm"
+x = 0.3800
+y = 0.7308
+r = 0.0220
+analog = false
+
+[[control]]
+id = "left"
+label = "D-Left"
+group = "dpad"
+default_pad = "left"
+shape = "dpad_arm"
+x = 0.3500
+y = 0.6846
+r = 0.0220
+analog = false
+
+[[control]]
+id = "right"
+label = "D-Right"
+group = "dpad"
+default_pad = "right"
+shape = "dpad_arm"
+x = 0.4100
+y = 0.6846
+r = 0.0220
+analog = false
+
+[[control]]
+id = "l"
+label = "L"
+group = "trigger"
+default_pad = "l2"
+shape = "trigger"
+x = 0.2725
+y = 0.1462
+r = 0.0450
+w = 0.1950
+h = 0.1385
+analog = true
+
+[[control]]
+id = "r"
+label = "R"
+group = "trigger"
+default_pad = "r2"
+shape = "trigger"
+x = 0.7275
+y = 0.1462
+r = 0.0450
+w = 0.1950
+h = 0.1385
+analog = true
+
+[[control]]
+id = "z"
+label = "Z"
+group = "shoulder"
+default_pad = "r1"
+shape = "pill"
+x = 0.7425
+y = 0.2154
+r = 0.0320
+w = 0.1650
+h = 0.0580
+analog = false
+
+[[control]]
+id = "start"
+label = "Start"
+group = "center"
+default_pad = "start"
+shape = "circle"
+x = 0.5000
+y = 0.4846
+r = 0.0275
+analog = false
+
+[[control]]
+id = "a"
+label = "A"
+group = "face"
+default_pad = "south"
+shape = "circle"
+x = 0.7350
+y = 0.4538
+r = 0.0425
+analog = false
+
+[[control]]
+id = "b"
+label = "B"
+group = "face"
+default_pad = "west"
+shape = "circle"
+x = 0.6625
+y = 0.5231
+r = 0.0275
+analog = false
+
+[[control]]
+id = "x"
+label = "X"
+group = "face"
+default_pad = "east"
+shape = "pill"
+x = 0.8125
+y = 0.4538
+r = 0.0280
+w = 0.0450
+h = 0.1350
+analog = false
+
+[[control]]
+id = "y"
+label = "Y"
+group = "face"
+default_pad = "north"
+shape = "pill"
+x = 0.7325
+y = 0.3500
+r = 0.0280
+w = 0.1050
+h = 0.0650
+analog = false
+
+[[control]]
+id = "stick_up"
+label = "Stick Up"
+group = "left_stick"
+default_pad = "left_up"
+shape = "stick"
+x = 0.2600
+y = 0.3692
+r = 0.0220
+analog = true
+
+[[control]]
+id = "stick_down"
+label = "Stick Down"
+group = "left_stick"
+default_pad = "left_down"
+shape = "stick"
+x = 0.2600
+y = 0.5231
+r = 0.0220
+analog = true
+
+[[control]]
+id = "stick_left"
+label = "Stick Left"
+group = "left_stick"
+default_pad = "left_left"
+shape = "stick"
+x = 0.2100
+y = 0.4462
+r = 0.0220
+analog = true
+
+[[control]]
+id = "stick_right"
+label = "Stick Right"
+group = "left_stick"
+default_pad = "left_right"
+shape = "stick"
+x = 0.3100
+y = 0.4462
+r = 0.0220
+analog = true
+
+[[control]]
+id = "c_stick_up"
+label = "C-Stick Up"
+group = "right_stick"
+default_pad = "right_up"
+shape = "stick"
+x = 0.6200
+y = 0.6308
+r = 0.0190
+analog = true
+
+[[control]]
+id = "c_stick_down"
+label = "C-Stick Down"
+group = "right_stick"
+default_pad = "right_down"
+shape = "stick"
+x = 0.6200
+y = 0.7385
+r = 0.0190
+analog = true
+
+[[control]]
+id = "c_stick_left"
+label = "C-Stick Left"
+group = "right_stick"
+default_pad = "right_left"
+shape = "stick"
+x = 0.5850
+y = 0.6846
+r = 0.0190
+analog = true
+
+[[control]]
+id = "c_stick_right"
+label = "C-Stick Right"
+group = "right_stick"
+default_pad = "right_right"
+shape = "stick"
+x = 0.6550
+y = 0.6846
+r = 0.0190
+analog = true
+
+[[stick]]
+id = "left"
+label = "Control Stick"
+x_axis = ["stick_left", "stick_right"]
+y_axis = ["stick_down", "stick_up"]
+press = ""
+x = 0.2600
+y = 0.4462
+r = 0.0700
+gate = "octagon"
+
+[[stick]]
+id = "right"
+label = "C-Stick"
+x_axis = ["c_stick_left", "c_stick_right"]
+y_axis = ["c_stick_down", "c_stick_up"]
+press = ""
+x = 0.6200
+y = 0.6846
+r = 0.0500
+gate = "octagon"
+
+[[trigger]]
+id = "l"
+label = "L"
+trigger_idx = 0
+
+[[trigger]]
+id = "r"
+label = "R"
+trigger_idx = 1
