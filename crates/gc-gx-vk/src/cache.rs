@@ -91,10 +91,32 @@ impl PipelineKey {
         let blend_enable = (blend & 1) != 0;
         let logic_op_enable = !blend_enable && ((blend >> 1) & 1) != 0;
         let target_has_alpha = bp.pixel_format() == PixelFormat::Rgba6Z24;
-        let alpha_write = ((blend >> 4) & 1) != 0;
+        let color_write = ((blend >> 3) & 1) != 0;
+        let alpha_write = target_has_alpha && ((blend >> 4) & 1) != 0;
         let dst_alpha_enable = ((bp.regs[reg::CONSTANT_ALPHA as usize] >> 8) & 1) != 0
             && alpha_write
             && target_has_alpha;
+
+        // Canonicalize disabled fixed-function fields so stale register bits left over
+        // from prior draws never trigger duplicate Vulkan pipeline or ubershader compiles.
+        let depth_test = (zmode & 1) != 0;
+        let depth_write = depth_test && ((zmode >> 4) & 1) != 0;
+        let depth_func = if depth_test { ((zmode >> 1) & 7) as u8 } else { 7 };
+
+        let blend_subtract = blend_enable && ((blend >> 11) & 1) != 0;
+        let (src_factor, dst_factor) = if blend_enable && !blend_subtract {
+            let strip_da = |f: u8| match f {
+                6 => 1, // DstAlpha -> One when target has no alpha
+                7 => 0, // InvDstAlpha -> Zero when target has no alpha
+                _ => f,
+            };
+            let sf = ((blend >> 8) & 7) as u8;
+            let df = ((blend >> 5) & 7) as u8;
+            if target_has_alpha { (sf, df) } else { (strip_da(sf), strip_da(df)) }
+        } else {
+            (0, 0)
+        };
+        let logic_mode = if logic_op_enable { ((blend >> 12) & 0x0F) as u8 } else { 0 };
 
         let raw_cull = ((gen_mode >> 14) & 3) as u8;
         let cull_mode = match prim {
@@ -109,16 +131,16 @@ impl PipelineKey {
             alpha_test_enabled: is_uber || !alpha_always,
             fog_enabled: is_uber || fog_type != 0,
             ztex_depth_write: is_uber || (ztex_op != 0 && !bp.early_z()),
-            depth_test: (zmode & 1) != 0,
-            depth_write: ((zmode >> 4) & 1) != 0,
-            depth_func: ((zmode >> 1) & 7) as u8,
+            depth_test,
+            depth_write,
+            depth_func,
             blend_enable,
-            blend_subtract: ((blend >> 11) & 1) != 0,
-            src_factor: ((blend >> 8) & 7) as u8,
-            dst_factor: ((blend >> 5) & 7) as u8,
+            blend_subtract,
+            src_factor,
+            dst_factor,
             logic_op_enable,
-            logic_mode: ((blend >> 12) & 0x0F) as u8,
-            color_write: ((blend >> 3) & 1) != 0,
+            logic_mode,
+            color_write,
             alpha_write,
             target_has_alpha,
             dst_alpha_enable,
@@ -135,6 +157,24 @@ impl PipelineKey {
             && self.blend_enable
             && !self.blend_subtract
             && (matches!(self.src_factor, 4 | 5) || matches!(self.dst_factor, 4 | 5))
+    }
+
+    /// Returns the matching 16-stage TEV ubershader key sharing the exact same
+    /// fixed-function rasterization, depth, blend, and logic-op state so an
+    /// uncompiled specialized pipeline can immediately draw via the precompiled
+    /// ubershader with zero shader-compilation stutter.
+    #[must_use]
+    pub const fn to_uber_key(self) -> Self {
+        Self {
+            num_tev_stages: 16,
+            has_indirect: true,
+            has_tev_compare: true,
+            alpha_test_enabled: true,
+            fog_enabled: true,
+            ztex_depth_write: true,
+            is_uber: true,
+            ..self
+        }
     }
 }
 

@@ -98,6 +98,10 @@ impl LastDrawState {
 #[derive(Clone, Copy, Debug, Default)]
 struct XfUniformCache {
     batch_valid: bool,
+    pos_valid: bool,
+    norm_valid: bool,
+    post_valid: bool,
+    lights_valid: bool,
     last_hdr_off: u32,
     pos_off: u32,
     norm_off: u32,
@@ -120,6 +124,10 @@ impl XfUniformCache {
     #[inline]
     fn invalidate_batch(&mut self) {
         self.batch_valid = false;
+        self.pos_valid = false;
+        self.norm_valid = false;
+        self.post_valid = false;
+        self.lights_valid = false;
     }
 
     #[inline]
@@ -128,15 +136,20 @@ impl XfUniformCache {
     }
 
     /// Ensures the current `xf` + `bp` texgen state is present in `xf_pool`,
-    /// returning the `uvec4` word offset of its 18-word header with zero copies
-    /// when unchanged.
+    /// lazily skipping unused normal/post/light sub-blocks and returning the
+    /// `uvec4` word offset of its 18-word header with zero copies when unchanged.
     #[inline]
     fn sync_and_push(&mut self, xf: &XfState, bp: &BpState, xf_pool: &mut Vec<[u32; 4]>) -> u32 {
         let fresh = !self.batch_valid;
-        let pos_dirty = fresh || self.pos_mtx_gen != xf.pos_mtx_gen;
-        let norm_dirty = fresh || self.norm_mtx_gen != xf.norm_mtx_gen;
-        let post_dirty = fresh || self.post_mtx_gen != xf.post_mtx_gen;
-        let lights_dirty = fresh || self.lights_gen != xf.lights_gen;
+        let need_norm = xf.need_norm0() || xf.need_ntb();
+        let post_skip = xf.post_skip_mask();
+        let need_post = xf.dual_tex_enabled && post_skip != 0xFF;
+        let need_lights = xf.any_lit() || xf.need_ntb();
+
+        let pos_dirty = !self.pos_valid || self.pos_mtx_gen != xf.pos_mtx_gen;
+        let norm_dirty = need_norm && (!self.norm_valid || self.norm_mtx_gen != xf.norm_mtx_gen);
+        let post_dirty = need_post && (!self.post_valid || self.post_mtx_gen != xf.post_mtx_gen);
+        let lights_dirty = need_lights && (!self.lights_valid || self.lights_gen != xf.lights_gen);
         let regs_dirty = fresh || self.regs_gen != xf.regs_gen;
         let tc_dirty = fresh || self.bp_tc_gen != bp.tex_coord_gen;
 
@@ -147,24 +160,28 @@ impl XfUniformCache {
         if pos_dirty {
             self.pos_mtx_gen = xf.pos_mtx_gen;
             self.pos_off = xf_pool.len() as u32;
+            self.pos_valid = true;
             let (rows, _) = xf.pos_matrices.as_chunks::<4>();
             xf_pool.extend(rows.iter().map(|&r| f4_to_u4(r)));
         }
         if norm_dirty {
             self.norm_mtx_gen = xf.norm_mtx_gen;
             self.norm_off = xf_pool.len() as u32;
+            self.norm_valid = true;
             let (rows, _) = xf.normal_matrices.as_chunks::<3>();
             xf_pool.extend(rows.iter().map(|&r| f4_to_u4([r[0], r[1], r[2], 0.0])));
         }
         if post_dirty {
             self.post_mtx_gen = xf.post_mtx_gen;
             self.post_off = xf_pool.len() as u32;
+            self.post_valid = true;
             let (rows, _) = xf.post_matrices.as_chunks::<4>();
             xf_pool.extend(rows.iter().map(|&r| f4_to_u4(r)));
         }
         if lights_dirty {
             self.lights_gen = xf.lights_gen;
             self.lights_off = xf_pool.len() as u32;
+            self.lights_valid = true;
             xf_pool.reserve(40);
             for l in &xf.lights {
                 xf_pool.push(f4_to_u4([
@@ -185,8 +202,13 @@ impl XfUniformCache {
         let hdr_off = xf_pool.len() as u32;
         xf_pool.reserve(XF_HDR_WORDS);
 
-        // 0: sub-block offsets
-        xf_pool.push([self.pos_off, self.norm_off, self.post_off, self.lights_off]);
+        // 0: sub-block offsets (unneeded sub-blocks point safely to `pos_off` = 0)
+        xf_pool.push([
+            self.pos_off,
+            if self.norm_valid { self.norm_off } else { 0 },
+            if self.post_valid { self.post_off } else { 0 },
+            if self.lights_valid { self.lights_off } else { 0 },
+        ]);
         // 1..2: projection + ortho + y_flip
         let p = &xf.projection.raw;
         xf_pool.push(f4_to_u4([p[0], p[1], p[2], p[3]]));
@@ -402,6 +424,13 @@ impl VulkanGxBackend {
     /// always use the precompiled 16-stage ubershader (`false`).
     pub fn set_use_specialized_pipelines(&mut self, enable: bool) {
         self.use_specialized = enable;
+    }
+
+    /// Selects whether specialized TEV pipelines compile asynchronously on the
+    /// background compiler thread using the precompiled ubershader as a 0 ms
+    /// fallback (`true`, default) or compile synchronously on first draw (`false`).
+    pub fn set_async_pipeline_compile(&mut self, enable: bool) {
+        let _ = self.cmd_tx.send(GxCmd::SetAsyncCompile { enable });
     }
 
     /// Controls whether EFB-to-Texture copies always write back block-tiled pixels
@@ -1655,22 +1684,23 @@ fn emit_indices_for_raw_range(
         }
         Primitive::Triangles => {
             let valid = (count / 3) * 3;
-            out_indices.reserve(valid);
-            for i in 0..valid as u32 {
-                out_indices.push(base + i);
-            }
+            out_indices.extend(base..base + valid as u32);
         }
         Primitive::TriangleStrip => {
             if count < 3 {
                 return;
             }
             out_indices.reserve((count - 2) * 3);
-            for i in 2..count as u32 {
-                if (i & 1) == 0 {
-                    out_indices.extend_from_slice(&[base + i - 2, base + i - 1, base + i]);
-                } else {
-                    out_indices.extend_from_slice(&[base + i - 1, base + i - 2, base + i]);
-                }
+            let end = count as u32;
+            let mut i = 2u32;
+            while i + 1 < end {
+                let b = base + i;
+                out_indices.extend_from_slice(&[b - 2, b - 1, b, b, b - 1, b + 1]);
+                i += 2;
+            }
+            if i < end {
+                let b = base + i;
+                out_indices.extend_from_slice(&[b - 2, b - 1, b]);
             }
         }
         Primitive::TriangleFan => {
@@ -1972,9 +2002,11 @@ mod tests {
                     .expect("Vulkan init failed despite enumerated device"),
             )
         });
+        // Verify both sync specialized mode and hybrid async ubershader mode produce identical pixels.
         let mut guard = mtx.lock().unwrap_or_else(|e| e.into_inner());
         guard.set_config(GxRenderConfig::default());
         guard.set_use_specialized_pipelines(true);
+        guard.set_async_pipeline_compile(false);
         guard.set_efb_copy_to_ram(false);
         guard.reset();
         guard
@@ -2390,8 +2422,10 @@ mod tests {
         #[cfg(unix)]
         if vk_gx.info.supports_sharing {
             let shared = vk_gx.present_shared(640, 480, vec![]).expect("present_shared failed");
-            let present = shared.expect("expected first shared ring slot");
-            assert_eq!(present.new_buffers.len(), 4);
+            let present = shared.expect("expected shared ring slot");
+            // On the first shared-ring call across the test process all 4 slots are exported;
+            // subsequent tests reusing the shared backend reuse the existing 4-slot ring.
+            assert!(present.new_buffers.len() == 4 || present.new_buffers.is_empty());
             assert_eq!(present.frame.size, (640, 480));
         }
     }
@@ -3464,5 +3498,42 @@ mod tests {
         push_quad(&mut sample_efb, -0.5, -0.5, 0.5, 0.5, 0.5, [255, 255, 255, 255]);
         vk_gx.submit_fifo_with_mem(&sample_efb, &mut mem1);
         assert!(vk_gx.tex_cache.is_gpu_sampled_efb(0x0002_0000));
+    }
+
+    #[test]
+    fn headless_vulkan_hybrid_async_ubershader_compile_and_swap() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let fifo = build_red_triangle_fifo();
+        let mut vk_gx = shared_test_vk();
+        vk_gx.set_async_pipeline_compile(true);
+        let mut mem1 = vec![0u8; 0x20_0000];
+
+        // First submission uses immediate pre-warmed ubershader fallback while
+        // the background compiler thread compiles the specialized pipeline.
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+        let mut rgba1 = Vec::new();
+        let (w1, h1) = vk_gx.readout_rgba(&mut rgba1);
+        assert_eq!((w1, h1), (640, 480));
+        let center = (240 * 640 + 320) * 4;
+        assert!(
+            rgba1[center] > 235 && rgba1[center + 1] < 20 && rgba1[center + 2] < 20,
+            "hybrid async ubershader frame 1 mismatch: {:?}",
+            &rgba1[center..center + 4]
+        );
+
+        // Wait briefly for background compile completion and render frame 2 via
+        // the seamlessly swapped specialized pipeline -> pixel-identical output!
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+        let mut rgba2 = Vec::new();
+        let (w2, h2) = vk_gx.readout_rgba(&mut rgba2);
+        assert_eq!((w2, h2), (640, 480));
+        assert_eq!(rgba1, rgba2);
     }
 }

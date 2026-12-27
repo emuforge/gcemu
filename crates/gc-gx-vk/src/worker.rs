@@ -5,8 +5,10 @@
 //! deinterlacing, XFB snapshot preservation, and Unix zero-copy rings.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
@@ -28,14 +30,15 @@ pub(crate) const MAX_SLOT_INDICES: usize = 524_288;
 pub(crate) const MAX_SLOT_DRAWS: usize = 4096;
 /// Unified GPU `XfPool` capacity in 16-byte `uvec4` words per frame slot (`524,288` = 8 MiB).
 pub(crate) const MAX_SLOT_XF_POOL_WORDS: usize = 524_288;
-/// Maximum per-slot distinct texture binding descriptor sets.
-const MAX_SLOT_GFX_SETS: u32 = MAX_SLOT_DRAWS as u32;
+/// Maximum per-slot descriptor sets (`2 * MAX_SLOT_DRAWS` so resetting at
+/// `ds_gfx_allocs >= MAX_SLOT_DRAWS` always guarantees a full frame of headroom).
+const MAX_SLOT_GFX_SETS: u32 = (MAX_SLOT_DRAWS as u32) * 2;
 /// Maximum GPU EFB-to-Texture ops per frame slot (`64` x `256` bytes = 16 KiB UBO).
 pub(crate) const MAX_SLOT_EFB_COPIES: usize = 64;
 /// Dynamic UBO stride for [`EfbCopyParams`].
 const EFB_COPY_UBO_STRIDE: u64 = 256;
-/// Initial per-slot texture upload staging ring size (`4 MiB`, grows on demand).
-const INITIAL_TEX_STAGING_BYTES: u64 = 4 * 1024 * 1024;
+/// Initial per-slot texture upload staging ring size (`8 MiB`, grows on demand).
+const INITIAL_TEX_STAGING_BYTES: u64 = 8 * 1024 * 1024;
 /// Total sampler table size: `3 wrap_s * 3 wrap_t * 2 mag * 2 min = 36`.
 const SAMPLER_COUNT: usize = 36;
 
@@ -128,12 +131,12 @@ pub(crate) struct GxFrameBatch {
 impl GxFrameBatch {
     pub(crate) fn new() -> Self {
         Self {
-            vertices: Vec::with_capacity(8192),
-            indices: Vec::with_capacity(16384),
-            xf_pool: Vec::with_capacity(16384),
+            vertices: Vec::with_capacity(32768),
+            indices: Vec::with_capacity(65536),
+            xf_pool: Vec::with_capacity(32768),
             draws: Vec::with_capacity(512),
             ops: Vec::with_capacity(512),
-            texture_uploads: Vec::with_capacity(32),
+            texture_uploads: Vec::with_capacity(64),
             efb_copy_count: 0,
         }
     }
@@ -177,6 +180,9 @@ pub(crate) enum GxCmd {
     SubmitBatch { batch: GxFrameBatch },
     /// Live configuration update (recreates EFB attachments if `render_scale` changed).
     SetConfig { config: GxRenderConfig, reply: mpsc::SyncSender<Result<(), String>> },
+    /// Toggles hybrid asynchronous specialized pipeline compilation (`true` = zero-stutter
+    /// ubershader fallback while background thread compiles; `false` = synchronous compile).
+    SetAsyncCompile { enable: bool },
     /// Asynchronous GPU-only XFB copy (snapshots XFB before `post_clear`, zero CPU stall).
     /// When `stage_readback` is true, also copies the snapshot into the slot's host readback
     /// buffer on the same submission so a subsequent `ReadbackSnapshot` needs zero extra submit.
@@ -310,6 +316,8 @@ struct FrameSlot {
     readback_buf: Buffer,
     ds_gfx_pool: vk::DescriptorPool,
     ds_gfx_cache: HashMap<[BoundTexSlot; 8], vk::DescriptorSet>,
+    ds_gfx_allocs: u32,
+    ds_view_epoch: u64,
     ds_deint: vk::DescriptorSet,
     ds_fxaa: vk::DescriptorSet,
     ds_efb_copy: vk::DescriptorSet,
@@ -335,7 +343,15 @@ struct GpuWorker {
     staged_readback_slot: Option<(usize, u32, u32)>,
     slots: [FrameSlot; 2],
     slot_idx: usize,
+    tex_view_epoch: u64,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    pending_compiles: HashSet<PipelineKey>,
+    compile_tx: Option<mpsc::SyncSender<PipelineKey>>,
+    compiled_rx: mpsc::Receiver<(PipelineKey, vk::Pipeline)>,
+    compile_stop: Arc<AtomicBool>,
+    compile_handle: Option<JoinHandle<()>>,
+    bg_pipeline_cache: vk::PipelineCache,
+    async_pipeline_compile: bool,
     gpu_textures: HashMap<TextureKey, Image2D>,
     #[cfg(unix)]
     shared_ring: SharedRing,
@@ -393,11 +409,45 @@ impl GpuWorker {
         let slot1 =
             create_frame_slot(&ctx, max_out_bytes, &out_buf_a, &out_buf_b, &prev_field_buf)?;
 
-        // Precompile default Uber pipeline so frame 1 never stalls.
+        // Pre-warm common Flipper fixed-function ubershader permutations in a single
+        // batched `vkCreateGraphicsPipelines` call (using the compact looped ubershader)
+        // so first-seen materials render with 0 ms stall and `"gc-gx-vk-pipe"` stays
+        // immediately free for real gameplay specialized pipelines.
         let mut pipelines = HashMap::new();
-        let default_uber_key = PipelineKey::from_bp(&gc_gx::BpState::default(), true);
-        let uber_pipe = ctx.create_graphics_pipeline(&default_uber_key)?;
-        pipelines.insert(default_uber_key, uber_pipe);
+        let (mut all_ubers, bg_ubers) = split_common_ubershader_keys();
+        all_ubers.extend(bg_ubers);
+        for (k, pipe) in ctx.create_uber_pipelines_batch(&all_ubers)? {
+            pipelines.insert(k, pipe);
+        }
+
+        // Spawn lightweight background pipeline compiler thread with its own
+        // `VkPipelineCache` (merged into the main cache on shutdown) so new
+        // specialized TEV pipelines never stall the render thread.
+        let bg_pipeline_cache = ctx.create_bg_pipeline_cache(cache_dir)?;
+        let compile_ctx = ctx.compile_ctx(bg_pipeline_cache);
+        let (compile_tx, compile_rx) = mpsc::sync_channel::<PipelineKey>(256);
+        let (compiled_tx, compiled_rx) = mpsc::channel::<(PipelineKey, vk::Pipeline)>();
+        let compile_stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&compile_stop);
+        let compile_handle = thread::Builder::new()
+            .name("gc-gx-vk-pipe".into())
+            .spawn(move || {
+                while let Ok(key) = compile_rx.recv() {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Ok(pipe) = compile_ctx.create_graphics_pipeline(&key)
+                        && compiled_tx.send((key, pipe)).is_err()
+                    {
+                        // SAFETY: Receiver dropped; destroy orphan pipeline before exit.
+                        unsafe { compile_ctx.device.destroy_pipeline(pipe, None) };
+                        break;
+                    }
+                }
+            })
+            .ok();
+
+        let pending_compiles = HashSet::new();
 
         Ok(Self {
             ctx,
@@ -417,7 +467,15 @@ impl GpuWorker {
             staged_readback_slot: None,
             slots: [slot0, slot1],
             slot_idx: 0,
+            tex_view_epoch: 1,
             pipelines,
+            pending_compiles,
+            compile_tx: compile_handle.as_ref().map(|_| compile_tx),
+            compiled_rx,
+            compile_stop,
+            compile_handle,
+            bg_pipeline_cache,
+            async_pipeline_compile: true,
             gpu_textures: HashMap::new(),
             #[cfg(unix)]
             shared_ring: SharedRing::new(),
@@ -437,6 +495,9 @@ impl GpuWorker {
                 GxCmd::SetConfig { config, reply } => {
                     let res = self.apply_config(config);
                     let _ = reply.send(res);
+                }
+                GxCmd::SetAsyncCompile { enable } => {
+                    self.async_pipeline_compile = enable;
                 }
                 GxCmd::CopyXfbGpuOnly {
                     mut batch,
@@ -549,12 +610,14 @@ impl GpuWorker {
                     for (_, img) in self.gpu_textures.drain() {
                         self.ctx.destroy_image_2d(img);
                     }
+                    self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
                     self.has_xfb_snapshot = false;
                     self.staged_readback_slot = None;
                     let _ = init_efb_images(&self.ctx, &mut self.efb_color, &mut self.efb_depth);
                     let _ = reply.send(());
                 }
                 GxCmd::Shutdown { cache_dir } => {
+                    self.stop_pipeline_compiler();
                     self.ctx.wait_idle();
                     if let Some(dir) = cache_dir {
                         let _ = self.ctx.persist_pipeline_cache(&dir);
@@ -594,6 +657,7 @@ impl GpuWorker {
                 create_sampler_table(&self.ctx, config.texture_filter, config.anisotropy)?;
             destroy_sampler_table(&self.ctx, self.samplers);
             self.samplers = new_samplers;
+            self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
         }
         if old_scale != new_scale {
             // Evict resolution-dependent GPU EFB copies so they recreate at `new_scale`.
@@ -604,6 +668,7 @@ impl GpuWorker {
                     self.ctx.destroy_image_2d(img);
                 }
             }
+            self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
             self.has_xfb_snapshot = false;
             self.staged_readback_slot = None;
 
@@ -675,9 +740,48 @@ impl GpuWorker {
         Ok(())
     }
 
+    fn drain_compiled_pipelines(&mut self) {
+        while let Ok((key, pipe)) = self.compiled_rx.try_recv() {
+            self.pending_compiles.remove(&key);
+            if let std::collections::hash_map::Entry::Vacant(e) = self.pipelines.entry(key) {
+                e.insert(pipe);
+            } else {
+                // SAFETY: `pipe` was just received from the background thread and never bound.
+                unsafe { self.ctx.device.destroy_pipeline(pipe, None) };
+            }
+        }
+    }
+
+    fn stop_pipeline_compiler(&mut self) {
+        self.compile_stop.store(true, Ordering::Relaxed);
+        self.compile_tx.take();
+        if let Some(handle) = self.compile_handle.take() {
+            let _ = handle.join();
+        }
+        self.drain_compiled_pipelines();
+        let bg = std::mem::replace(&mut self.bg_pipeline_cache, vk::PipelineCache::null());
+        self.ctx.merge_and_destroy_bg_cache(bg);
+    }
+
     fn get_or_create_pipeline(&mut self, key: PipelineKey) -> Result<vk::Pipeline, String> {
+        self.drain_compiled_pipelines();
         if let Some(&pipe) = self.pipelines.get(&key) {
             return Ok(pipe);
+        }
+        if self.async_pipeline_compile && !key.is_uber {
+            if let Some(tx) = &self.compile_tx
+                && self.pending_compiles.insert(key)
+                && tx.try_send(key).is_err()
+            {
+                self.pending_compiles.remove(&key);
+            }
+            let uber_key = key.to_uber_key();
+            if let Some(&uber_pipe) = self.pipelines.get(&uber_key) {
+                return Ok(uber_pipe);
+            }
+            let uber_pipe = self.ctx.create_graphics_pipeline(&uber_key)?;
+            self.pipelines.insert(uber_key, uber_pipe);
+            return Ok(uber_pipe);
         }
         let pipe = self.ctx.create_graphics_pipeline(&key)?;
         self.pipelines.insert(key, pipe);
@@ -691,7 +795,7 @@ impl GpuWorker {
             self.staged_readback_slot = None;
         }
         let fence = self.slots[idx].fence;
-        // SAFETY: Waiting on and resetting this slot's fence and descriptor pool before reuse.
+        // SAFETY: Waiting on and resetting this slot's fence before reuse.
         unsafe {
             self.ctx
                 .device
@@ -701,15 +805,27 @@ impl GpuWorker {
                 .device
                 .reset_fences(&[fence])
                 .map_err(|e| format!("reset_fences failed: {e}"))?;
-            self.ctx
-                .device
-                .reset_descriptor_pool(
-                    self.slots[idx].ds_gfx_pool,
-                    vk::DescriptorPoolResetFlags::empty(),
-                )
-                .map_err(|e| format!("reset_descriptor_pool failed: {e}"))?;
         }
-        self.slots[idx].ds_gfx_cache.clear();
+        // Keep per-slot descriptor sets cached across frames when no texture ImageViews
+        // or samplers changed (zero per-frame vkResetDescriptorPool/vkAllocateDescriptorSets
+        // in steady state).
+        if self.slots[idx].ds_view_epoch != self.tex_view_epoch
+            || self.slots[idx].ds_gfx_allocs >= MAX_SLOT_DRAWS as u32
+        {
+            // SAFETY: Slot fence was waited so no command buffer references `ds_gfx_pool`.
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_descriptor_pool(
+                        self.slots[idx].ds_gfx_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
+                    .map_err(|e| format!("reset_descriptor_pool failed: {e}"))?;
+            }
+            self.slots[idx].ds_gfx_cache.clear();
+            self.slots[idx].ds_gfx_allocs = 0;
+            self.slots[idx].ds_view_epoch = self.tex_view_epoch;
+        }
 
         // Safe deferred destruction: fence wait guarantees prior slot submissions completed.
         let old_imgs = std::mem::take(&mut self.slots[idx].deferred_destroy_images);
@@ -754,6 +870,7 @@ impl GpuWorker {
         let staging_handle = self.slots[slot_idx].tex_staging.handle;
         let mut cursor = 0usize;
 
+        let mut created_new_view = false;
         for up in &batch.texture_uploads {
             let byte_len = up.rgba.len();
             if byte_len == 0 {
@@ -779,6 +896,7 @@ impl GpuWorker {
                 if let Some(old) = self.gpu_textures.insert(up.key, img) {
                     self.slots[slot_idx].deferred_destroy_images.push(old);
                 }
+                created_new_view = true;
             }
 
             let img = self.gpu_textures.get_mut(&up.key).expect("texture image just ensured");
@@ -827,6 +945,24 @@ impl GpuWorker {
 
             cursor += (byte_len + 3) & !3;
         }
+        if created_new_view {
+            self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
+            // `record_texture_uploads` runs before any draw binds descriptor sets in `slot_idx`,
+            // so resetting `ds_gfx_pool` here ensures newly created/replaced views are bound cleanly.
+            // SAFETY: No draw has bound descriptor sets from `slot_idx`'s pool in this submission yet.
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_descriptor_pool(
+                        self.slots[slot_idx].ds_gfx_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
+                    .map_err(|e| format!("reset_descriptor_pool(upload) failed: {e}"))?;
+            }
+            self.slots[slot_idx].ds_gfx_cache.clear();
+            self.slots[slot_idx].ds_gfx_allocs = 0;
+            self.slots[slot_idx].ds_view_epoch = self.tex_view_epoch;
+        }
         Ok(())
     }
 
@@ -852,6 +988,12 @@ impl GpuWorker {
             if let Some(old) = self.gpu_textures.insert(key, img) {
                 self.slots[slot_idx].deferred_destroy_images.push(old);
             }
+            self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
+            // Evict cached descriptor entries referencing `key` in this slot so subsequent draws
+            // in the same command buffer allocate a fresh descriptor set pointing to the new view.
+            self.slots[slot_idx]
+                .ds_gfx_cache
+                .retain(|slots, _| !slots.iter().any(|s| s.is_some_and(|(k, _)| k == key)));
         }
         Ok(())
     }
@@ -1062,6 +1204,7 @@ impl GpuWorker {
         }
         let ds_pool = self.slots[slot_idx].ds_gfx_pool;
         let ds = self.ctx.alloc_desc_set_from(ds_pool, self.ctx.ds_layout_gfx)?;
+        self.slots[slot_idx].ds_gfx_allocs += 1;
         let vtx_info = vk::DescriptorBufferInfo {
             buffer: self.slots[slot_idx].vtx_buf.handle,
             offset: 0,
@@ -2102,6 +2245,7 @@ impl GpuWorker {
     }
 
     fn destroy(mut self) {
+        self.stop_pipeline_compiler();
         self.ctx.wait_idle();
         self.drain_all_deferred();
         #[cfg(unix)]
@@ -2342,6 +2486,8 @@ fn create_frame_slot(
         readback_buf,
         ds_gfx_pool,
         ds_gfx_cache: HashMap::with_capacity(64),
+        ds_gfx_allocs: 0,
+        ds_view_epoch: 0,
         ds_deint,
         ds_fxaa,
         ds_efb_copy,
@@ -2350,6 +2496,124 @@ fn create_frame_slot(
     };
     update_compute_descriptors(ctx, &slot, out_a, out_b, prev_field);
     Ok(slot)
+}
+
+/// Splits common Flipper fixed-function ubershader permutations into:
+/// - `core` (4 permutations pre-warmed synchronously in one batch at startup)
+/// - `bg` (additional common 3D/HUD/particle/RGBA6 permutations warmed
+///   asynchronously on `"gc-gx-vk-pipe"` during boot with zero startup stall).
+fn split_common_ubershader_keys() -> (Vec<PipelineKey>, Vec<PipelineKey>) {
+    let base = PipelineKey {
+        num_tev_stages: 16,
+        has_indirect: true,
+        has_tev_compare: true,
+        alpha_test_enabled: true,
+        fog_enabled: true,
+        ztex_depth_write: true,
+        depth_test: true,
+        depth_write: true,
+        depth_func: 3, // LEqual
+        blend_enable: false,
+        blend_subtract: false,
+        src_factor: 0,
+        dst_factor: 0,
+        logic_op_enable: false,
+        logic_mode: 0,
+        color_write: true,
+        alpha_write: false,
+        target_has_alpha: false,
+        dst_alpha_enable: false,
+        cull_mode: 0,
+        is_uber: true,
+    };
+
+    let default_uber = PipelineKey::from_bp(&gc_gx::BpState::default(), true);
+    let core = vec![
+        default_uber,
+        PipelineKey { cull_mode: 2, ..base }, // Opaque 3D, Back cull, LEqual
+        PipelineKey { cull_mode: 0, ..base }, // Opaque 3D, No cull, LEqual
+        PipelineKey {
+            depth_write: false,
+            blend_enable: true,
+            src_factor: 4,
+            dst_factor: 5,
+            cull_mode: 0,
+            ..base
+        }, // Translucent 3D SrcAlpha/InvSrcAlpha
+    ];
+
+    let mut bg = Vec::with_capacity(32);
+    // Remaining opaque 3D cull & depth_func (LEqual, Less, Always) + depth_write=false
+    for cull in [0u8, 1, 2] {
+        for depth_func in [3u8, 1, 7] {
+            for depth_write in [true, false] {
+                let k = PipelineKey { cull_mode: cull, depth_func, depth_write, ..base };
+                if !core.contains(&k) && !bg.contains(&k) {
+                    bg.push(k);
+                }
+            }
+        }
+    }
+    // Alpha-blended 3D translucent / decals / particles / shadows
+    // (SrcAlpha/InvSrcAlpha, SrcAlpha/One, One/One, Zero/SrcColor, DstColor/Zero)
+    for cull in [0u8, 1, 2] {
+        for (src_f, dst_f) in [(4u8, 5u8), (4, 1), (1, 1), (0, 2), (2, 0)] {
+            for depth_write in [false, true] {
+                if depth_write && !matches!((src_f, dst_f), (4, 5)) {
+                    continue;
+                }
+                let k = PipelineKey {
+                    depth_write,
+                    blend_enable: true,
+                    src_factor: src_f,
+                    dst_factor: dst_f,
+                    cull_mode: cull,
+                    ..base
+                };
+                if !core.contains(&k) && !bg.contains(&k) {
+                    bg.push(k);
+                }
+            }
+        }
+    }
+    // 2D HUD / UI overlays (no depth test/write: canonical depth_func=7)
+    for (blend_enable, src_f, dst_f) in
+        [(false, 0u8, 0u8), (true, 4, 5), (true, 4, 1), (true, 1, 1)]
+    {
+        let k = PipelineKey {
+            depth_test: false,
+            depth_write: false,
+            depth_func: 7,
+            blend_enable,
+            src_factor: src_f,
+            dst_factor: dst_f,
+            ..base
+        };
+        if !core.contains(&k) && !bg.contains(&k) {
+            bg.push(k);
+        }
+    }
+    // RGBA6_Z24 variants (common for post-process / EFB-to-Texture alpha passes)
+    for (blend_enable, src_f, dst_f, depth_write) in
+        [(false, 0u8, 0u8, true), (true, 4, 5, false), (true, 4, 5, true), (true, 4, 1, false)]
+    {
+        for alpha_write in [true, false] {
+            let k = PipelineKey {
+                target_has_alpha: true,
+                alpha_write,
+                blend_enable,
+                src_factor: src_f,
+                dst_factor: dst_f,
+                depth_write,
+                cull_mode: 0,
+                ..base
+            };
+            if !core.contains(&k) && !bg.contains(&k) {
+                bg.push(k);
+            }
+        }
+    }
+    (core, bg)
 }
 
 fn update_compute_descriptors(

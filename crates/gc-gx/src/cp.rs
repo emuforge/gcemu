@@ -466,6 +466,7 @@ struct CompiledTexAttr {
     comps: u8,
     scale: f32,
     array_idx: u8,
+    byte_off: u8,
 }
 
 impl Default for CompiledTexAttr {
@@ -477,6 +478,7 @@ impl Default for CompiledTexAttr {
             comps: 1,
             scale: 1.0,
             array_idx: 4,
+            byte_off: 0,
         }
     }
 }
@@ -487,15 +489,18 @@ impl Default for CompiledTexAttr {
 struct CompiledVat {
     vertex_size: u32,
     mtx_mask: u16,
+    pos_off: u8,
     pos_mode: VertexCompFormat,
     pos_fmt: ComponentFormat,
     pos_comps: u8,
     pos_scale: f32,
+    norm_off: u8,
     norm_mode: VertexCompFormat,
     norm_fmt: ComponentFormat,
     norm_scale: f32,
     norm_is_ntb: bool,
     norm_index3: bool,
+    col_off: [u8; 2],
     col_mode: [VertexCompFormat; 2],
     col_fmt: [ColorFormat; 2],
     active_tex_count: u8,
@@ -514,6 +519,7 @@ impl CompiledVat {
         let mut vertex_size = u32::from(mtx_mask).count_ones();
 
         // Position
+        let pos_off = vertex_size as u8;
         let pos_mode = VertexCompFormat::from_bits(vcd_lo >> 9);
         let pos_fmt = vat.pos_format();
         let pos_comps: u8 = if vat.pos_is_xyz() { 3 } else { 2 };
@@ -527,6 +533,7 @@ impl CompiledVat {
         };
 
         // Normal / NTB
+        let norm_off = vertex_size as u8;
         let norm_mode = VertexCompFormat::from_bits(vcd_lo >> 11);
         let norm_fmt = vat.normal_format();
         let norm_scale = normal_scale(norm_fmt);
@@ -555,9 +562,11 @@ impl CompiledVat {
         };
 
         // Color 0 & 1
+        let mut col_off = [0u8; 2];
         let mut col_mode = [VertexCompFormat::NotPresent; 2];
         let mut col_fmt = [ColorFormat::Rgb565; 2];
         for c in 0..2 {
+            col_off[c] = vertex_size as u8;
             let mode = VertexCompFormat::from_bits(vcd_lo >> (13 + c * 2));
             let fmt = vat.color_format(c);
             col_mode[c] = mode;
@@ -578,6 +587,7 @@ impl CompiledVat {
             if mode == VertexCompFormat::NotPresent {
                 continue;
             }
+            let byte_off = vertex_size as u8;
             let fmt = vat.tex_format(t);
             let comps: u8 = if vat.tex_is_st(t) { 2 } else { 1 };
             let frac = if fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.tex_frac(t) };
@@ -595,6 +605,7 @@ impl CompiledVat {
                 comps,
                 scale,
                 array_idx: 4 + t as u8,
+                byte_off,
             };
             active_tex_count += 1;
         }
@@ -602,15 +613,18 @@ impl CompiledVat {
         Self {
             vertex_size,
             mtx_mask,
+            pos_off,
             pos_mode,
             pos_fmt,
             pos_comps,
             pos_scale,
+            norm_off,
             norm_mode,
             norm_fmt,
             norm_scale,
             norm_is_ntb,
             norm_index3,
+            col_off,
             col_mode,
             col_fmt,
             active_tex_count: active_tex_count as u8,
@@ -1157,9 +1171,61 @@ impl CpState {
 
         let active_tex = &compiled.active_tex[..compiled.active_tex_count as usize];
 
-        // Fast single-write path for the dominant GameCube 3D mesh layout:
-        // optional PosMatIdx only, XYZ position, optional single normal (non-NTB),
-        // optional Color0 (no Color1), and 0..=2 active 2D texture coordinates.
+        // Fast zero-cursor, fixed-offset path for the dominant GameCube 3D mesh layout:
+        // optional PosMatIdx only, Index16 XYZ position (S16 or F32), optional non-NTB
+        // normal, optional Color0 (no Color1), and 0..=2 active 2D texture coordinates.
+        let vtx_size = compiled.vertex_size as usize;
+        if vtx_size > 0
+            && stream.len() >= count.saturating_mul(vtx_size)
+            && mtx_mask <= 1
+            && pos_mode == VertexCompFormat::Index16
+            && pos_comps == 3
+            && matches!(pos_fmt, ComponentFormat::Short | ComponentFormat::Float)
+            && !norm_is_ntb
+            && col1_mode == VertexCompFormat::NotPresent
+            && active_tex.len() <= 2
+            && active_tex.iter().all(|t| t.comps == 2)
+        {
+            let pos_is_f32 = pos_fmt == ComponentFormat::Float;
+            let has_pos_mtx = mtx_mask == 1;
+            match (pos_is_f32, has_pos_mtx) {
+                (true, false) => self.decode_raw_idx16_fast::<true, false>(
+                    stream,
+                    count,
+                    compiled,
+                    xf_hdr_offset,
+                    mem1,
+                    out,
+                ),
+                (true, true) => self.decode_raw_idx16_fast::<true, true>(
+                    stream,
+                    count,
+                    compiled,
+                    xf_hdr_offset,
+                    mem1,
+                    out,
+                ),
+                (false, false) => self.decode_raw_idx16_fast::<false, false>(
+                    stream,
+                    count,
+                    compiled,
+                    xf_hdr_offset,
+                    mem1,
+                    out,
+                ),
+                (false, true) => self.decode_raw_idx16_fast::<false, true>(
+                    stream,
+                    count,
+                    compiled,
+                    xf_hdr_offset,
+                    mem1,
+                    out,
+                ),
+            }
+            return;
+        }
+
+        // Fast single-write path for other non-NTB 3D layouts (Direct/Index8 pos, U16/S8 pos).
         if mtx_mask <= 1
             && pos_comps == 3
             && !norm_is_ntb
@@ -1380,6 +1446,180 @@ impl CpState {
                 }
             }
             v
+        }));
+    }
+
+    #[inline(always)]
+    fn decode_raw_idx16_fast<const POS_IS_F32: bool, const HAS_POS_MTX: bool>(
+        &self,
+        stream: &[u8],
+        count: usize,
+        compiled: &CompiledVat,
+        xf_hdr_offset: u32,
+        mem1: &[u8],
+        out: &mut Vec<RawGpuVertex>,
+    ) {
+        let vtx_size = compiled.vertex_size as usize;
+        let base_mtx_a = self.matrix_index_a & 0x3FFF_FFFF;
+        let base_mtx_b = self.matrix_index_b & 0x00FF_FFFF;
+
+        let pos_off = usize::from(compiled.pos_off);
+        let pos_scale = compiled.pos_scale;
+        let pos_base = self.array_bases[CpArray::Position as usize];
+        let pos_stride = self.array_strides[CpArray::Position as usize];
+
+        let norm_off = usize::from(compiled.norm_off);
+        let norm_mode = compiled.norm_mode;
+        let norm_fmt = compiled.norm_fmt;
+        let norm_scale = compiled.norm_scale;
+        let norm_base = self.array_bases[CpArray::Normal as usize];
+        let norm_stride = self.array_strides[CpArray::Normal as usize];
+
+        let col0_off = usize::from(compiled.col_off[0]);
+        let col0_mode = compiled.col_mode[0];
+        let col0_fmt = compiled.col_fmt[0];
+        let col0_base = self.array_bases[CpArray::Color0 as usize];
+        let col0_stride = self.array_strides[CpArray::Color0 as usize];
+
+        let active_tex = &compiled.active_tex[..compiled.active_tex_count as usize];
+        let t0 = active_tex.first().copied();
+        let t1 = active_tex.get(1).copied();
+        let (t0_base, t0_stride) = t0.map_or((0, 0), |t| {
+            (self.array_bases[t.array_idx as usize], self.array_strides[t.array_idx as usize])
+        });
+        let (t1_base, t1_stride) = t1.map_or((0, 0), |t| {
+            (self.array_bases[t.array_idx as usize], self.array_strides[t.array_idx as usize])
+        });
+
+        out.extend(stream.chunks_exact(vtx_size).take(count).map(|chunk| {
+            let mtx_a = if HAS_POS_MTX {
+                (base_mtx_a & !0x3F) | u32::from(chunk[0] & 0x3F)
+            } else {
+                base_mtx_a
+            };
+
+            let pos_idx = u32::from(u16::from_be_bytes([chunk[pos_off], chunk[pos_off + 1]]));
+            let pos_addr = pos_base.wrapping_add(pos_idx.wrapping_mul(pos_stride)) as usize;
+            let pos = if POS_IS_F32 {
+                if let Some(s) = mem1.get(pos_addr..pos_addr + 12) {
+                    [
+                        f32::from_bits(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) * pos_scale,
+                        f32::from_bits(u32::from_be_bytes([s[4], s[5], s[6], s[7]])) * pos_scale,
+                        f32::from_bits(u32::from_be_bytes([s[8], s[9], s[10], s[11]])) * pos_scale,
+                    ]
+                } else {
+                    let mut off = pos_addr;
+                    read_vec3_scaled(mem1, &mut off, ComponentFormat::Float, pos_scale)
+                }
+            } else if let Some(s) = mem1.get(pos_addr..pos_addr + 6) {
+                [
+                    f32::from(i16::from_be_bytes([s[0], s[1]])) * pos_scale,
+                    f32::from(i16::from_be_bytes([s[2], s[3]])) * pos_scale,
+                    f32::from(i16::from_be_bytes([s[4], s[5]])) * pos_scale,
+                ]
+            } else {
+                let mut off = pos_addr;
+                read_vec3_scaled(mem1, &mut off, ComponentFormat::Short, pos_scale)
+            };
+
+            let nrm0 = match norm_mode {
+                VertexCompFormat::NotPresent => [0.0; 3],
+                VertexCompFormat::Index16 => {
+                    let idx = u32::from(u16::from_be_bytes([chunk[norm_off], chunk[norm_off + 1]]));
+                    let mut off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
+                    read_vec3_scaled(mem1, &mut off, norm_fmt, norm_scale)
+                }
+                VertexCompFormat::Index8 => {
+                    let idx = u32::from(chunk[norm_off]);
+                    let mut off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
+                    read_vec3_scaled(mem1, &mut off, norm_fmt, norm_scale)
+                }
+                VertexCompFormat::Direct => {
+                    let mut off = norm_off;
+                    read_vec3_scaled(chunk, &mut off, norm_fmt, norm_scale)
+                }
+            };
+
+            let color0 = match col0_mode {
+                VertexCompFormat::NotPresent => 0xFF00_0000,
+                VertexCompFormat::Index16 => {
+                    let idx = u32::from(u16::from_be_bytes([chunk[col0_off], chunk[col0_off + 1]]));
+                    let mut off = col0_base.wrapping_add(idx.wrapping_mul(col0_stride)) as usize;
+                    u32::from_le_bytes(read_color(mem1, &mut off, col0_fmt))
+                }
+                VertexCompFormat::Index8 => {
+                    let idx = u32::from(chunk[col0_off]);
+                    let mut off = col0_base.wrapping_add(idx.wrapping_mul(col0_stride)) as usize;
+                    u32::from_le_bytes(read_color(mem1, &mut off, col0_fmt))
+                }
+                VertexCompFormat::Direct => {
+                    let mut off = col0_off;
+                    u32::from_le_bytes(read_color(chunk, &mut off, col0_fmt))
+                }
+            };
+
+            let mut uv_pairs = [[0.0f32; 4]; 4];
+            if let Some(tc) = t0 {
+                let toff = usize::from(tc.byte_off);
+                let st = match tc.mode {
+                    VertexCompFormat::Index16 => {
+                        let idx = u32::from(u16::from_be_bytes([chunk[toff], chunk[toff + 1]]));
+                        let mut off = t0_base.wrapping_add(idx.wrapping_mul(t0_stride)) as usize;
+                        read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale)
+                    }
+                    VertexCompFormat::Index8 => {
+                        let idx = u32::from(chunk[toff]);
+                        let mut off = t0_base.wrapping_add(idx.wrapping_mul(t0_stride)) as usize;
+                        read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale)
+                    }
+                    VertexCompFormat::Direct => {
+                        let mut off = toff;
+                        read_vec2_scaled(chunk, &mut off, tc.fmt, tc.scale)
+                    }
+                    VertexCompFormat::NotPresent => [0.0, 0.0],
+                };
+                let pair = &mut uv_pairs[(tc.tex_idx >> 1) as usize];
+                let lane = ((tc.tex_idx & 1) as usize) * 2;
+                pair[lane] = st[0];
+                pair[lane + 1] = st[1];
+            }
+            if let Some(tc) = t1 {
+                let toff = usize::from(tc.byte_off);
+                let st = match tc.mode {
+                    VertexCompFormat::Index16 => {
+                        let idx = u32::from(u16::from_be_bytes([chunk[toff], chunk[toff + 1]]));
+                        let mut off = t1_base.wrapping_add(idx.wrapping_mul(t1_stride)) as usize;
+                        read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale)
+                    }
+                    VertexCompFormat::Index8 => {
+                        let idx = u32::from(chunk[toff]);
+                        let mut off = t1_base.wrapping_add(idx.wrapping_mul(t1_stride)) as usize;
+                        read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale)
+                    }
+                    VertexCompFormat::Direct => {
+                        let mut off = toff;
+                        read_vec2_scaled(chunk, &mut off, tc.fmt, tc.scale)
+                    }
+                    VertexCompFormat::NotPresent => [0.0, 0.0],
+                };
+                let pair = &mut uv_pairs[(tc.tex_idx >> 1) as usize];
+                let lane = ((tc.tex_idx & 1) as usize) * 2;
+                pair[lane] = st[0];
+                pair[lane + 1] = st[1];
+            }
+
+            RawGpuVertex {
+                pos,
+                mtx_a,
+                nrm0,
+                mtx_b: base_mtx_b,
+                nrm1: [0.0; 3],
+                color0,
+                nrm2: [0.0; 3],
+                color1: 0xFF00_0000,
+                uv_pairs,
+                xf_meta: [xf_hdr_offset, 0, 0, 0],
+            }
         }));
     }
 

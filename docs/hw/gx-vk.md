@@ -40,12 +40,16 @@ structural validator. `shaders.rs` generates six shader families, all verified a
    (`FOG_RANGE`) fog across all 5 Flipper curves (`Lin`, `Exp`, `Exp2`, `BackExp`, `BackExp2`),
    and constant destination alpha (`BPMEM_DSTALPHA`, including dual-source `Index 1` blending when
    combined with `SrcAlpha`/`InvSrcAlpha` color blending).
-3. **Specialized TEV Fragment (`build_specialized_fragment_spirv_with_caps`):** Emits streamlined
-   unrolled SPIR-V fragment shaders keyed by `PipelineKey` (exact active stage count, dead-code
-   elimination of disabled indirect texturing, compare mode, alpha test, fog, dual-source output,
-   and conditional `DepthReplacing` emission only when `ztex_op != 0 && !early_z` so normal 3D
-   draws preserve hardware Early-Z), cached in memory and backed by a disk-persisted
-   `VkPipelineCache` at `<cache_dir>/vk-pipeline-cache.bin`.
+3. **Hybrid Async Specialized TEV Fragment (`build_specialized_fragment_spirv_with_caps`):**
+   Emits streamlined unrolled SPIR-V fragment shaders keyed by `PipelineKey` (exact active stage
+   count, dead-code elimination of disabled indirect texturing, compare mode, alpha test, fog,
+   dual-source output, and conditional `DepthReplacing` emission only when `ztex_op != 0 && !early_z`
+   so normal 3D draws preserve hardware Early-Z). At startup, `GpuWorker` pre-warms common Flipper
+   fixed-function ubershader permutations in a single batched `vkCreateGraphicsPipelines` call and
+   spawns a background `"gc-gx-vk-pipe"` compiler thread with its own `VkPipelineCache`. On any new
+   `PipelineKey` miss during gameplay, draws immediately render with the matching pre-warmed
+   ubershader (0 ms stall) while the background thread compiles the specialized pipeline and swaps
+   it in seamlessly once ready; on shutdown, both caches merge into `<cache_dir>/vk-pipeline-cache.bin`.
 4. **GPU-Resident EFB-to-Texture Compute (`build_efb_copy_tex_spirv`):** `8x8` compute pass
    converting raw EFB color (`R8G8B8A8_UNORM`) or depth (`D32_SFLOAT`) directly in GPU VRAM into
    cached `R8G8B8A8_UNORM` textures, preserving exact alpha, channel swizzles (`R4`, `R8`, `RA4`,
@@ -66,18 +70,21 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   `RemoveDstColorUsage`, `RemoveSrcColorUsage`, subtract alpha, and `BPMEM_DSTALPHA`); and forces
   `CullMode::NONE` for `Points`, `Lines`, and `LineStrip`.
 - **Dedicated `MTGS` Render Thread (`worker.rs`):** All Vulkan handles live exclusively on the
-  `"gc-gx-vk"` OS thread. Recycled `GxFrameBatch` buffers carry flat vertex/index/draw arrays,
-  batched texture uploads (copied via per-slot persistently mapped `tex_staging` ring directly on
-  the active command buffer with in-place `Image2D` reuse and 2-slot deferred destruction, zero
-  `vkDeviceWaitIdle` or per-texture fence waits), and inline GPU EFB-to-Texture ops.
+  `"gc-gx-vk"` OS thread (with specialized pipeline compilation offloaded to `"gc-gx-vk-pipe"`).
+  Recycled `GxFrameBatch` buffers carry flat vertex/index/draw arrays, batched texture uploads
+  (copied via per-slot persistently mapped `8 MiB` `tex_staging` rings directly on the active
+  command buffer with in-place `Image2D` reuse and 2-slot deferred destruction, zero
+  `vkDeviceWaitIdle` or per-texture fence waits), epoch-persistent per-slot descriptor sets (zero
+  per-frame descriptor pool resets or allocations in steady state), and inline GPU EFB-to-Texture ops.
 - **Incremental `XfPool` Arena and Cross-XF Draw Coalescing (`lib.rs`, `worker.rs`):**
   `XfUniformCache` tracks dirty XF sub-blocks (`pos_matrices`, `normal_matrices`, `post_matrices`,
-  `lights`) via `XfState` generation counters and appends only changed sub-blocks plus an 18-word
-  header into a per-frame `uvec4[]` `XfPool` SSBO (`binding = 3`). Because each `RawGpuVertex`
-  carries its own `xf_hdr_offset` in `xf_meta[0]`, `LastDrawState` compares only O(1) BP/viewport/
-  texture/topology generations, merging consecutive display-list draws even across XF matrix,
-  light, and material register changes into single `vkCmdDrawIndexed` calls without rebuilding
-  `TevUniforms` or querying `TextureCache`.
+  `lights`) via `XfState` generation counters, lazily skipping unused normal/post/light sub-blocks
+  when disabled, and appends only changed active sub-blocks plus an 18-word header into a per-frame
+  `uvec4[]` `XfPool` SSBO (`binding = 3`). Because each `RawGpuVertex` carries its own
+  `xf_hdr_offset` in `xf_meta[0]`, `LastDrawState` compares only O(1) BP/viewport/texture/topology
+  generations, merging consecutive display-list draws even across XF matrix, light, and material
+  register changes into single `vkCmdDrawIndexed` calls without rebuilding `TevUniforms` or
+  querying `TextureCache`.
 - **XFB Snapshot Preservation & Async Pipelining:** `record_postprocess_copy` snapshots the
   post-processed XFB output into `xfb_snapshot_buf` before any `post_clear` clears `efb_color`,
   ensuring `PresentShared` and `PresentDmabuf` always display the complete frame (including 2D

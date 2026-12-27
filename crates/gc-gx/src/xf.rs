@@ -485,6 +485,13 @@ impl XfState {
         self.cache.need_ntb
     }
 
+    /// True if any active color or alpha lighting channel has lighting enabled.
+    #[inline]
+    #[must_use]
+    pub const fn any_lit(&self) -> bool {
+        self.cache.any_lit
+    }
+
     /// 8-bit mask where bit `i` is set when texgen `i` skips dual-texgen post-matrix
     /// multiplication (either `dual_tex_enabled == false` or `post_matrices[i]` is identity
     /// without normalization).

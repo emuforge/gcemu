@@ -183,8 +183,6 @@ pub struct GxFrontend {
     pub state: GxState,
     /// Pre-allocated vertex staging buffer shared across draw calls.
     vertex_scratch: Vec<InputVertex>,
-    /// Pre-allocated scratch copy buffer for `CALL_DL` display lists so MEM1 can stay `&mut [u8]`.
-    dl_scratch: Vec<u8>,
 }
 
 impl Default for GxFrontend {
@@ -192,7 +190,6 @@ impl Default for GxFrontend {
         Self {
             state: GxState::default(),
             vertex_scratch: Vec::with_capacity(INITIAL_VERTEX_CAPACITY),
-            dl_scratch: Vec::with_capacity(INITIAL_FIFO_CAPACITY),
         }
     }
 }
@@ -208,7 +205,6 @@ impl GxFrontend {
     pub fn reset(&mut self) {
         self.state.reset();
         self.vertex_scratch.clear();
-        self.dl_scratch.clear();
     }
 
     /// Feeds raw FIFO bytes (such as a 32-byte WGP burst) and executes all
@@ -444,145 +440,194 @@ impl GxFrontend {
         }
         let start = phys % mem1.len();
         let len = (size as usize).min(mem1.len() - start);
-        self.dl_scratch.clear();
-        self.dl_scratch.extend_from_slice(&mem1[start..start + len]);
+        let end = start + len;
 
-        let mut pos = 0usize;
-        while pos < self.dl_scratch.len() {
-            let consumed = self.execute_dl_command(pos, mem1, sink, dl_depth);
-            if consumed == 0 {
+        // Zero-copy display-list execution straight from MEM1: only `BPMEM_TRIGGER_EFB_COPY`
+        // (virtually never emitted inside a display list) requires `&mut mem1`, so we borrow
+        // `mem1` immutably across the entire display list and drop the borrow only if an
+        // EFB copy BP write is encountered.
+        let mut pos = start;
+        while pos < end {
+            let mut deferred_efb_copy: Option<(u8, u32)> = None;
+            {
+                let dl = &mem1[..end];
+                while pos < end {
+                    let data = &dl[pos..];
+                    let avail = data.len();
+                    let cmd = data[0];
+                    let consumed = match cmd {
+                        opcode::NOP => {
+                            let mut count = 1;
+                            while count < avail && data[count] == opcode::NOP {
+                                count += 1;
+                            }
+                            count
+                        }
+                        opcode::UNKNOWN_METRICS => 1,
+                        opcode::INVAL_VERTEX_CACHE => {
+                            self.state.vcache_invalidations += 1;
+                            1
+                        }
+                        opcode::LOAD_CP_REG => {
+                            if avail < 6 {
+                                break;
+                            }
+                            let sub_cmd = data[1];
+                            let val = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
+                            self.state.cp.load_cp_reg(sub_cmd, val);
+                            6
+                        }
+                        opcode::LOAD_XF_REG => {
+                            if avail < 5 {
+                                break;
+                            }
+                            let header = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+                            let base_addr = (header & 0xFFFF) as u16;
+                            let count = (((header >> 16) & 0x0F) + 1) as u8;
+                            let total = 5 + usize::from(count) * 4;
+                            if avail < total {
+                                break;
+                            }
+                            self.state.xf.load_xf_regs(base_addr, count, &data[5..total]);
+                            total
+                        }
+                        opcode::LOAD_INDX_A
+                        | opcode::LOAD_INDX_B
+                        | opcode::LOAD_INDX_C
+                        | opcode::LOAD_INDX_D => {
+                            if avail < 5 {
+                                break;
+                            }
+                            let raw = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+                            self.execute_indexed_xf_load(cmd, raw, mem1);
+                            5
+                        }
+                        opcode::CALL_DL => {
+                            if avail < 9 {
+                                break;
+                            }
+                            let _ = dl_depth;
+                            9
+                        }
+                        opcode::LOAD_BP_REG => {
+                            if avail < 5 {
+                                break;
+                            }
+                            let bp_reg = data[1];
+                            let val24 = (u32::from(data[2]) << 16)
+                                | (u32::from(data[3]) << 8)
+                                | u32::from(data[4]);
+                            if bp_reg == crate::bp::reg::TRIGGER_EFB_COPY {
+                                deferred_efb_copy = Some((bp_reg, val24));
+                                pos += 5;
+                                break;
+                            }
+                            self.execute_bp_write_ro(bp_reg, val24, mem1, sink);
+                            5
+                        }
+                        opcode::PRIMITIVE_START..=opcode::PRIMITIVE_END => {
+                            if avail < 3 {
+                                break;
+                            }
+                            let prim = Primitive::from_opcode(cmd);
+                            let vat = cmd & 7;
+                            let num_verts = u16::from_be_bytes([data[1], data[2]]) as usize;
+                            let vtx_size = self.state.cp.vertex_size(vat) as usize;
+                            let total = 3 + num_verts * vtx_size;
+                            if avail < total {
+                                break;
+                            }
+                            let vtx_bytes = &data[3..total];
+                            if !sink.needs_cpu_xf_transform() {
+                                sink.on_draw_raw(
+                                    prim,
+                                    vat,
+                                    num_verts,
+                                    vtx_bytes,
+                                    &self.state.cp,
+                                    &self.state.xf,
+                                    &self.state.bp,
+                                    &mut self.state.pe,
+                                    mem1,
+                                );
+                            } else {
+                                self.state.cp.decode_vertices_into(
+                                    vtx_bytes,
+                                    num_verts,
+                                    vat,
+                                    mem1,
+                                    &mut self.vertex_scratch,
+                                );
+                                sink.on_draw(
+                                    DrawPacket {
+                                        primitive: prim,
+                                        vat,
+                                        vertices: &self.vertex_scratch,
+                                    },
+                                    &self.state.cp,
+                                    &self.state.xf,
+                                    &self.state.bp,
+                                    &mut self.state.pe,
+                                    mem1,
+                                );
+                            }
+                            total
+                        }
+                        _ => 1,
+                    };
+                    pos += consumed;
+                }
+            }
+            if let Some((bp_reg, val24)) = deferred_efb_copy {
+                self.execute_bp_write(bp_reg, val24, mem1, sink);
+            } else {
                 break;
             }
-            pos += consumed;
         }
     }
 
-    fn execute_dl_command<S: GxEventSink>(
+    fn execute_bp_write_ro<S: GxEventSink>(
         &mut self,
-        pos: usize,
-        mem1: &mut [u8],
+        bp_reg: u8,
+        val24: u32,
+        mem1: &[u8],
         sink: &mut S,
-        dl_depth: u8,
-    ) -> usize {
-        let data = &self.dl_scratch[pos..];
-        let avail = data.len();
-        if avail == 0 {
-            return 0;
-        }
-        let cmd = data[0];
-        match cmd {
-            opcode::NOP => {
-                let mut count = 1;
-                while count < avail && data[count] == opcode::NOP {
-                    count += 1;
-                }
-                count
+    ) {
+        let effect = self.state.bp.write_reg(bp_reg, val24);
+        match effect {
+            BpSideEffect::None | BpSideEffect::TriggerEfbCopy => {}
+            BpSideEffect::DrawDone => {
+                self.state.pe.set_finish();
+                sink.on_draw_done();
             }
-            opcode::UNKNOWN_METRICS => 1,
-            opcode::INVAL_VERTEX_CACHE => {
-                self.state.vcache_invalidations += 1;
-                1
+            BpSideEffect::Token { token, raise_irq } => {
+                self.state.pe.set_token(token, raise_irq);
+                sink.on_pe_token(token, raise_irq);
             }
-            opcode::LOAD_CP_REG => {
-                if avail < 6 {
-                    return 0;
-                }
-                let sub_cmd = data[1];
-                let val = u32::from_be_bytes([data[2], data[3], data[4], data[5]]);
-                self.state.cp.load_cp_reg(sub_cmd, val);
-                6
-            }
-            opcode::LOAD_XF_REG => {
-                if avail < 5 {
-                    return 0;
-                }
-                let header = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-                let base_addr = (header & 0xFFFF) as u16;
-                let count = (((header >> 16) & 0x0F) + 1) as u8;
-                let total = 5 + usize::from(count) * 4;
-                if avail < total {
-                    return 0;
-                }
-                self.state.xf.load_xf_regs(
-                    base_addr,
-                    count,
-                    &self.dl_scratch[pos + 5..pos + total],
-                );
-                total
-            }
-            opcode::LOAD_INDX_A
-            | opcode::LOAD_INDX_B
-            | opcode::LOAD_INDX_C
-            | opcode::LOAD_INDX_D => {
-                if avail < 5 {
-                    return 0;
-                }
-                let raw = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-                self.execute_indexed_xf_load(cmd, raw, mem1);
-                5
-            }
-            opcode::CALL_DL => {
-                if avail < 9 {
-                    return 0;
-                }
-                let _ = dl_depth; // Flipper hardware ignores nested CALL_DL inside a display list.
-                9
-            }
-            opcode::LOAD_BP_REG => {
-                if avail < 5 {
-                    return 0;
-                }
-                let bp_reg = data[1];
-                let val24 =
-                    (u32::from(data[2]) << 16) | (u32::from(data[3]) << 8) | u32::from(data[4]);
-                self.execute_bp_write(bp_reg, val24, mem1, sink);
-                5
-            }
-            opcode::PRIMITIVE_START..=opcode::PRIMITIVE_END => {
-                if avail < 3 {
-                    return 0;
-                }
-                let prim = Primitive::from_opcode(cmd);
-                let vat = cmd & 7;
-                let num_verts = u16::from_be_bytes([data[1], data[2]]) as usize;
-                let vtx_size = self.state.cp.vertex_size(vat) as usize;
-                let total = 3 + num_verts * vtx_size;
-                if avail < total {
-                    return 0;
-                }
-                let vtx_bytes = &self.dl_scratch[pos + 3..pos + total];
-                if !sink.needs_cpu_xf_transform() {
-                    sink.on_draw_raw(
-                        prim,
-                        vat,
-                        num_verts,
-                        vtx_bytes,
-                        &self.state.cp,
-                        &self.state.xf,
-                        &self.state.bp,
-                        &mut self.state.pe,
-                        mem1,
-                    );
+            BpSideEffect::ClearBBox { vertical, first, second } => {
+                self.state.pe.bbox_active = true;
+                if !vertical {
+                    self.state.pe.bbox[0] = first;
+                    self.state.pe.bbox[1] = second;
                 } else {
-                    self.state.cp.decode_vertices_into(
-                        vtx_bytes,
-                        num_verts,
-                        vat,
-                        mem1,
-                        &mut self.vertex_scratch,
-                    );
-                    sink.on_draw(
-                        DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
-                        &self.state.cp,
-                        &self.state.xf,
-                        &self.state.bp,
-                        &mut self.state.pe,
-                        mem1,
-                    );
+                    self.state.pe.bbox[2] = first;
+                    self.state.pe.bbox[3] = second;
                 }
-                total
             }
-            _ => 1,
+            BpSideEffect::ClearPixelPerf => {
+                self.state.pe.perf_counters = [0; 6];
+            }
+            BpSideEffect::PreloadTmem => {
+                self.state.bp.preload_tmem_from_mem1(mem1);
+                sink.on_tmem_preload(&self.state.bp);
+            }
+            BpSideEffect::LoadTlut => {
+                self.state.bp.load_tlut_from_mem1(mem1);
+                sink.on_tlut_load(&self.state.bp);
+            }
+            BpSideEffect::InvalidateTex => {
+                sink.on_tex_invalidate(&self.state.bp);
+            }
         }
     }
 

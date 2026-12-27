@@ -1059,10 +1059,31 @@ impl VkContext {
             .map_err(|e| format!("vkAllocateDescriptorSets(pool) failed: {e}"))?;
         Ok(list.remove(0))
     }
+}
 
+/// Thread-safe handle bundle allowing a background pipeline compiler thread to
+/// compile specialized Vulkan graphics pipelines concurrently against its own
+/// dedicated `VkPipelineCache` (merged into the main cache on shutdown).
+#[derive(Clone)]
+pub(crate) struct PipelineCompileCtx {
+    pub(crate) device: ash::Device,
+    pub(crate) pipeline_cache: vk::PipelineCache,
+    pub(crate) vert_uber_mod: vk::ShaderModule,
+    pub(crate) frag_uber_mod: vk::ShaderModule,
+    pub(crate) pipe_layout_gfx: vk::PipelineLayout,
+    pub(crate) render_pass: vk::RenderPass,
+    pub(crate) supports_depth_clamp: bool,
+    pub(crate) supports_logic_op: bool,
+    pub(crate) supports_dual_src_blend: bool,
+}
+
+impl PipelineCompileCtx {
     /// Compiles a Vulkan graphics pipeline for `key` (using either the precompiled
     /// ubershader or a freshly emitted specialized TEV SPIR-V fragment shader).
-    pub fn create_graphics_pipeline(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
+    pub(crate) fn create_graphics_pipeline(
+        &self,
+        key: &PipelineKey,
+    ) -> Result<vk::Pipeline, String> {
         let use_dual_src = !key.is_uber && self.supports_dual_src_blend && key.uses_dual_src();
         let spec_frag = if key.is_uber {
             None
@@ -1236,6 +1257,225 @@ impl VkContext {
             Ok(mut list) => Ok(list.remove(0)),
             Err((_, e)) => Err(format!("vkCreateGraphicsPipelines failed: {e}")),
         }
+    }
+}
+
+impl VkContext {
+    /// Creates a separate `VkPipelineCache` (seeded from `cache_dir` if present)
+    /// for exclusive use by the background async pipeline compiler thread.
+    pub(crate) fn create_bg_pipeline_cache(
+        &self,
+        cache_dir: Option<&Path>,
+    ) -> Result<vk::PipelineCache, String> {
+        let init_bytes = cache_dir.map(load_pipeline_cache_bytes).unwrap_or_default();
+        let pc_info = vk::PipelineCacheCreateInfo::default().initial_data(&init_bytes);
+        // SAFETY: `device` is valid and `init_bytes` stays alive for the call.
+        unsafe { self.device.create_pipeline_cache(&pc_info, None) }
+            .map_err(|e| format!("vkCreatePipelineCache(bg) failed: {e}"))
+    }
+
+    /// Merges the background compiler thread's `VkPipelineCache` into the main
+    /// cache and destroys it (must be called after joining the compiler thread).
+    pub(crate) fn merge_and_destroy_bg_cache(&self, bg_cache: vk::PipelineCache) {
+        if bg_cache == vk::PipelineCache::null() {
+            return;
+        }
+        // SAFETY: Background compiler thread has exited so neither cache is in concurrent use.
+        unsafe {
+            let _ = self.device.merge_pipeline_caches(self.pipeline_cache, &[bg_cache]);
+            self.device.destroy_pipeline_cache(bg_cache, None);
+        }
+    }
+
+    /// Builds a [`PipelineCompileCtx`] targeting `pipeline_cache`.
+    pub(crate) fn compile_ctx(&self, pipeline_cache: vk::PipelineCache) -> PipelineCompileCtx {
+        PipelineCompileCtx {
+            device: self.device.clone(),
+            pipeline_cache,
+            vert_uber_mod: self.vert_uber_mod,
+            frag_uber_mod: self.frag_uber_mod,
+            pipe_layout_gfx: self.pipe_layout_gfx,
+            render_pass: self.render_pass,
+            supports_depth_clamp: self.supports_depth_clamp,
+            supports_logic_op: self.supports_logic_op,
+            supports_dual_src_blend: self.supports_dual_src_blend,
+        }
+    }
+
+    /// Compiles a Vulkan graphics pipeline for `key` (using either the precompiled
+    /// ubershader or a freshly emitted specialized TEV SPIR-V fragment shader).
+    pub fn create_graphics_pipeline(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
+        self.compile_ctx(self.pipeline_cache).create_graphics_pipeline(key)
+    }
+
+    /// Compiles a batch of ubershader (`key.is_uber == true`) pipelines in a single
+    /// `vkCreateGraphicsPipelines` call so driver multi-threading warms common
+    /// fixed-function states at startup with minimal wall-clock latency.
+    pub fn create_uber_pipelines_batch(
+        &self,
+        keys: &[PipelineKey],
+    ) -> Result<Vec<(PipelineKey, vk::Pipeline)>, String> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entry = c"main";
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert_uber_mod)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(self.frag_uber_mod)
+                .name(entry),
+        ];
+        let vtx_in = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp_state =
+            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let mut rasters = Vec::with_capacity(keys.len());
+        let mut depths = Vec::with_capacity(keys.len());
+        let mut blend_atts = Vec::with_capacity(keys.len());
+        for key in keys {
+            let cull = match key.cull_mode & 3 {
+                1 => vk::CullModeFlags::FRONT,
+                2 => vk::CullModeFlags::BACK,
+                3 => vk::CullModeFlags::FRONT_AND_BACK,
+                _ => vk::CullModeFlags::NONE,
+            };
+            rasters.push(
+                vk::PipelineRasterizationStateCreateInfo::default()
+                    .depth_clamp_enable(self.supports_depth_clamp)
+                    .polygon_mode(vk::PolygonMode::FILL)
+                    .cull_mode(cull)
+                    .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                    .line_width(1.0),
+            );
+            depths.push(
+                vk::PipelineDepthStencilStateCreateInfo::default()
+                    .depth_test_enable(key.depth_test)
+                    .depth_write_enable(key.depth_write)
+                    .depth_compare_op(map_compare_op(key.depth_func)),
+            );
+
+            let color_update = key.color_write;
+            let alpha_update = key.alpha_write && key.target_has_alpha;
+            let dst_alpha = key.dst_alpha_enable && alpha_update;
+            let mut blend_enable = false;
+            let mut src_color = vk::BlendFactor::ONE;
+            let mut dst_color = vk::BlendFactor::ZERO;
+            let mut color_op = vk::BlendOp::ADD;
+            let mut src_alpha = vk::BlendFactor::ONE;
+            let mut dst_alpha_f = vk::BlendFactor::ZERO;
+            let mut alpha_op = vk::BlendOp::ADD;
+
+            if key.blend_enable {
+                blend_enable = true;
+                if key.blend_subtract {
+                    src_color = vk::BlendFactor::ONE;
+                    dst_color = vk::BlendFactor::ONE;
+                    color_op = vk::BlendOp::REVERSE_SUBTRACT;
+                    if dst_alpha {
+                        src_alpha = vk::BlendFactor::ONE;
+                        dst_alpha_f = vk::BlendFactor::ZERO;
+                        alpha_op = vk::BlendOp::ADD;
+                    } else {
+                        src_alpha = vk::BlendFactor::ONE;
+                        dst_alpha_f = vk::BlendFactor::ONE;
+                        alpha_op = vk::BlendOp::REVERSE_SUBTRACT;
+                    }
+                } else {
+                    let sf = if key.target_has_alpha {
+                        key.src_factor
+                    } else {
+                        strip_dst_alpha_factor(key.src_factor)
+                    };
+                    let df = if key.target_has_alpha {
+                        key.dst_factor
+                    } else {
+                        strip_dst_alpha_factor(key.dst_factor)
+                    };
+                    src_color = map_src_blend(sf, false);
+                    dst_color = map_dst_blend(df, false);
+                    if dst_alpha {
+                        src_alpha = vk::BlendFactor::ONE;
+                        dst_alpha_f = vk::BlendFactor::ZERO;
+                    } else {
+                        src_alpha = map_alpha_src_blend(sf);
+                        dst_alpha_f = map_alpha_dst_blend(df);
+                    }
+                }
+            }
+            if !color_update {
+                src_color = vk::BlendFactor::ZERO;
+                dst_color = vk::BlendFactor::ONE;
+            }
+            if !alpha_update {
+                src_alpha = vk::BlendFactor::ZERO;
+                dst_alpha_f = vk::BlendFactor::ONE;
+            }
+            let mut write_mask = vk::ColorComponentFlags::empty();
+            if color_update {
+                write_mask |= vk::ColorComponentFlags::R
+                    | vk::ColorComponentFlags::G
+                    | vk::ColorComponentFlags::B;
+            }
+            if alpha_update {
+                write_mask |= vk::ColorComponentFlags::A;
+            }
+            blend_atts.push(
+                vk::PipelineColorBlendAttachmentState::default()
+                    .blend_enable(blend_enable)
+                    .src_color_blend_factor(src_color)
+                    .dst_color_blend_factor(dst_color)
+                    .color_blend_op(color_op)
+                    .src_alpha_blend_factor(src_alpha)
+                    .dst_alpha_blend_factor(dst_alpha_f)
+                    .alpha_blend_op(alpha_op)
+                    .color_write_mask(write_mask),
+            );
+        }
+
+        let blends: Vec<_> = blend_atts
+            .iter()
+            .map(|att| {
+                vk::PipelineColorBlendStateCreateInfo::default()
+                    .logic_op_enable(false)
+                    .logic_op(vk::LogicOp::COPY)
+                    .attachments(std::slice::from_ref(att))
+            })
+            .collect();
+
+        let gp_infos: Vec<_> = (0..keys.len())
+            .map(|i| {
+                vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vtx_in)
+                    .input_assembly_state(&input_asm)
+                    .viewport_state(&vp_state)
+                    .rasterization_state(&rasters[i])
+                    .multisample_state(&ms)
+                    .depth_stencil_state(&depths[i])
+                    .color_blend_state(&blends[i])
+                    .dynamic_state(&dyn_info)
+                    .layout(self.pipe_layout_gfx)
+                    .render_pass(self.render_pass)
+                    .subpass(0)
+            })
+            .collect();
+
+        // SAFETY: All slices (`stages`, `rasters`, `depths`, `blends`, `gp_infos`) stay alive
+        // across the batched `vkCreateGraphicsPipelines` call and share valid precompiled modules.
+        let pipes =
+            unsafe { self.device.create_graphics_pipelines(self.pipeline_cache, &gp_infos, None) }
+                .map_err(|(_, e)| format!("vkCreateGraphicsPipelines(batch) failed: {e}"))?;
+        Ok(keys.iter().copied().zip(pipes).collect())
     }
 
     /// Allocates a primary command buffer from `self.cmd_pool`.
