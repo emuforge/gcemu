@@ -402,19 +402,19 @@ impl VideoInterface {
         if total == 0 { 525 } else { total }
     }
 
-    /// Total half-lines across one full interlaced frame (odd + even fields) or
-    /// one progressive frame.
+    /// Total half-lines across one full two-field VI cycle (odd + even fields).
+    ///
+    /// Matches Dolphin `VideoInterface.cpp`: `half_line_count` always spans both
+    /// fields (e.g. `1050` in 480i, `1250` in 576i, `2100` in 480p at 54 MHz),
+    /// firing field completion at both `odd_last_hl` and `even_last_hl`.
     #[inline]
     #[must_use]
     pub const fn total_half_lines(&self) -> u32 {
-        if self.is_non_interlaced() {
-            self.half_lines_per_odd_field()
-        } else {
-            self.half_lines_per_odd_field() + self.half_lines_per_even_field()
-        }
+        self.half_lines_per_odd_field() + self.half_lines_per_even_field()
     }
 
-    /// Returns true if VI is in non-interlaced / progressive mode (`DCR.NIN == 1` or `CLOCK == 1`).
+    /// Returns true if VI XFB scanout is non-interlaced / progressive
+    /// (`DCR.NIN == 1` or `CLOCK == 1`).
     #[inline]
     #[must_use]
     pub const fn is_non_interlaced(&self) -> bool {
@@ -441,22 +441,42 @@ impl VideoInterface {
         self.even_last_hl = even_start.saturating_add(acv_hl).saturating_sub(1);
     }
 
-    /// Returns the live 1-based vertical beam position (`VI_VERTICAL_BEAM_POSITION`).
+    /// Returns the 1-based vertical beam position (`VI_VERTICAL_BEAM_POSITION`)
+    /// at the most recently stepped VI half-line.
     #[inline]
     #[must_use]
     pub const fn vertical_beam_position(&self) -> u16 {
         (1 + self.half_line_count / 2) as u16
     }
 
+    /// Returns the live 1-based vertical beam position (`VI_VERTICAL_BEAM_POSITION`)
+    /// at Gekko cycle `now` without advancing or consuming VI half-line events.
+    #[inline]
+    #[must_use]
+    pub fn vertical_beam_position_at(&self, now: Cycle) -> u16 {
+        let tphl = self.ticks_per_half_line().max(1);
+        let elapsed = now.saturating_sub(self.half_line_start_cycle);
+        let delta_hl = elapsed / tphl;
+        let total = u64::from(self.total_half_lines().max(1));
+        let hl = ((u64::from(self.half_line_count) + delta_hl) % total) as u32;
+        (1 + hl / 2) as u16
+    }
+
     /// Returns the live 1-based horizontal beam position (`VI_HORIZONTAL_BEAM_POSITION`)
-    /// at Gekko cycle `now`.
+    /// at Gekko cycle `now` without advancing or consuming VI half-line events.
     #[inline]
     #[must_use]
     pub fn horizontal_beam_position(&self, now: Cycle) -> u16 {
         let hlw = u64::from(self.hlw());
         let tphl = self.ticks_per_half_line().max(1);
-        let elapsed = now.saturating_sub(self.line_start_cycle);
-        let val = 1 + (hlw.saturating_mul(elapsed) / tphl);
+        let elapsed_hl = now.saturating_sub(self.half_line_start_cycle);
+        let delta_hl = elapsed_hl / tphl;
+        let total = u64::from(self.total_half_lines().max(1));
+        let hl = ((u64::from(self.half_line_count) + delta_hl) % total) as u32;
+        let rem_in_hl = elapsed_hl % tphl;
+        let elapsed_in_line =
+            if (hl & 1) == 0 { rem_in_hl } else { tphl.saturating_add(rem_in_hl) };
+        let val = 1 + (hlw.saturating_mul(elapsed_in_line) / tphl);
         val.clamp(1, hlw * 2) as u16
     }
 
@@ -477,16 +497,14 @@ impl VideoInterface {
     }
 
     fn step_one_half_line(&mut self, at: Cycle, events: &mut ViStepEvents) {
-        let non_interlaced = self.is_non_interlaced();
         let odd_hl_count = self.half_lines_per_odd_field();
-        let is_field_boundary =
-            self.half_line_count == 0 || (!non_interlaced && self.half_line_count == odd_hl_count);
+        let is_field_boundary = self.half_line_count == 0 || self.half_line_count == odd_hl_count;
 
         if self.half_line_count == self.odd_last_hl {
             self.field_count += 1;
             events.field_finished = true;
             events.finished_even_field = false;
-        } else if !non_interlaced && self.half_line_count == self.even_last_hl {
+        } else if self.half_line_count == self.even_last_hl {
             self.field_count += 1;
             events.field_finished = true;
             events.finished_even_field = true;
@@ -530,9 +548,11 @@ impl VideoInterface {
         }
     }
 
-    /// Reads a 16-bit VI register at offset `offset` (lazy catch-up before beam reads).
+    /// Reads a 16-bit VI register at offset `offset`.
+    ///
+    /// Computes live `VI_VCT`/`VI_HCT` directly from `now - half_line_start_cycle`
+    /// without advancing or consuming VI half-line events (`si_polls`, `field_finished`).
     pub fn read16(&mut self, offset: u32, now: Cycle) -> u16 {
-        self.catch_up_events(now);
         let off = offset & 0xFFFE;
         match off {
             reg::VERTICAL_TIMING => self.vertical_timing,
@@ -557,7 +577,7 @@ impl VideoInterface {
             reg::BFBL_LO => self.xfb_bottom as u16,
             reg::BFBR_HI => (self.xfb_3d_bottom >> 16) as u16,
             reg::BFBR_LO => self.xfb_3d_bottom as u16,
-            reg::VERTICAL_BEAM => self.vertical_beam_position(),
+            reg::VERTICAL_BEAM => self.vertical_beam_position_at(now),
             reg::HORIZONTAL_BEAM => self.horizontal_beam_position(now),
             reg::DI0_HI..=reg::DI3_LO => {
                 let rel = off - reg::DI0_HI;
@@ -591,9 +611,9 @@ impl VideoInterface {
         }
     }
 
-    /// Writes a 16-bit VI register at offset `offset`.
-    pub fn write16(&mut self, offset: u32, val: u16, now: Cycle) {
-        self.catch_up_events(now);
+    /// Writes a 16-bit VI register at offset `offset` without consuming
+    /// scheduled VI half-line events.
+    pub fn write16(&mut self, offset: u32, val: u16, _now: Cycle) {
         let off = offset & 0xFFFE;
         match off {
             reg::VERTICAL_TIMING => {
@@ -994,9 +1014,14 @@ mod tests {
             VideoStandard::Ntsc,
             PowerOn { progressive_scan: true, ..PowerOn::default() },
         );
+        assert_eq!(ntsc_p.total_half_lines(), 2100);
+        assert_eq!(
+            ntsc_p.ticks_per_half_line() * u64::from(ntsc_p.half_lines_per_odd_field()),
+            VideoStandard::Ntsc.gekko_cycles_per_frame()
+        );
         assert_eq!(
             ntsc_p.ticks_per_half_line() * u64::from(ntsc_p.total_half_lines()),
-            VideoStandard::Ntsc.gekko_cycles_per_frame()
+            VideoStandard::Ntsc.gekko_cycles_per_frame() * 2
         );
 
         let pal = VideoInterface::new(VideoStandard::Pal, PowerOn::default());
@@ -1100,5 +1125,57 @@ mod tests {
         assert_eq!(vi.scanout_xfb_rgba(&mem1, true, DeinterlaceMode::Blend, &mut rgba), (16, 4));
         assert_eq!(rgba[0], 128);
         assert_eq!(rgba[3], 255);
+    }
+
+    #[test]
+    fn vi_mmio_reads_and_writes_do_not_drop_step_events() {
+        let mut vi = VideoInterface::new(
+            VideoStandard::Ntsc,
+            PowerOn { progressive_scan: false, ..PowerOn::default() },
+        );
+        let tphl = vi.ticks_per_half_line();
+
+        // Reading beam registers and writing VI regs across the SI poll half-line (15)
+        // must compute live beam position without consuming si_polls or field_finished.
+        let probe_cycle = tphl * 20 + tphl / 2;
+        assert_eq!(vi.read16(reg::VERTICAL_BEAM, probe_cycle), 1 + 20 / 2);
+        let hct = vi.read16(reg::HORIZONTAL_BEAM, probe_cycle);
+        assert!(hct > 1 && hct <= vi.hlw() as u16);
+        vi.write16(reg::FBWIDTH, 640, probe_cycle);
+        assert_eq!(vi.half_line_count, 0, "MMIO read/write must not advance half_line_count");
+
+        // Scheduled catch_up_events still sees the SI poll and odd field completion intact.
+        let one_field = VideoStandard::Ntsc.gekko_cycles_per_frame();
+        let ev = vi.catch_up_events(one_field);
+        assert!(ev.si_polls >= 1, "SI poll event must not be dropped by VI MMIO access");
+        assert!(ev.field_finished);
+        assert!(!ev.finished_even_field);
+    }
+
+    #[test]
+    fn vi_480p_spans_2100_half_lines_and_fires_both_fields_and_even_vct_di() {
+        let mut vi = VideoInterface::new(
+            VideoStandard::Ntsc,
+            PowerOn { progressive_scan: true, ..PowerOn::default() },
+        );
+        // Disable preset DI0/DI1 and arm DI2 on an even-field VCT (> 525): VCT = 600, HCT = 1.
+        vi.write32(reg::DI0_HI, 0, 0);
+        vi.write32(reg::DI1_HI, 0, 0);
+        vi.write32(reg::DI2_HI, 1 | (600 << 16) | (1 << 28), 0);
+        assert!(!vi.irq_pending());
+
+        let one_frame = VideoStandard::Ntsc.gekko_cycles_per_frame();
+        let ev1 = vi.catch_up_events(one_frame);
+        assert!(ev1.field_finished);
+        assert!(!ev1.finished_even_field);
+        assert_eq!(vi.half_line_count, 1050);
+        assert!(!vi.irq_pending(), "even-field VCT 600 must not fire during odd field");
+
+        let ev2 = vi.catch_up_events(one_frame * 2);
+        assert!(ev2.field_finished);
+        assert!(ev2.finished_even_field);
+        assert_eq!(vi.half_line_count, 0, "480p must wrap after 2100 half-lines");
+        assert_eq!(vi.field_count, 2);
+        assert!(vi.irq_pending(), "even-field VCT 600 DI2 must fire in second 480p field");
     }
 }

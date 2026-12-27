@@ -594,7 +594,9 @@ impl SystemBus {
                 }
             }
             SI_BASE => {
-                self.si.write16(phys - SI_BASE, value);
+                self.si.write16_with_pads(phys - SI_BASE, value, &self.pads);
+                self.vi.si_poll_x_lines = self.si.poll_x_lines();
+                self.pi.set_irq(PiIrq::SI, self.si.irq_pending());
             }
             _ => {}
         }
@@ -955,7 +957,9 @@ mod tests {
         bus.write32(PI_BASE + pi::reg::INTERRUPT_CAUSE, PiIrq::VI, 0);
         assert!(!bus.external_irq_pending());
 
-        // Step one full NTSC progressive frame (8,108,100 cycles) -> field ready & DI0/DI1 IRQ.
+        // Enable SI polling on port 0 (EN0 = bit 7) and step one full NTSC frame
+        // (8,108,100 cycles) -> field ready & DI0/DI1 IRQ.
+        bus.write32(SI_BASE + si::reg::POLL, (492 << 16) | (1 << 8) | 0x80, 0);
         bus.pads[0] = PadInput {
             connected: true,
             buttons: pad_buttons::START | pad_buttons::A,

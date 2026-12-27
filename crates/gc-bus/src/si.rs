@@ -341,10 +341,13 @@ impl SerialInterface {
         rdst || tc
     }
 
-    /// Polls all four controller ports against `pads`, updating `IN_HI`/`IN_LO`,
-    /// `RDST`/`NOREP`, and `RDSTINT`.
+    /// Polls enabled controller ports (`SI_POLL.EN0..3`, bits `7..=4`) against
+    /// `pads`, updating `IN_HI`/`IN_LO`, `RDST`/`NOREP`, and `RDSTINT`.
     pub fn poll_devices(&mut self, pads: &[PadInput; 4]) {
         for (i, pad) in pads.iter().enumerate() {
+            if ((self.poll >> (7 - i)) & 1) == 0 {
+                continue;
+            }
             let errlatch = self.channels[i].in_hi & (1 << 30);
             if pad.connected {
                 let (hi, lo) = self.channels[i].pack_poll(pad);
@@ -403,13 +406,63 @@ impl SerialInterface {
         if (offset & 2) == 0 { (word >> 16) as u16 } else { word as u16 }
     }
 
-    /// Writes a 16-bit slice into `SI_IO_BUFFER` (or falls back to word write).
-    pub fn write16(&mut self, offset: u32, val: u16) {
+    /// Writes a 16-bit slice into `SI_IO_BUFFER` (`0x80..0xFF`) or SI registers
+    /// (`< 0x80`), using `pads` when a lower-halfword `SI_COM_CSR` write asserts `TSTART`.
+    pub fn write16_with_pads(&mut self, offset: u32, val: u16, pads: &[PadInput; 4]) {
         let off = offset & 0xFFFE;
         if (reg::IO_BUFFER..reg::IO_BUFFER + SI_BUFFER_SIZE as u32).contains(&off) {
             let idx = (off - reg::IO_BUFFER) as usize;
             self.io_buffer[idx..idx + 2].copy_from_slice(&val.to_be_bytes());
+            return;
         }
+        let word_off = off & 0xFFFC;
+        let is_hi = (off & 2) == 0;
+        let merge = |cur: u32| -> u32 {
+            if is_hi {
+                (cur & 0x0000_FFFF) | (u32::from(val) << 16)
+            } else {
+                (cur & 0xFFFF_0000) | u32::from(val)
+            }
+        };
+        match word_off {
+            reg::CH0_OUT..=reg::CH3_IN_LO => {
+                let ch = (word_off / 0x0C) as usize;
+                match word_off % 0x0C {
+                    0 => {
+                        self.channels[ch].out = merge(self.channels[ch].out);
+                        self.status |= wrst_bit(ch);
+                    }
+                    4 => self.channels[ch].in_hi = merge(self.channels[ch].in_hi),
+                    8 => self.channels[ch].in_lo = merge(self.channels[ch].in_lo),
+                    _ => {}
+                }
+            }
+            reg::POLL => self.poll = merge(self.poll),
+            reg::COM_CSR => {
+                // Avoid re-triggering W1C flags (bits 28, 31) or TSTART (bit 0)
+                // from the untouched halfword when merging a 16-bit write.
+                let merged = if is_hi {
+                    (self.com_csr & 0x0000_FFFE) | (u32::from(val) << 16)
+                } else {
+                    (self.com_csr & !((1 << 28) | (1 << 31)) & 0xFFFF_0000) | u32::from(val)
+                };
+                self.write_com_csr(merged, pads);
+            }
+            reg::STATUS => {
+                // STATUS error bits are W1C and WR is write-1-to-trigger, so only
+                // bits in the addressed halfword take effect.
+                let masked = if is_hi { u32::from(val) << 16 } else { u32::from(val) };
+                self.write_status(masked);
+            }
+            reg::EXI_CLOCK_LOCK => self.exi_clock_lock = merge(self.exi_clock_lock),
+            _ => {}
+        }
+    }
+
+    /// Writes a 16-bit slice into `SI_IO_BUFFER` or SI registers (`< 0x80`).
+    pub fn write16(&mut self, offset: u32, val: u16) {
+        let disconnected = [PadInput::default(); 4];
+        self.write16_with_pads(offset, val, &disconnected);
     }
 
     /// Writes a 32-bit SI register or I/O buffer word at offset `offset`.
@@ -562,7 +615,9 @@ mod tests {
         si.write32(reg::COM_CSR, 1 | (10 << 8) | (1 << 16) | (1 << 31), &pads);
         assert_eq!(si.io_buffer[2..6], [0x80, 0x80, 0x80, 0x80]);
 
-        // 3. Poll devices via VI trigger and verify port 0 analog trigger vs digital click.
+        // 3. Enable polling on all 4 ports (EN0..3 = 0xF0), poll via VI trigger,
+        // and verify port 0 analog trigger vs digital click.
+        si.write32(reg::POLL, (492 << 16) | (1 << 8) | 0xF0, &pads);
         si.poll_devices(&pads);
         let hi = si.read32(reg::CH0_IN_HI);
         let lo = si.read32(reg::CH0_IN_LO);
@@ -616,5 +671,35 @@ mod tests {
                 _ => assert_eq!(lo, 0xA050_F3C4),
             }
         }
+    }
+
+    #[test]
+    fn si_poll_devices_honors_en_bits_and_write16_updates_registers() {
+        let mut si = SerialInterface::new();
+        let mut pads = [PadInput::default(); 4];
+        pads[0] = PadInput { connected: true, buttons: pad_buttons::A, ..PadInput::connected() };
+
+        // With EN0..3 all zero, polling must not populate IN_HI or set NOREP/RDST.
+        si.poll_devices(&pads);
+        assert_eq!(si.read32(reg::STATUS), 0);
+        assert_eq!(si.read32(reg::CH0_IN_HI), 0);
+
+        // Enable only port 0 (EN0 = bit 7) via 16-bit write to SI_POLL low halfword.
+        si.write16(reg::POLL + 2, 0x0180);
+        assert_eq!(si.read32(reg::POLL), (492 << 16) | 0x0180);
+
+        si.poll_devices(&pads);
+        assert_ne!(si.read32(reg::STATUS) & rdst_bit(0), 0);
+        // Disconnected ports 1..3 remain unpolled and must NOT have NOREP set.
+        assert_eq!(si.read32(reg::STATUS) & (0x0800_0000 >> 8), 0);
+        assert_eq!(si.read32(reg::STATUS) & (0x0800_0000 >> 16), 0);
+        assert_eq!(si.read32(reg::STATUS) & (0x0800_0000 >> 24), 0);
+        assert_ne!((si.read32(reg::CH0_IN_HI) >> 16) as u16 & pad_buttons::A, 0);
+
+        // 16-bit writes to CH0_OUT + STATUS high halfword (WR) trigger rumble cleanly.
+        si.write16_with_pads(reg::CH0_OUT, 0x0040, &pads);
+        si.write16_with_pads(reg::CH0_OUT + 2, 0x0301, &pads);
+        si.write16_with_pads(reg::STATUS, 0x8000, &pads);
+        assert_eq!(si.rumble(0), RumbleCommand::Rumble);
     }
 }

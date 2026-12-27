@@ -65,8 +65,13 @@ All hardware clocks share the 486 MHz Gekko cycle counter (`Cycle`):
   field = 50 Hz), and **PAL60** (59.94 Hz).
 - `VI_DTV_STATUS` (`0x6E`) reflects `PowerOn::progressive_scan` (bit 0) and NTSC-J
   region flag (bit 1).
-- Live 1-based vertical (`0x2C`) and horizontal (`0x2E`) beam positions computed lazily
-  from the half-line counter and cycle delta.
+- Live 1-based vertical (`0x2C`) and horizontal (`0x2E`) beam positions are computed
+  directly from `now - half_line_start_cycle` inside `read16`/`write16` without advancing
+  or consuming scheduled half-line events (`si_polls`, `field_finished`); half-line
+  stepping runs strictly inside the scheduled VI timer callback (`catch_up_events`).
+- `half_line_count` always spans the full two-field odd + even cycle (`1050` in 480i,
+  `1250` in 576i, `2100` in 480p at 54 MHz), firing field completion at both
+  `odd_last_hl` and `even_last_hl` so even-field `VCT` interrupts work in all modes.
 - Four programmable display interrupts `DI0..3` (`0x30..0x3E`) latch `IR_INT` (bit 31)
   when `(VCT, half_line)` matches and assert `PiIrq::VI` when `IR_MASK` (bit 28) is set.
 - Periodic SI controller poll triggers occur at `half_line = 15` after VSync and every

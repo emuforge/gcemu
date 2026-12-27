@@ -11,12 +11,17 @@ triggers map cleanly from `forge-app`.
     Reading `INBUFH` or `INBUFL` clears that channel's `RDST` status bit and refreshes
     `SI_COM_CSR.RDSTINT`.
   - `SI_POLL` (`0x30`): configures scanline poll interval `X` (bits 16..25, default `492`),
-    polls per frame `Y`, per-channel enable bits `EN0..3`, and VBlank copy bits `VBCPY0..3`.
+    polls per frame `Y`, per-channel enable bits `EN0..3` (bits `7..=4`, honored by
+    `SerialInterface::poll_devices` so disabled ports are skipped without asserting
+    `RDST` or `NOREP`), and VBlank copy bits `VBCPY0..3`.
   - `SI_COM_CSR` (`0x34`): selects channel, input/output byte counts (`0` encodes `128`
     bytes), `RDSTINT`/`TCINT` status (W1C) and masks, `COMERR`, and `TSTART` (bit 0).
   - `SI_STATUS_REG` (`0x38`): per-channel `UNRUN`, `OVRUN`, `COLL`, `NOREP` (W1C),
     `WRST`, `RDST`, plus global `WR` (bit 31) to dispatch channel output commands.
   - `SI_IO_BUFFER` (`0x80..0xFF`): 128-byte big-endian Joybus command/response RAM.
+  - Both 32-bit and 16-bit accesses are handled across `0x00..0xFF` (`write16` /
+    `write16_with_pads` preserve W1C/trigger semantics on `< 0x80`; note Dolphin's
+    `SI.cpp` only registers 16-bit MMIO handlers on `SI_IO_BUFFER`).
 
 ## 4-Port GameCube Controller Protocol (`GcControllerChannel`)
 
