@@ -586,12 +586,6 @@ impl GpuWorker {
                 | vk::ImageUsageFlags::TRANSFER_DST,
             vk::ImageAspectFlags::DEPTH,
         )?;
-        init_efb_images(&ctx, &mut efb_color, &mut efb_depth)?;
-        let efb_fb = ctx.create_framebuffer(&efb_color, &efb_depth)?;
-
-        let fallback_tex = ctx.upload_rgba_texture(1, 1, &[255, 255, 255, 255])?;
-        let samplers = create_sampler_table(&ctx, config.texture_filter, config.anisotropy)?;
-
         let max_out_bytes = (efb_w as u64) * (efb_h as u64) * 4;
         let out_usage = vk::BufferUsageFlags::STORAGE_BUFFER
             | vk::BufferUsageFlags::TRANSFER_DST
@@ -601,6 +595,17 @@ impl GpuWorker {
         let prev_field_buf = ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
         let xfb_snapshot_buf =
             ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
+
+        init_efb_images(
+            &ctx,
+            &mut efb_color,
+            &mut efb_depth,
+            &[prev_field_buf.handle, xfb_snapshot_buf.handle],
+        )?;
+        let efb_fb = ctx.create_framebuffer(&efb_color, &efb_depth)?;
+
+        let fallback_tex = ctx.upload_rgba_texture(1, 1, &[255, 255, 255, 255])?;
+        let samplers = create_sampler_table(&ctx, config.texture_filter, config.anisotropy)?;
 
         let slot0 =
             create_frame_slot(&ctx, max_out_bytes, &out_buf_a, &out_buf_b, &prev_field_buf)?;
@@ -844,7 +849,12 @@ impl GpuWorker {
                     self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
                     self.has_xfb_snapshot = false;
                     self.staged_readback_slot = None;
-                    let _ = init_efb_images(&self.ctx, &mut self.efb_color, &mut self.efb_depth);
+                    let _ = init_efb_images(
+                        &self.ctx,
+                        &mut self.efb_color,
+                        &mut self.efb_depth,
+                        &[self.prev_field_buf.handle, self.xfb_snapshot_buf.handle],
+                    );
                     let _ = reply.send(());
                 }
                 GxCmd::Shutdown { cache_dir, returned_batches, recycle_rx } => {
@@ -925,7 +935,21 @@ impl GpuWorker {
                     | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::DEPTH,
             )?;
-            init_efb_images(&self.ctx, &mut new_color, &mut new_depth)?;
+            let max_out_bytes = (efb_w as u64) * (efb_h as u64) * 4;
+            let out_usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC;
+            let new_a = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
+            let new_b = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
+            let new_p = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
+            let new_s = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
+
+            init_efb_images(
+                &self.ctx,
+                &mut new_color,
+                &mut new_depth,
+                &[new_p.handle, new_s.handle],
+            )?;
             let new_fb = self.ctx.create_framebuffer(&new_color, &new_depth)?;
 
             // SAFETY: Device is idle; old framebuffer and images are unused.
@@ -936,14 +960,6 @@ impl GpuWorker {
             self.ctx.destroy_image_2d(old_d);
             self.efb_fb = new_fb;
 
-            let max_out_bytes = (efb_w as u64) * (efb_h as u64) * 4;
-            let out_usage = vk::BufferUsageFlags::STORAGE_BUFFER
-                | vk::BufferUsageFlags::TRANSFER_DST
-                | vk::BufferUsageFlags::TRANSFER_SRC;
-            let new_a = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
-            let new_b = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
-            let new_p = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
-            let new_s = self.ctx.create_buffer(max_out_bytes, out_usage, BufferMem::DeviceLocal)?;
             let old_a = std::mem::replace(&mut self.out_buf_a, new_a);
             let old_b = std::mem::replace(&mut self.out_buf_b, new_b);
             let old_p = std::mem::replace(&mut self.prev_field_buf, new_p);
@@ -1120,7 +1136,10 @@ impl GpuWorker {
             let (src_access, src_stage) = if img.layout == vk::ImageLayout::UNDEFINED {
                 (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
             } else {
-                (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::FRAGMENT_SHADER)
+                (
+                    vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::TRANSFER,
+                )
             };
             self.ctx.transition_image(
                 cmd,
@@ -1235,6 +1254,18 @@ impl GpuWorker {
         let cmd = self.slots[slot_idx].cmd;
 
         // 1. Copy raw EFB color or depth rectangle into out_buf_a (exact alpha / depth preserved).
+        // TBDR/Mali/MoltenVK WAR+WAW barrier before reusing `out_buf_a` as transfer destination.
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.out_buf_a.handle,
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
         if efb_cmd.is_depth {
             self.ctx.transition_image(
                 cmd,
@@ -1334,6 +1365,18 @@ impl GpuWorker {
             vk::AccessFlags::TRANSFER_WRITE,
             vk::AccessFlags::SHADER_READ,
             vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
+        // TBDR/Mali/MoltenVK WAR+WAW barrier before `cp_efb_copy` overwrites `out_buf_b`.
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.out_buf_b.handle,
+            vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
         );
 
@@ -1760,6 +1803,19 @@ impl GpuWorker {
         let h = (u32::from(src_height) * scale).clamp(1, self.efb_color.height - y);
         let cmd = self.slots[slot_idx].cmd;
 
+        // TBDR/Mali/MoltenVK WAR+WAW barrier before reusing `out_buf_a` as transfer destination.
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.out_buf_a.handle,
+            vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE
+                | vk::AccessFlags::TRANSFER_READ,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+
         self.ctx.transition_image(
             cmd,
             &mut self.efb_color,
@@ -1821,6 +1877,18 @@ impl GpuWorker {
             vk::PipelineStageFlags::TRANSFER,
             vk::PipelineStageFlags::COMPUTE_SHADER,
         );
+        // TBDR/Mali/MoltenVK WAR+WAW barrier before `cp_deint` overwrites `out_buf_b`.
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.out_buf_b.handle,
+            vk::AccessFlags::TRANSFER_READ
+                | vk::AccessFlags::SHADER_READ
+                | vk::AccessFlags::SHADER_WRITE,
+            vk::AccessFlags::SHADER_WRITE,
+            vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
 
         let gx = w.div_ceil(8);
         let gy = h.div_ceil(8);
@@ -1850,6 +1918,16 @@ impl GpuWorker {
                 self.out_buf_b.handle,
                 vk::AccessFlags::SHADER_WRITE,
                 vk::AccessFlags::SHADER_READ,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+            );
+            // WAR barrier: `cp_deint` read `out_buf_a`; ensure completion before `cp_fxaa` writes it.
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                self.out_buf_a.handle,
+                vk::AccessFlags::SHADER_READ,
+                vk::AccessFlags::SHADER_WRITE,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
                 vk::PipelineStageFlags::COMPUTE_SHADER,
             );
@@ -1887,8 +1965,27 @@ impl GpuWorker {
             vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::TRANSFER,
         );
+        // WAR+WAW barriers before overwriting `prev_field_buf` and `xfb_snapshot_buf`.
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.prev_field_buf.handle,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.xfb_snapshot_buf.handle,
+            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
         let copy_reg = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: byte_len };
-        // SAFETY: Buffers are sized for `byte_len` and synchronized by the barrier above.
+        // SAFETY: Buffers are sized for `byte_len` and synchronized by the barriers above.
         unsafe {
             self.ctx.device.cmd_copy_buffer(
                 cmd,
@@ -1903,6 +2000,16 @@ impl GpuWorker {
                 &[copy_reg],
             );
         }
+        // Make `prev_field_buf` transfer write visible to next frame's `cp_deint` compute read.
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            self.prev_field_buf.handle,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
         self.xfb_snapshot_dims = (w, h);
         self.has_xfb_snapshot = true;
 
@@ -1910,33 +2017,64 @@ impl GpuWorker {
     }
 
     fn record_post_clear(&self, cmd: vk::CommandBuffer, post_clear: Option<EfbClearCmd>) {
-        if let Some(cl) = post_clear {
-            let scale = self.config.render_scale.clamp(1, 8) as f32;
+        let Some(cl) = post_clear else {
+            return;
+        };
+        if !cl.clear_color && !cl.clear_depth {
+            return;
+        }
+        let scale = self.config.render_scale.clamp(1, 8) as f32;
+        let fb_w = self.efb_color.width;
+        let fb_h = self.efb_color.height;
+        let x = ((f32::from(cl.left) * scale) as i32).clamp(0, fb_w as i32);
+        let y = ((f32::from(cl.top) * scale) as i32).clamp(0, fb_h as i32);
+        let w = ((f32::from(cl.width) * scale) as u32).min(fb_w - x as u32);
+        let h = ((f32::from(cl.height) * scale) as u32).min(fb_h - y as u32);
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        // TBDR fast path (Apple M2 MoltenVK, Android Mali): when both color and depth are cleared,
+        // use `render_pass_clear` (`LOAD_OP_CLEAR`) scoped to the clear rectangle so tile GPUs
+        // skip loading old EFB color+depth from system RAM before clearing.
+        if cl.clear_color && cl.clear_depth {
+            let clear_values = [
+                vk::ClearValue { color: vk::ClearColorValue { float32: cl.color_rgba } },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue { depth: cl.depth, stencil: 0 },
+                },
+            ];
             let rp_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(self.ctx.render_pass)
+                .render_pass(self.ctx.render_pass_clear)
                 .framebuffer(self.efb_fb)
                 .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: self.efb_color.width,
-                        height: self.efb_color.height,
-                    },
-                });
-            // SAFETY: Clearing EFB region after the XFB copy and snapshot complete.
+                    offset: vk::Offset2D { x, y },
+                    extent: vk::Extent2D { width: w, height: h },
+                })
+                .clear_values(&clear_values);
+            // SAFETY: `self.efb_fb` is render-pass compatible with `render_pass_clear` (same
+            // attachment formats, sample counts, and subpass references) and `render_area` is clamped.
             unsafe {
                 self.ctx.device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                self.ctx.device.cmd_end_render_pass(cmd);
             }
-            record_clear_attachment(
-                &self.ctx,
-                cmd,
-                &cl,
-                scale,
-                self.efb_color.width,
-                self.efb_color.height,
-            );
-            // SAFETY: Matching `cmd_begin_render_pass`.
-            unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
+            return;
         }
+
+        let rp_begin = vk::RenderPassBeginInfo::default()
+            .render_pass(self.ctx.render_pass)
+            .framebuffer(self.efb_fb)
+            .render_area(vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D { width: fb_w, height: fb_h },
+            });
+        // SAFETY: Partial channel clear preserves the non-cleared attachment via `LOAD_OP_LOAD`.
+        unsafe {
+            self.ctx.device.cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+        }
+        record_clear_attachment(&self.ctx, cmd, &cl, scale, fb_w, fb_h);
+        // SAFETY: Matching `cmd_begin_render_pass`.
+        unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2606,6 +2744,7 @@ fn init_efb_images(
     ctx: &VkContext,
     color: &mut Image2D,
     depth: &mut Image2D,
+    zero_bufs: &[vk::Buffer],
 ) -> Result<(), String> {
     let cmd = ctx.alloc_cmd_buf()?;
     let fence = ctx.create_fence(false)?;
@@ -2666,6 +2805,20 @@ fn init_efb_images(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &clear_z,
             &[range_d],
+        );
+        for &buf in zero_bufs {
+            ctx.device.cmd_fill_buffer(cmd, buf, 0, vk::WHOLE_SIZE, 0);
+        }
+    }
+    for &buf in zero_bufs {
+        buf_barrier(
+            ctx,
+            cmd,
+            buf,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
         );
     }
     ctx.transition_image(

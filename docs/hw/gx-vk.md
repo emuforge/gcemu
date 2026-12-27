@@ -129,7 +129,19 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   fast cache (`resolve_unit_for_draw`), and fast 64-bit word hashing with O(1) epoch-validated
   draw-call hits (skipping redundant frame-end `bump_epoch` when `GXInvalidateTexAll` already ran
   in the frame), plus selective paletted, TMEM, and MEM1 dirty-range invalidation.
-- **MoltenVK Portability & Zero-Copy Sharing (`share.rs`):** Searches macOS/iOS MoltenVK bundle
-  and Homebrew paths, enables `VK_KHR_portability_enumeration` + `VK_KHR_portability_subset`,
-  exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` and Linux DMA-BUF
-  4-slot rings, and falls back gracefully to `SoftwareGx` when no Vulkan 1.1+ ICD is available.
+- **MoltenVK (Apple Silicon) & Android Mali TBDR Portability (`vulkan.rs`, `worker.rs`, `share.rs`):**
+  - Searches macOS/iOS MoltenVK bundle, `VULKAN_SDK`, and Homebrew (`/opt/homebrew/lib/libMoltenVK.dylib`,
+    `/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib`) paths, enables
+    `VK_KHR_portability_enumeration` + `VK_KHR_portability_subset`, and gracefully gates optional
+    device features (`samplerAnisotropy`, `depthClamp`, `logicOp`, `dualSrcBlend`) so Mali GPUs
+    lacking `logicOp` or `dualSrcBlend` fall back cleanly without failing device init.
+  - Uses 3-tier unified-memory-aware allocation (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`
+    first for Apple Silicon `MTLStorageModeShared` and Android Mali UMA, falling back to cached
+    host RAM on discrete GPUs), explicit `VkSubpassDependency` tile barriers, a dedicated
+    `LOAD_OP_CLEAR` TBDR clear render pass (`render_pass_clear`) for full color+depth post-copy
+    clears, and full compute/transfer WAR barriers across `out_buf_a`, `out_buf_b`, and
+    `prev_field_buf` for multi-EFB-copy + FXAA + Weave pipelines.
+  - Exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` (Linux desktop and
+    Android OpenGL ES 3.2 `GL_EXT_memory_object_fd` zero-copy sharing) and Linux DMA-BUF 4-slot
+    rings, falls back cleanly to host readback on macOS Metal (`Video::sharing == None`), and
+    falls back gracefully to `SoftwareGx` when no Vulkan 1.1+ ICD is available.

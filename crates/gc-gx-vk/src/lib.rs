@@ -817,6 +817,7 @@ impl GxBackend for VulkanGxBackend {
         }
         self.last_draw_state.valid = false;
         self.xf_cache.reset_all();
+        self.odd_field = false;
         self.used_shared_present = false;
         self.snapshot_dirty = false;
         self.efb_gpu_color_dirty = false;
@@ -1162,7 +1163,9 @@ impl GxEventSink for VkBatchCollector<'_> {
             }
             let dst_w = if req.half_scale { req.src_width.div_ceil(2) } else { req.src_width };
             let dst_h = if req.half_scale { req.src_height.div_ceil(2) } else { req.src_height };
-            let copy_bytes = req.dest_stride.saturating_mul(u32::from(dst_h)).max(32);
+            let tile_h: u32 = if req.format == gc_gx::EfbCopyFormat::R4 { 8 } else { 4 };
+            let copy_bytes =
+                req.dest_stride.saturating_mul(u32::from(dst_h).div_ceil(tile_h)).max(32);
             let needs_ram_sync = !mem1.is_empty()
                 && (self.force_efb_copy_to_ram
                     || (!*self.has_presented_xfb
@@ -3828,6 +3831,296 @@ mod tests {
             rgba[center] < 15 && rgba[center + 1] > 240 && rgba[center + 2] > 240,
             "expected cyan tex2 sampled via ext_off in XfPool, got {:?}",
             &rgba[center..center + 4]
+        );
+    }
+
+    #[test]
+    fn headless_vulkan_tbdr_multi_efb_copy_fxaa_weave_and_load_op_clear() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let mut vk_gx = shared_test_vk();
+        vk_gx.set_config(GxRenderConfig {
+            render_scale: 1,
+            fxaa: true,
+            deinterlace: DeinterlaceMode::Weave,
+            ..Default::default()
+        });
+        let mut mem1 = vec![0u8; 0x20_0000];
+
+        let push_cp = |buf: &mut Vec<u8>, sub: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(sub);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val24: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.push(reg);
+            buf.push(((val24 >> 16) & 0xFF) as u8);
+            buf.push(((val24 >> 8) & 0xFF) as u8);
+            buf.push((val24 & 0xFF) as u8);
+        };
+        let push_xf = |buf: &mut Vec<u8>, base: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            let hdr = (((words.len() as u32) - 1) << 16) | u32::from(base);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let push_quad = |buf: &mut Vec<u8>, x0: f32, y0: f32, x1: f32, y1: f32, rgba: [u8; 4]| {
+            buf.push(0x80); // GX_DRAW_QUADS
+            buf.extend_from_slice(&4u16.to_be_bytes());
+            for (p, uv) in [
+                ([x0, y1, -0.5f32], [0.0f32, 0.0]),
+                ([x1, y1, -0.5], [1.0, 0.0]),
+                ([x1, y0, -0.5], [1.0, 1.0]),
+                ([x0, y0, -0.5], [0.0, 1.0]),
+            ] {
+                for f in p {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+                buf.extend_from_slice(&rgba);
+                for f in uv {
+                    buf.extend_from_slice(&f.to_be_bytes());
+                }
+            }
+        };
+
+        let mut fifo1 = Vec::new();
+        push_xf(
+            &mut fifo1,
+            0x0000,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+            ],
+        );
+        push_xf(
+            &mut fifo1,
+            xf::addr::PROJECTION,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                (-1.0f32).to_bits(),
+                0.0f32.to_bits(),
+                1,
+            ],
+        );
+        push_xf(
+            &mut fifo1,
+            xf::addr::VIEWPORT,
+            &[
+                320.0f32.to_bits(),
+                (-240.0f32).to_bits(),
+                16_777_215.0f32.to_bits(),
+                320.0f32.to_bits(),
+                240.0f32.to_bits(),
+                16_777_215.0f32.to_bits(),
+            ],
+        );
+        push_xf(&mut fifo1, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut fifo1, xf::addr::COLOR_CHAN_0, &[1]);
+        push_xf(&mut fifo1, xf::addr::ALPHA_CHAN_0, &[1]);
+        push_xf(&mut fifo1, 0x103F, &[1]); // 1 texgen
+        push_xf(&mut fifo1, 0x1040, &[4 << 7]); // TEX0
+
+        // VCD: Pos Direct + Color0 Direct + Tex0 Direct
+        push_cp(&mut fifo1, 0x50, (1 << 9) | (1 << 13));
+        push_cp(&mut fifo1, 0x60, 1);
+        push_cp(&mut fifo1, 0x70, 1 | (4 << 1) | (1 << 13) | (5 << 14) | (1 << 21) | (4 << 22));
+
+        push_bp(&mut fifo1, bp::reg::SCISSOR_TL, 0);
+        push_bp(&mut fifo1, bp::reg::SCISSOR_BR, (639 << 12) | 479);
+        push_bp(&mut fifo1, bp::reg::SCISSOR_OFFSET, 0);
+        push_bp(&mut fifo1, bp::reg::ZCONTROL, 0);
+        push_bp(&mut fifo1, bp::reg::ZMODE, 1 | (7 << 1) | (1 << 4));
+        push_bp(&mut fifo1, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut fifo1, bp::reg::ALPHA_COMPARE, (7 << 16) | (7 << 19) | (1 << 22));
+        push_bp(&mut fifo1, bp::reg::GENMODE, 1 | (1 << 4));
+        push_bp(&mut fifo1, bp::reg::SU_SSIZE, 63);
+        push_bp(&mut fifo1, bp::reg::SU_SSIZE + 1, 63);
+
+        // Pass 1: draw solid RED, copy 64x64 EFB -> tex #1 at 0x0003_0000.
+        push_bp(&mut fifo1, bp::reg::TREF, 0);
+        push_bp(
+            &mut fifo1,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo1,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        push_quad(&mut fifo1, -1.0, -1.0, 1.0, 1.0, [255, 0, 0, 255]);
+        push_bp(&mut fifo1, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo1, bp::reg::EFB_WH, (63 << 10) | 63);
+        push_bp(&mut fifo1, bp::reg::EFB_STRIDE, (64 / 4) * 2);
+        push_bp(&mut fifo1, bp::reg::EFB_ADDR, 0x0003_0000 >> 5);
+        push_bp(&mut fifo1, bp::reg::TRIGGER_EFB_COPY, 6 << 4);
+
+        // Pass 2: draw solid BLUE, copy 64x64 EFB -> tex #2 at 0x0003_4000 (back-to-back!).
+        push_quad(&mut fifo1, -1.0, -1.0, 1.0, 1.0, [0, 0, 255, 255]);
+        push_bp(&mut fifo1, bp::reg::EFB_ADDR, 0x0003_4000 >> 5);
+        push_bp(&mut fifo1, bp::reg::TRIGGER_EFB_COPY, 6 << 4);
+
+        // Pass 3: sample tex #1 (RED) on left half and tex #2 (BLUE) on right half.
+        push_bp(&mut fifo1, 0x80, 0);
+        push_bp(&mut fifo1, 0x88, 63 | (63 << 10) | (6 << 20));
+        push_bp(&mut fifo1, 0x94, 0x0003_0000 >> 5);
+        push_bp(&mut fifo1, bp::reg::TREF, 1 << 6);
+        push_bp(
+            &mut fifo1,
+            bp::reg::TEV_COLOR_ENV,
+            8 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_quad(&mut fifo1, -1.0, -1.0, 0.0, 1.0, [255, 255, 255, 255]);
+
+        push_bp(&mut fifo1, 0x94, 0x0003_4000 >> 5);
+        push_quad(&mut fifo1, 0.0, -1.0, 1.0, 1.0, [255, 255, 255, 255]);
+
+        // Present Frame 1a (odd field, no clear) then Frame 1b (even field, WITH color+depth clear)
+        // so both Weave fields hold RED/BLUE regardless of prior tests' `prev_field_buf` contents,
+        // and Frame 1b exercises the TBDR `render_pass_clear` (`LOAD_OP_CLEAR`) path.
+        push_bp(&mut fifo1, bp::reg::CLEAR_AR, 0xFF00); // A=255, R=0
+        push_bp(&mut fifo1, bp::reg::CLEAR_GB, 0xFF00); // G=255, B=0
+        push_bp(&mut fifo1, bp::reg::CLEAR_Z, 0xFF_FFFF);
+        push_bp(&mut fifo1, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo1, bp::reg::EFB_WH, (479 << 10) | 639);
+        push_bp(&mut fifo1, bp::reg::EFB_ADDR, 0x0001_0000 >> 5);
+        push_bp(&mut fifo1, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo1, bp::reg::COPY_Y_SCALE, 256);
+        push_bp(&mut fifo1, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | 3);
+
+        vk_gx.submit_fifo_with_mem(&fifo1, &mut mem1);
+        assert!(vk_gx.tex_cache.is_gpu_sampled_efb(0x0003_0000));
+        assert!(vk_gx.tex_cache.is_gpu_sampled_efb(0x0003_4000));
+
+        // Frame 1b: now both targets are GPU-sampled -> do TWO back-to-back EFB-to-Texture copies
+        // inside a SINGLE Vulkan command buffer (exercising TBDR WAR/WAW barriers on `out_buf_a`
+        // and `out_buf_b`), sample both, and present with Weave + FXAA + full color+depth clear
+        // (`render_pass_clear` `LOAD_OP_CLEAR`).
+        let mut fifo1b = Vec::new();
+        push_bp(&mut fifo1b, bp::reg::TREF, 0);
+        push_bp(
+            &mut fifo1b,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_quad(&mut fifo1b, -1.0, -1.0, 1.0, 1.0, [255, 0, 0, 255]);
+        push_bp(&mut fifo1b, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo1b, bp::reg::EFB_WH, (63 << 10) | 63);
+        push_bp(&mut fifo1b, bp::reg::EFB_STRIDE, (64 / 4) * 2);
+        push_bp(&mut fifo1b, bp::reg::EFB_ADDR, 0x0003_0000 >> 5);
+        push_bp(&mut fifo1b, bp::reg::TRIGGER_EFB_COPY, 6 << 4);
+
+        push_quad(&mut fifo1b, -1.0, -1.0, 1.0, 1.0, [0, 0, 255, 255]);
+        push_bp(&mut fifo1b, bp::reg::EFB_ADDR, 0x0003_4000 >> 5);
+        push_bp(&mut fifo1b, bp::reg::TRIGGER_EFB_COPY, 6 << 4);
+
+        push_bp(&mut fifo1b, 0x94, 0x0003_0000 >> 5);
+        push_bp(&mut fifo1b, bp::reg::TREF, 1 << 6);
+        push_bp(
+            &mut fifo1b,
+            bp::reg::TEV_COLOR_ENV,
+            8 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_quad(&mut fifo1b, -1.0, -1.0, 0.0, 1.0, [255, 255, 255, 255]);
+        push_bp(&mut fifo1b, 0x94, 0x0003_4000 >> 5);
+        push_quad(&mut fifo1b, 0.0, -1.0, 1.0, 1.0, [255, 255, 255, 255]);
+
+        push_bp(&mut fifo1b, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo1b, bp::reg::EFB_WH, (479 << 10) | 639);
+        push_bp(&mut fifo1b, bp::reg::EFB_ADDR, 0x0001_0000 >> 5);
+        push_bp(&mut fifo1b, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo1b, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | (1 << 11) | 3);
+
+        vk_gx.submit_fifo_with_mem(&fifo1b, &mut mem1);
+        let mut rgba1 = Vec::new();
+        let (w1, h1) = vk_gx.readout_rgba(&mut rgba1);
+        assert_eq!((w1, h1), (640, 480));
+
+        // After Frame 1b (even field), even rows (y=240) hold exact RED (left) and BLUE (right).
+        let f1_left = (240 * 640 + 160) * 4;
+        let f1_right = (240 * 640 + 480) * 4;
+        assert!(
+            rgba1[f1_left] > 245 && rgba1[f1_left + 1] < 10 && rgba1[f1_left + 2] < 10,
+            "Frame 1b left EFB-copy #1 mismatch: {:?}",
+            &rgba1[f1_left..f1_left + 4]
+        );
+        assert!(
+            rgba1[f1_right] < 10 && rgba1[f1_right + 1] < 10 && rgba1[f1_right + 2] > 245,
+            "Frame 1b right EFB-copy #2 mismatch: {:?}",
+            &rgba1[f1_right..f1_right + 4]
+        );
+
+        // Frame 2 (odd field, NO draws): odd rows come from the cleared GREEN EFB (`LOAD_OP_CLEAR`),
+        // while even rows retain Frame 1b's RED/BLUE via `prev_field_buf` Weave barriers (FXAA
+        // smooths alternating scanlines ~75%/25% across the 1px vertical edge).
+        let mut fifo2 = Vec::new();
+        push_bp(&mut fifo2, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | 3);
+        vk_gx.submit_fifo_with_mem(&fifo2, &mut mem1);
+        let mut rgba2 = Vec::new();
+        let (w2, h2) = vk_gx.readout_rgba(&mut rgba2);
+        assert_eq!((w2, h2), (640, 480));
+
+        let f2_clear_odd = (241 * 640 + 160) * 4;
+        assert!(
+            rgba2[f2_clear_odd + 1] > 175,
+            "Frame 2 LOAD_OP_CLEAR odd scanline mismatch: {:?}",
+            &rgba2[f2_clear_odd..f2_clear_odd + 4]
+        );
+        let f2_prev_left = (240 * 640 + 160) * 4;
+        let f2_prev_right = (240 * 640 + 480) * 4;
+        assert!(
+            rgba2[f2_prev_left] > 175 && rgba2[f2_prev_left + 2] < 20,
+            "Frame 2 Weave prev_field left mismatch: {:?}",
+            &rgba2[f2_prev_left..f2_prev_left + 4]
+        );
+        assert!(
+            rgba2[f2_prev_right] < 20 && rgba2[f2_prev_right + 2] > 175,
+            "Frame 2 Weave prev_field right mismatch: {:?}",
+            &rgba2[f2_prev_right..f2_prev_right + 4]
+        );
+
+        // Frame 3 (even field, NO draws): check both direct EFB color+depth readback (exact
+        // 0x00FF00 green and 0xFFFFFF Z24 from `render_pass_clear` `LOAD_OP_CLEAR`) and Weave output.
+        assert_eq!(
+            vk_gx.read_efb32(0xC800_0000 | (240 << 12) | (320 << 2)),
+            0x0000_FF00,
+            "EFB color was not cleared to exact GREEN by render_pass_clear"
+        );
+        assert_eq!(
+            vk_gx.read_efb32(0xC840_0000 | (240 << 12) | (320 << 2)),
+            0x00FF_FFFF,
+            "EFB depth was not cleared to exact 0xFFFFFF by render_pass_clear"
+        );
+        vk_gx.submit_fifo_with_mem(&fifo2, &mut mem1);
+        let mut rgba3 = Vec::new();
+        let (w3, h3) = vk_gx.readout_rgba(&mut rgba3);
+        assert_eq!((w3, h3), (640, 480));
+        let f3_even = (240 * 640 + 160) * 4;
+        assert!(
+            rgba3[f3_even] < 20 && rgba3[f3_even + 1] > 235 && rgba3[f3_even + 2] < 20,
+            "Frame 3 GREEN after LOAD_OP_CLEAR mismatch: {:?}",
+            &rgba3[f3_even..f3_even + 4]
         );
     }
 }

@@ -242,17 +242,27 @@ fn load_entry() -> Result<ash::Entry, String> {
             }
         }
         #[cfg(target_os = "macos")]
-        candidates.extend(
-            [
-                "libvulkan.1.dylib",
-                "libvulkan.dylib",
-                "/opt/homebrew/lib/libvulkan.1.dylib",
-                "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
-                "/usr/local/lib/libvulkan.1.dylib",
-                "/usr/local/lib/libMoltenVK.dylib",
-            ]
-            .map(std::path::PathBuf::from),
-        );
+        {
+            if let Ok(sdk) = std::env::var("VULKAN_SDK")
+                && !sdk.is_empty()
+            {
+                let sdk_lib = Path::new(&sdk).join("lib");
+                candidates.push(sdk_lib.join("libvulkan.1.dylib"));
+                candidates.push(sdk_lib.join("libMoltenVK.dylib"));
+            }
+            candidates.extend(
+                [
+                    "libvulkan.1.dylib",
+                    "libvulkan.dylib",
+                    "/opt/homebrew/lib/libvulkan.1.dylib",
+                    "/opt/homebrew/lib/libMoltenVK.dylib",
+                    "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+                    "/usr/local/lib/libvulkan.1.dylib",
+                    "/usr/local/lib/libMoltenVK.dylib",
+                ]
+                .map(std::path::PathBuf::from),
+            );
+        }
         for path in &candidates {
             // SAFETY: Loading a platform Vulkan/MoltenVK loader dynamic library from a known path.
             if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
@@ -388,6 +398,9 @@ pub struct VkContext {
     pub pipeline_cache: vk::PipelineCache,
     /// Main EFB render pass (`R8G8B8A8_UNORM` color + `D32_SFLOAT` depth, `LOAD_OP_LOAD`).
     pub render_pass: vk::RenderPass,
+    /// TBDR-friendly EFB clear render pass (`LOAD_OP_CLEAR` + `STORE_OP_STORE`) avoiding
+    /// wasted RAM-to-tile loads on Apple Silicon (MoltenVK) and Android Mali GPUs.
+    pub render_pass_clear: vk::RenderPass,
     /// Graphics descriptor set layout (`binding 0 = SSBO`, `1 = UBO_DYNAMIC`, `2 = sampler2D[8]`).
     pub ds_layout_gfx: vk::DescriptorSetLayout,
     /// Graphics pipeline layout.
@@ -595,7 +608,8 @@ impl VkContext {
         let pipeline_cache = unsafe { device.create_pipeline_cache(&pc_info, None) }
             .map_err(|e| format!("vkCreatePipelineCache failed: {e}"))?;
 
-        let render_pass = create_efb_render_pass(&device)?;
+        let render_pass = create_efb_render_pass(&device, vk::AttachmentLoadOp::LOAD)?;
+        let render_pass_clear = create_efb_render_pass(&device, vk::AttachmentLoadOp::CLEAR)?;
         let (ds_layout_gfx, pipe_layout_gfx) = create_gfx_layouts(&device)?;
         let vert_uber_mod = create_shader_module(&device, &build_uber_vertex_spirv())?;
         let frag_uber_mod = create_shader_module(&device, &build_uber_fragment_spirv())?;
@@ -641,6 +655,7 @@ impl VkContext {
             desc_pool,
             pipeline_cache,
             render_pass,
+            render_pass_clear,
             ds_layout_gfx,
             pipe_layout_gfx,
             vert_uber_mod,
@@ -665,14 +680,12 @@ impl VkContext {
         let _ = unsafe { self.device.device_wait_idle() };
     }
 
-    fn find_memory_type(
+    fn find_memory_type_tiers(
         &self,
         type_bits: u32,
-        required: vk::MemoryPropertyFlags,
-        preferred: vk::MemoryPropertyFlags,
+        tiers: &[vk::MemoryPropertyFlags],
     ) -> Result<u32, String> {
-        for pass in 0..2 {
-            let want = if pass == 0 { required | preferred } else { required };
+        for &want in tiers {
             for i in 0..self.mem_props.memory_type_count {
                 if (type_bits & (1 << i)) != 0
                     && self.mem_props.memory_types[i as usize].property_flags.contains(want)
@@ -682,6 +695,19 @@ impl VkContext {
             }
         }
         Err("No compatible Vulkan memory type found".into())
+    }
+
+    fn find_memory_type(
+        &self,
+        type_bits: u32,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> Result<u32, String> {
+        if preferred.is_empty() {
+            self.find_memory_type_tiers(type_bits, &[required])
+        } else {
+            self.find_memory_type_tiers(type_bits, &[required | preferred, required])
+        }
     }
 
     /// Allocates a Vulkan buffer with optional persistent host mapping.
@@ -701,31 +727,33 @@ impl VkContext {
             .map_err(|e| format!("vkCreateBuffer failed: {e}"))?;
         // SAFETY: `handle` is valid.
         let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
-        let (required, preferred) = match mem {
+        let hc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let hcc = hc | vk::MemoryPropertyFlags::HOST_CACHED;
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let (mem_type, fallback_required) = match mem {
             BufferMem::DeviceLocal => {
-                (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())
+                (self.find_memory_type_tiers(req.memory_type_bits, &[dl])?, None)
             }
-            BufferMem::HostUpload => (
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-            ),
-            BufferMem::HostCachedUpload | BufferMem::HostReadback => (
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                vk::MemoryPropertyFlags::HOST_CACHED,
-            ),
+            BufferMem::HostUpload => {
+                (self.find_memory_type_tiers(req.memory_type_bits, &[hc | dl, hc])?, Some(hc))
+            }
+            // Prefer UMA `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`
+            // (Apple Silicon `MTLStorageModeShared` and Android Mali unified RAM), then
+            // cached host RAM (discrete GPUs), then plain host-coherent RAM.
+            BufferMem::HostCachedUpload | BufferMem::HostReadback => {
+                (self.find_memory_type_tiers(req.memory_type_bits, &[hcc | dl, hcc, hc])?, Some(hc))
+            }
         };
-        let mem_type = self.find_memory_type(req.memory_type_bits, required, preferred)?;
         let alloc_info =
             vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
         // SAFETY: `alloc_info` uses valid size and memory type index from `req`.
         let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
             Ok(m) => m,
-            Err(_) if !preferred.is_empty() => {
-                // Retry on plain `required` heap (e.g. system RAM when 256 MiB BAR is full).
-                let fallback_type = self.find_memory_type(
+            Err(_) if fallback_required.is_some() => {
+                // Retry on plain `HOST_VISIBLE | HOST_COHERENT` heap (e.g. when 256 MiB BAR is full).
+                let fallback_type = self.find_memory_type_tiers(
                     req.memory_type_bits,
-                    required,
-                    vk::MemoryPropertyFlags::empty(),
+                    &[fallback_required.unwrap_or(hc)],
                 )?;
                 let fb_alloc = vk::MemoryAllocateInfo::default()
                     .allocation_size(req.size)
@@ -837,15 +865,30 @@ impl VkContext {
             format!("allocate exportable memory failed: {e}")
         })?;
         // SAFETY: `handle` and `memory` match requirements.
-        unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
-            .map_err(|e| format!("bind exportable buffer failed: {e}"))?;
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(handle, memory, 0) } {
+            // SAFETY: Cleaning up freshly allocated buffer and memory on bind failure.
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("bind exportable buffer failed: {e}"));
+        }
 
         let fd_info = vk::MemoryGetFdInfoKHR::default()
             .memory(memory)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
         // SAFETY: `memory` was allocated with `OPAQUE_FD` export flag.
-        let raw_mem_fd = unsafe { ext_mem.get_memory_fd(&fd_info) }
-            .map_err(|e| format!("vkGetMemoryFdKHR failed: {e}"))?;
+        let raw_mem_fd = match unsafe { ext_mem.get_memory_fd(&fd_info) } {
+            Ok(fd) => fd,
+            Err(e) => {
+                // SAFETY: Cleaning up buffer and memory when FD export fails.
+                unsafe {
+                    self.device.destroy_buffer(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkGetMemoryFdKHR failed: {e}"));
+            }
+        };
         // SAFETY: Vulkan transfers ownership of the newly duplicated FD to us.
         let memory_fd = unsafe { OwnedFd::from_raw_fd(raw_mem_fd) };
 
@@ -860,14 +903,41 @@ impl VkContext {
                 .semaphore(sem)
                 .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
             // SAFETY: `sem` was created with `OPAQUE_FD` export flag.
-            let raw_fd = unsafe { ext_sem.get_semaphore_fd(&g_info) }
-                .map_err(|e| format!("vkGetSemaphoreFdKHR failed: {e}"))?;
+            let raw_fd = match unsafe { ext_sem.get_semaphore_fd(&g_info) } {
+                Ok(fd) => fd,
+                Err(e) => {
+                    // SAFETY: Cleaning up semaphore on FD export failure.
+                    unsafe { self.device.destroy_semaphore(sem, None) };
+                    return Err(format!("vkGetSemaphoreFdKHR failed: {e}"));
+                }
+            };
             // SAFETY: Vulkan transfers ownership of the new FD to us.
             Ok((sem, unsafe { OwnedFd::from_raw_fd(raw_fd) }))
         };
 
-        let (ready_sem, ready_fd) = create_exp_sem()?;
-        let (released_sem, released_fd) = create_exp_sem()?;
+        let (ready_sem, ready_fd) = match create_exp_sem() {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: Cleaning up buffer and memory on semaphore creation failure.
+                unsafe {
+                    self.device.destroy_buffer(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
+        let (released_sem, released_fd) = match create_exp_sem() {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: Cleaning up buffer, memory, and ready semaphore on failure.
+                unsafe {
+                    self.device.destroy_semaphore(ready_sem, None);
+                    self.device.destroy_buffer(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(e);
+            }
+        };
         let buf = Buffer {
             handle,
             memory,
@@ -909,18 +979,36 @@ impl VkContext {
             .memory_type_index(mem_type)
             .push_next(&mut export_info);
         // SAFETY: `alloc_info` is valid.
-        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }
-            .map_err(|e| format!("allocate dmabuf memory failed: {e}"))?;
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            // SAFETY: Clean up buffer handle on allocation failure.
+            unsafe { self.device.destroy_buffer(handle, None) };
+            format!("allocate dmabuf memory failed: {e}")
+        })?;
         // SAFETY: `handle` and `memory` match.
-        unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
-            .map_err(|e| format!("bind dmabuf buffer failed: {e}"))?;
+        if let Err(e) = unsafe { self.device.bind_buffer_memory(handle, memory, 0) } {
+            // SAFETY: Clean up buffer and memory on bind failure.
+            unsafe {
+                self.device.destroy_buffer(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("bind dmabuf buffer failed: {e}"));
+        }
 
         let fd_info = vk::MemoryGetFdInfoKHR::default()
             .memory(memory)
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         // SAFETY: `memory` was allocated with `DMA_BUF_EXT` export flag.
-        let raw_fd = unsafe { ext_mem.get_memory_fd(&fd_info) }
-            .map_err(|e| format!("vkGetMemoryFdKHR(DMA_BUF) failed: {e}"))?;
+        let raw_fd = match unsafe { ext_mem.get_memory_fd(&fd_info) } {
+            Ok(fd) => fd,
+            Err(e) => {
+                // SAFETY: Clean up buffer and memory on DMA-BUF FD export failure.
+                unsafe {
+                    self.device.destroy_buffer(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkGetMemoryFdKHR(DMA_BUF) failed: {e}"));
+            }
+        };
         // SAFETY: Vulkan transfers ownership of the DMA-BUF FD to us.
         let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
         let buf = Buffer {
@@ -1724,6 +1812,7 @@ impl Drop for VkContext {
             self.device.destroy_shader_module(self.frag_uber_mod, None);
             self.device.destroy_pipeline_layout(self.pipe_layout_gfx, None);
             self.device.destroy_descriptor_set_layout(self.ds_layout_gfx, None);
+            self.device.destroy_render_pass(self.render_pass_clear, None);
             self.device.destroy_render_pass(self.render_pass, None);
             self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
@@ -1741,12 +1830,15 @@ fn create_shader_module(device: &ash::Device, words: &[u32]) -> Result<vk::Shade
         .map_err(|e| format!("vkCreateShaderModule failed: {e}"))
 }
 
-fn create_efb_render_pass(device: &ash::Device) -> Result<vk::RenderPass, String> {
+fn create_efb_render_pass(
+    device: &ash::Device,
+    load_op: vk::AttachmentLoadOp,
+) -> Result<vk::RenderPass, String> {
     let attachments = [
         vk::AttachmentDescription::default()
             .format(vk::Format::R8G8B8A8_UNORM)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::LOAD)
+            .load_op(load_op)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -1755,7 +1847,7 @@ fn create_efb_render_pass(device: &ash::Device) -> Result<vk::RenderPass, String
         vk::AttachmentDescription::default()
             .format(vk::Format::D32_SFLOAT)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::LOAD)
+            .load_op(load_op)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -1774,9 +1866,39 @@ fn create_efb_render_pass(device: &ash::Device) -> Result<vk::RenderPass, String
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(std::slice::from_ref(&color_ref))
         .depth_stencil_attachment(&depth_ref);
+    // Explicit TBDR-safe external subpass dependencies for Apple Silicon (MoltenVK)
+    // and Android Mali tile load/store synchronization.
+    let stage_mask = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+        | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+    let access_mask = vk::AccessFlags::COLOR_ATTACHMENT_READ
+        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+    let deps = [
+        vk::SubpassDependency {
+            src_subpass: vk::SUBPASS_EXTERNAL,
+            dst_subpass: 0,
+            src_stage_mask: stage_mask,
+            dst_stage_mask: stage_mask,
+            src_access_mask: access_mask,
+            dst_access_mask: access_mask,
+            dependency_flags: vk::DependencyFlags::BY_REGION,
+        },
+        vk::SubpassDependency {
+            src_subpass: 0,
+            dst_subpass: vk::SUBPASS_EXTERNAL,
+            src_stage_mask: stage_mask,
+            dst_stage_mask: stage_mask,
+            src_access_mask: access_mask,
+            dst_access_mask: access_mask,
+            dependency_flags: vk::DependencyFlags::BY_REGION,
+        },
+    ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
-        .subpasses(std::slice::from_ref(&subpass));
+        .subpasses(std::slice::from_ref(&subpass))
+        .dependencies(&deps);
     // SAFETY: `device` and `info` are valid.
     unsafe { device.create_render_pass(&info, None) }
         .map_err(|e| format!("vkCreateRenderPass failed: {e}"))
