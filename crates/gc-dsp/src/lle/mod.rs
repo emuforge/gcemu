@@ -520,6 +520,7 @@ impl DspLle {
     /// Handles a write to the DSP-owned bits (`0x0C07`) of `DSP_CONTROL` (`0xCC00_500A`).
     /// Returns true if `CR_INIT_CODE` was freshly asserted (caller should schedule clear timer).
     pub fn write_control_register(&mut self, mut val: u16, dma: &mut dyn DmaMemory) -> bool {
+        val &= crate::DSP_CONTROL_MASK;
         self.verified_idle = None;
         let mut started_init = false;
 

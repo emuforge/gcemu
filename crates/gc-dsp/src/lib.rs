@@ -424,6 +424,19 @@ impl Dsp {
                 self.aram_dma.ar_addr = self.aram_dma.ar_addr.wrapping_add(chunk as u32);
                 count -= chunk as u32;
             }
+        } else {
+            // GameCube expansion / HSP space (`>= 16 MiB`, unpopulated): reads return zeros
+            // into MEM1 and writes are no-ops, advancing both DMA address registers (matching
+            // Dolphin `HW/DSP.cpp` so `ARInit` expansion-RAM probing observes zeroed MEM1).
+            while count > 0 {
+                let chunk = (count as usize).min(buf.len());
+                if dir_aram_to_mram {
+                    dma.write_mem1(mem1_phys(self.aram_dma.mm_addr), &buf[..chunk]);
+                }
+                self.aram_dma.mm_addr = self.aram_dma.mm_addr.wrapping_add(chunk as u32);
+                self.aram_dma.ar_addr = self.aram_dma.ar_addr.wrapping_add(chunk as u32);
+                count -= chunk as u32;
+            }
         }
         self.aram_dma.cnt &= 0x8000_0000;
 
@@ -668,9 +681,10 @@ impl DspInterface for Dsp {
                 self.sync_backend_irqs(now);
             }
             DSP_CONTROL => {
+                let core_write = value & DSP_CONTROL_MASK;
                 let started_init = match self.mode {
-                    DspMode::Lle => self.lle.write_control_register(value, dma),
-                    DspMode::Hle => self.hle.write_control_register(value),
+                    DspMode::Lle => self.lle.write_control_register(core_write, dma),
+                    DspMode::Hle => self.hle.write_control_register(core_write),
                 };
                 if started_init {
                     self.init_code_clear_at = now.saturating_add(INIT_CODE_CLEAR_CYCLES);

@@ -845,6 +845,75 @@ fn aram_dma_round_trip_timing_and_mirror_mode() {
     let mut readback = [0u8; 64];
     mem.read_mem1(0x3000, &mut readback);
     assert_eq!(&readback[..], &pattern[..]);
+
+    // Expansion / HSP space (>= 16 MiB): ARAM -> MRAM zero-fills MEM1 and advances both addresses.
+    dsp.write_mmio16(DSP_CONTROL, CR_HALT | CR_INIT | INT_ARAM_MASK | INT_ARAM, 1_200, &mut mem);
+    mem.write_mem1(0x5000, &[0xaa; 64]);
+    dsp.write_mmio16(AR_DMA_MMADDR_H, 0x0000, 1_200, &mut mem);
+    dsp.write_mmio16(AR_DMA_MMADDR_L, 0x5000, 1_200, &mut mem);
+    dsp.write_mmio16(AR_DMA_ARADDR_H, 0x0100, 1_200, &mut mem); // 16 MiB
+    dsp.write_mmio16(AR_DMA_ARADDR_L, 0x0000, 1_200, &mut mem);
+    dsp.write_mmio16(AR_DMA_CNT_H, 0x8000, 1_200, &mut mem);
+    dsp.write_mmio16(AR_DMA_CNT_L, 64, 1_200, &mut mem);
+    mem.read_mem1(0x5000, &mut readback);
+    assert_eq!(readback, [0u8; 64], "ARAM >= 16 MiB reads must zero-fill MEM1");
+    assert_eq!(dsp.aram_dma.mm_addr, 0x0000_5040);
+    assert_eq!(dsp.aram_dma.ar_addr, 0x0100_0040);
+
+    // Expansion / HSP space (>= 16 MiB): MRAM -> ARAM is a no-op that still advances addresses.
+    dsp.catch_up(1_800, &mut mem);
+    dsp.write_mmio16(DSP_CONTROL, CR_HALT | CR_INIT | INT_ARAM_MASK | INT_ARAM, 1_800, &mut mem);
+    dsp.write_mmio16(AR_DMA_MMADDR_H, 0x0000, 1_800, &mut mem);
+    dsp.write_mmio16(AR_DMA_MMADDR_L, 0x1000, 1_800, &mut mem);
+    dsp.write_mmio16(AR_DMA_ARADDR_H, 0x0100, 1_800, &mut mem);
+    dsp.write_mmio16(AR_DMA_ARADDR_L, 0x2000, 1_800, &mut mem);
+    dsp.write_mmio16(AR_DMA_CNT_H, 0x0000, 1_800, &mut mem);
+    dsp.write_mmio16(AR_DMA_CNT_L, 32, 1_800, &mut mem);
+    assert_eq!(dsp.aram_dma.mm_addr, 0x0000_1020);
+    assert_eq!(dsp.aram_dma.ar_addr, 0x0100_2020);
+}
+
+#[test]
+fn dsp_control_masks_core_bits_zelda_update_resume_and_accel_write_raw_increment() {
+    use crate::accelerator::AccelEvent;
+
+    let mut mem = TestMem::new();
+
+    // 1. Non-core IRQ/mask bits must never leak into `lle.control_reg` or `hle.control_reg`.
+    let mut lle_dsp = Dsp::new(DspMode::Lle);
+    lle_dsp.write_mmio16(
+        DSP_CONTROL,
+        CR_HALT | CR_INIT | INT_DSP_MASK | INT_ARAM_MASK | INT_AID_MASK | INT_DSP | INT_AID,
+        0,
+        &mut mem,
+    );
+    assert_eq!(lle_dsp.lle.read_control_register() & !crate::DSP_CONTROL_MASK, 0);
+
+    let mut hle_dsp = Dsp::new(DspMode::Hle);
+    hle_dsp.write_mmio16(
+        DSP_CONTROL,
+        CR_HALT | CR_INIT | INT_DSP_MASK | INT_ARAM_MASK | INT_AID_MASK | INT_ARAM,
+        0,
+        &mut mem,
+    );
+    assert_eq!(hle_dsp.hle.read_control_register() & !crate::DSP_CONTROL_MASK, 0);
+
+    // 2. Zelda HLE `update()` delivers deferred `DSP_RESUME` when `saved_needs_resume` is set.
+    hle_dsp.write_mmio16(DSP_CONTROL, CR_INIT | INT_DSP_MASK, 0, &mut mem);
+    hle_dsp.hle.set_ucode(0x2fcd_f1ec);
+    hle_dsp.hle.mail_handler.clear_pending();
+    hle_dsp.hle.saved_needs_resume = true;
+    hle_dsp.hle.has_saved_ucode = false;
+    hle_dsp.hle.update();
+    assert!(!hle_dsp.hle.saved_needs_resume);
+    assert_eq!(recv_mail(&mut hle_dsp, 100), DSP_RESUME);
+
+    // 3. `Accelerator::write_raw` performs raw increment without re-masking `current_address`.
+    let mut accel = crate::accelerator::Accelerator::new();
+    accel.set_current_address(0xbfff_ffff);
+    assert_eq!(accel.current_address, 0xbfff_ffff);
+    assert_eq!(accel.write_raw(0x1234, &mut mem), Some(AccelEvent::RawWriteEnd));
+    assert_eq!(accel.current_address, 0xc000_0000);
 }
 
 #[test]

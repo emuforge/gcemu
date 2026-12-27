@@ -48,8 +48,9 @@ Core register file:
     Any unmasked active bit asserts `PiIrq::DSP`.
   - `+0x12..+0x1A`: `AR_INFO`, `AR_MODE` (read-only `1`), `AR_REFRESH` (`156`).
   - `+0x20..+0x2A`: ARAM DMA (`MEM1 <-> 16 MiB ARAM`, 32-byte aligned, hardware
-    rate `246` Gekko cycles per 32-byte block, 64 MiB address mirroring, and
-    4 MiB mirroring when `(AR_INFO & 0xF) == 4`).
+    rate `246` Gekko cycles per 32-byte block, 64 MiB address mirroring, 4 MiB
+    mirroring when `(AR_INFO & 0xF) == 4`, and unpopulated `>= 16 MiB` expansion
+    reads zero-filling MEM1 while advancing both DMA address registers).
   - `+0x30..+0x3A`: Audio DMA (`AID`), pulling 32-byte (8 stereo frame) big-endian
     `[Right, Left]` PCM blocks from MEM1 at 4 kHz (32 kHz output = `121,500`
     Gekko cycles/block) or 6 kHz (48 kHz output = `81,000` Gekko cycles/block).

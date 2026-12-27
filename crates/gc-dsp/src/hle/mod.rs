@@ -449,6 +449,7 @@ impl DspHle {
     /// Handles a write to DSP-owned bits (`0x0C07`) of `DSP_CONTROL`.
     /// Returns true if `CR_INIT_CODE` was freshly asserted.
     pub fn write_control_register(&mut self, mut value: u16) -> bool {
+        value &= crate::DSP_CONTROL_MASK;
         let mut started_init = false;
         let old_halt = (self.control_reg & CR_HALT) != 0;
         let new_halt = (value & CR_HALT) != 0;
@@ -483,7 +484,8 @@ impl DspHle {
         self.control_reg &= !CR_INIT_CODE;
     }
 
-    /// Periodic update tick for active ucode (`CARD`/`GBA` pending mail interrupts).
+    /// Periodic update tick for active ucode (`CARD`/`GBA` pending mail interrupts
+    /// and `Zelda`/`AX` deferred `DSP_RESUME` delivery).
     pub fn update(&mut self) {
         match self.active_ucode {
             UCodeKind::Card | UCodeKind::Gba => {
@@ -491,7 +493,13 @@ impl DspHle {
                     self.mail_handler.request_irq(0);
                 }
             }
-            UCodeKind::Rom | UCodeKind::Init | UCodeKind::Ax | UCodeKind::Zelda => {}
+            UCodeKind::Zelda | UCodeKind::Ax => {
+                if self.saved_needs_resume && !self.has_saved_ucode {
+                    self.saved_needs_resume = false;
+                    self.mail_handler.push_mail(DSP_RESUME, true, 0);
+                }
+            }
+            UCodeKind::Rom | UCodeKind::Init => {}
         }
     }
 

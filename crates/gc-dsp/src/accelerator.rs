@@ -189,7 +189,6 @@ impl Accelerator {
             Self::write_aram_u8(dma, base, hi);
             Self::write_aram_u8(dma, base.wrapping_add(1), lo);
             self.current_address = self.current_address.wrapping_add(1);
-            self.set_current_address(self.current_address);
             Some(AccelEvent::RawWriteEnd)
         } else {
             None
