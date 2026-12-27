@@ -41,7 +41,7 @@ See [Using gcemu](using.md) for all standalone CLI options, controls, and settin
 `.ciso`, `.gcz`) or standalone `.dol` / `.elf` binaries.
 
 ```text
-gcemu-dev [info|run|verify] <game_path> [options]
+gcemu-dev [info|run|verify|hwtest] <game_or_dir_path> [options]
 ```
 
 Subcommands:
@@ -52,12 +52,18 @@ Subcommands:
   the DOL/ELF directly) and steps `--frames N` frames.
 - `verify <game_path>`: runs with `--state-roundtrip` enabled by default, saving and reloading
   state halfway through the run and asserting non-failing restoration.
+- `hwtest <path|dir>`: runs a single bare-metal `.dol` / `.elf` hardware test or every `.dol` in a
+  directory, drains EXI UART `OSReport` output per frame, checks pass/fail summary markers
+  (`--expect-pass`, `--fail-pattern`), and exits non-zero if any test fails.
 
 Implemented flags:
 
 | Flag | Values / Effect |
 |---|---|
 | `--frames N` | Number of frames to step (default: `10`) |
+| `--max-frames N` | Maximum frames to run per test in `hwtest` before timing out |
+| `--state PATH` | Load a `GCEM` v1 savestate before stepping frames |
+| `--profile` | Print per-subsystem millisecond and counter breakdown (`cpu_jit`, `gx_fifo`, `dsp`, `scanout`, `vi_bus`, `di`) |
 | `--cpu auto\|jit\|interpreter` | CPU execution backend (default: `auto`) |
 | `--dsp lle\|hle` | Macronix DSP backend (`lle` default with `free_dsp_rom` v0.4, or `hle`) |
 | `--gpu auto\|vulkan\|software` | Flipper GX backend (default: `auto`) |
@@ -68,6 +74,8 @@ Implemented flags:
 | `--deinterlace bob\|blend\|weave` | Interlaced XFB deinterlacing mode (default: `bob`) |
 | `--disc-speed console\|fast` | Optical drive timing mode (default: `console`) |
 | `--cache-dir DIR` | Directory for Vulkan `vk-pipeline-cache.bin` persistence |
+| `--expect-pass TEXT` | Substring required in `hwtest` EXI UART output (default checks `[SUMMARY] ... PASS`) |
+| `--fail-pattern TEXT` | Substring that marks a `hwtest` run as failed |
 | `--check-jit` | Run interpreter lockstep differential check against `gc-jit` |
 | `--dump-frame PATH` | Write the final RGBA8 framebuffer as `.png` or `.ppm` |
 | `--trace` | Print per-frame CPU/VI/GX/DSP/DI telemetry |
@@ -99,6 +107,27 @@ gcemu-lab reload GAME [--seconds N] [--frames N]
 
 `OUTCOME` is one of `running`, `relaunched`, `exited`, `fatal`, `boot-error`, `crashed`, `hung`.
 `DIR` defaults to `local/lab` (`local/lab/serve` for `serve`).
+
+## Bare-metal hardware accuracy tests (`tools/hwtests`)
+
+`tools/hwtests/` contains a clean-room (`GPL-3.0-or-later`) bare-metal GameCube `.dol` hardware
+accuracy test suite compiled with stock host `clang --target=powerpc-none-eabi -mcpu=750` and
+`ld.lld`, with zero dependency on `devkitPPC` or `libogc`. Tests report structured results over
+EXI Ch0 Dev1 UART (`0x0080_0400`) covering Gekko FPU/`FPRF`/`NI`/2Sum FMA (`cpu_fpu_fprf.dol`),
+Paired Singles + quantized `psq_*` (`cpu_paired_singles.dol`), integer/MMU/Locked L1 DMA
+(`cpu_int_mmu.dol`), Flipper 11-bit TEV/compare/Konst/EFB peek-poke/`PE_BBOX` (`gx_tev_efb.dol`),
+XF lighting/fog/indirect texturing/swap tables (`gx_lighting_fog_ind.dol`), and VI/EXI/SRAM/IPL
+fonts/ARAM DMA/DSP LLE boot handshake (`bus_vi_exi_dsp.dol`).
+
+Build and run the full suite across Software, Vulkan, and JIT lockstep:
+
+```text
+python3 tools/hwtests/build.py
+target/release/gcemu-dev hwtest tools/hwtests/build --max-frames 3 --dsp lle --gpu vulkan
+target/release/gcemu-dev hwtest tools/hwtests/build --max-frames 3 --dsp lle --cpu jit --gpu software --check-jit
+```
+
+`tools/hwtests/build/` is gitignored and rebuilt on demand.
 
 ## External hardware test suite reference
 
