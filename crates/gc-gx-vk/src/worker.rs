@@ -5,7 +5,7 @@
 //! deinterlacing, XFB snapshot preservation, and Unix zero-copy rings.
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,13 +16,16 @@ use ash::vk;
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{DeinterlaceMode, GxRenderConfig, TextureFilter};
 
-use crate::cache::{PipelineKey, TextureKey};
+use crate::cache::{FxHashMap, FxHashSet, PipelineKey, TextureKey};
 use crate::shaders::{EfbCopyParams, GpuVertex, PostParams, TevUniforms};
 #[cfg(unix)]
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 use crate::vulkan::{Buffer, BufferMem, DeviceInfo, Image2D, UBO_SLOT_STRIDE, VkContext};
 
-/// Vertex buffer capacity per frame slot (`131,072` raw GPU vertices = 18 MiB).
+/// Number of direct-mapped GPU batch slabs (`2` in-flight `FrameSlot`s + `1`
+/// active CPU batch + `1` always-ready recycled slab = provably deadlock-free).
+const SLAB_COUNT: usize = 4;
+/// Vertex buffer capacity per slab (`131,072` compact 64-byte raw GPU vertices = 8 MiB).
 pub(crate) const MAX_SLOT_VERTICES: usize = 131_072;
 /// Index buffer capacity per frame slot (`524,288` indices = 2 MiB).
 pub(crate) const MAX_SLOT_INDICES: usize = 524_288;
@@ -66,10 +69,10 @@ pub(crate) struct TextureUpload {
 }
 
 /// One GPU indexed draw call inside a [`GxFrameBatch`] (stored flat in `batch.draws`).
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuDrawCall {
     pub(crate) key: PipelineKey,
-    pub(crate) uniforms: TevUniforms,
+    pub(crate) ubo_idx: u32,
     pub(crate) first_index: u32,
     pub(crate) index_count: u32,
     pub(crate) viewport: [f32; 4], // [x, y, w, h] at 1x EFB coordinates
@@ -115,13 +118,161 @@ pub(crate) enum GxBatchOp {
     EfbCopyToTex(GpuEfbCopyTexCmd),
 }
 
-/// Pre-allocated CPU->GPU batch transferred to the `"gc-gx-vk"` thread and
-/// returned via `recycle_rx` for zero steady-state allocations.
-#[derive(Clone, Debug)]
+/// Persistently mapped typed Vulkan staging buffer (`HOST_VISIBLE | HOST_COHERENT`,
+/// preferring `HOST_CACHED`) written directly by the CPU emulation thread with
+/// zero intermediate `Vec` copies and zero `gc-gx-vk` `memcpy`.
+pub(crate) struct MappedBuf<T: Copy> {
+    buf: Buffer,
+    len: usize,
+    cap: usize,
+    _marker: PhantomData<T>,
+}
+
+impl<T: Copy> MappedBuf<T> {
+    fn new(buf: Buffer, cap: usize) -> Self {
+        Self { buf, len: 0, cap, _marker: PhantomData }
+    }
+
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, val: T) {
+        if self.len < self.cap {
+            let slice = self.buf.as_mut_slice_typed::<T>(self.cap);
+            if self.len < slice.len() {
+                slice[self.len] = val;
+                self.len += 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn extend_from_slice(&mut self, src: &[T]) {
+        if src.is_empty() || self.len >= self.cap {
+            return;
+        }
+        let slice = self.buf.as_mut_slice_typed::<T>(self.cap);
+        let avail = slice.len().saturating_sub(self.len);
+        let n = src.len().min(avail);
+        slice[self.len..self.len + n].copy_from_slice(&src[..n]);
+        self.len += n;
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[T] {
+        self.buf.as_slice_typed::<T>(self.len)
+    }
+
+    #[inline]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        self.buf.as_mut_slice_typed::<T>(self.len)
+    }
+
+    #[inline]
+    pub(crate) fn spare_slice_mut(&mut self) -> &mut [T] {
+        let len = self.len;
+        let slice = self.buf.as_mut_slice_typed::<T>(self.cap);
+        if len <= slice.len() { &mut slice[len..] } else { &mut [] }
+    }
+
+    #[inline]
+    pub(crate) fn advance_len(&mut self, n: usize) {
+        self.len = self.len.saturating_add(n).min(self.cap);
+    }
+
+    #[inline]
+    pub(crate) const fn handle(&self) -> vk::Buffer {
+        self.buf.handle
+    }
+
+    #[inline]
+    pub(crate) const fn byte_size(&self) -> u64 {
+        self.buf.size
+    }
+
+    fn into_buffer(self) -> Buffer {
+        self.buf
+    }
+}
+
+/// Persistently mapped `UBO_SLOT_STRIDE`-aligned `TevUniforms` buffer with
+/// inline deduplication across consecutive draws sharing identical TEV state.
+pub(crate) struct MappedUboBuf {
+    buf: Buffer,
+    len: usize,
+    cap: usize,
+    last: Box<TevUniforms>,
+    has_last: bool,
+}
+
+impl MappedUboBuf {
+    fn new(buf: Buffer, cap: usize) -> Self {
+        Self { buf, len: 0, cap, last: Box::new(TevUniforms::default()), has_last: false }
+    }
+
+    #[inline]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+        self.has_last = false;
+    }
+
+    #[inline]
+    pub(crate) fn last(&self) -> Option<&TevUniforms> {
+        if self.has_last { Some(&self.last) } else { None }
+    }
+
+    /// Writes `uniforms` into the next `UBO_SLOT_STRIDE`-aligned slot unless it
+    /// matches the immediately preceding slot, returning the dynamic UBO slot index.
+    #[inline]
+    pub(crate) fn push_or_reuse(&mut self, uniforms: &TevUniforms) -> u32 {
+        if self.has_last && self.len > 0 && &*self.last == uniforms {
+            return (self.len - 1) as u32;
+        }
+        if self.len < self.cap {
+            let slot = self.len;
+            let byte_off = slot * (UBO_SLOT_STRIDE as usize);
+            self.buf.write_slice(byte_off, std::slice::from_ref(uniforms));
+            *self.last = *uniforms;
+            self.has_last = true;
+            self.len += 1;
+            slot as u32
+        } else {
+            self.cap.saturating_sub(1) as u32
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn handle(&self) -> vk::Buffer {
+        self.buf.handle
+    }
+
+    fn into_buffer(self) -> Buffer {
+        self.buf
+    }
+}
+
+/// Direct-mapped CPU->GPU batch slab transferred to the `"gc-gx-vk"` thread and
+/// returned via `recycle_rx` once its GPU fence completes (zero steady-state
+/// heap allocations and zero `gc-gx-vk` vertex/index/XF/UBO `memcpy`).
 pub(crate) struct GxFrameBatch {
-    pub(crate) vertices: Vec<GpuVertex>,
-    pub(crate) indices: Vec<u32>,
-    pub(crate) xf_pool: Vec<[u32; 4]>,
+    pub(crate) slab_id: usize,
+    pub(crate) vertices: MappedBuf<GpuVertex>,
+    pub(crate) indices: MappedBuf<u32>,
+    pub(crate) xf_pool: MappedBuf<[u32; 4]>,
+    pub(crate) ubo_buf: MappedUboBuf,
     pub(crate) draws: Vec<GpuDrawCall>,
     pub(crate) ops: Vec<GxBatchOp>,
     pub(crate) texture_uploads: Vec<TextureUpload>,
@@ -129,22 +280,51 @@ pub(crate) struct GxFrameBatch {
 }
 
 impl GxFrameBatch {
-    pub(crate) fn new() -> Self {
-        Self {
-            vertices: Vec::with_capacity(32768),
-            indices: Vec::with_capacity(65536),
-            xf_pool: Vec::with_capacity(32768),
+    fn new_slab(ctx: &VkContext, slab_id: usize) -> Result<Self, String> {
+        let vtx_bytes = (MAX_SLOT_VERTICES * std::mem::size_of::<GpuVertex>()) as u64;
+        let idx_bytes = (MAX_SLOT_INDICES * std::mem::size_of::<u32>()) as u64;
+        let xf_bytes = (MAX_SLOT_XF_POOL_WORDS * std::mem::size_of::<[u32; 4]>()) as u64;
+        let ubo_bytes = (MAX_SLOT_DRAWS as u64) * UBO_SLOT_STRIDE;
+
+        let vtx_buf = ctx.create_buffer(
+            vtx_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferMem::HostCachedUpload,
+        )?;
+        let idx_buf = ctx.create_buffer(
+            idx_bytes,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+            BufferMem::HostCachedUpload,
+        )?;
+        let xf_buf = ctx.create_buffer(
+            xf_bytes,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            BufferMem::HostCachedUpload,
+        )?;
+        let ubo_buf = ctx.create_buffer(
+            ubo_bytes,
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+            BufferMem::HostCachedUpload,
+        )?;
+
+        Ok(Self {
+            slab_id,
+            vertices: MappedBuf::new(vtx_buf, MAX_SLOT_VERTICES),
+            indices: MappedBuf::new(idx_buf, MAX_SLOT_INDICES),
+            xf_pool: MappedBuf::new(xf_buf, MAX_SLOT_XF_POOL_WORDS),
+            ubo_buf: MappedUboBuf::new(ubo_buf, MAX_SLOT_DRAWS),
             draws: Vec::with_capacity(512),
             ops: Vec::with_capacity(512),
             texture_uploads: Vec::with_capacity(64),
             efb_copy_count: 0,
-        }
+        })
     }
 
     pub(crate) fn clear(&mut self) {
         self.vertices.clear();
         self.indices.clear();
         self.xf_pool.clear();
+        self.ubo_buf.clear();
         self.draws.clear();
         self.ops.clear();
         self.texture_uploads.clear();
@@ -153,6 +333,13 @@ impl GxFrameBatch {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.ops.is_empty() && self.texture_uploads.is_empty()
+    }
+
+    fn destroy_buffers(self, ctx: &VkContext) {
+        ctx.destroy_buffer(self.vertices.into_buffer());
+        ctx.destroy_buffer(self.indices.into_buffer());
+        ctx.destroy_buffer(self.xf_pool.into_buffer());
+        ctx.destroy_buffer(self.ubo_buf.into_buffer());
     }
 }
 
@@ -251,14 +438,21 @@ pub(crate) enum GxCmd {
     },
     /// Resets EFB attachments and clears GPU texture cache.
     Reset { reply: mpsc::SyncSender<()> },
-    /// Saves `VkPipelineCache` to `cache_dir` (if configured) and terminates the worker thread.
-    Shutdown { cache_dir: Option<PathBuf> },
+    /// Saves `VkPipelineCache` to `cache_dir` (if configured), drains all
+    /// direct-mapped batch slabs (including any recycled after preceding async
+    /// commands), destroys their Vulkan buffers, and terminates the worker thread.
+    Shutdown {
+        cache_dir: Option<PathBuf>,
+        returned_batches: Vec<GxFrameBatch>,
+        recycle_rx: Option<mpsc::Receiver<GxFrameBatch>>,
+    },
 }
 
 /// Handle bundle returned by [`spawn_worker`].
 pub(crate) struct SpawnedWorker {
     pub(crate) cmd_tx: mpsc::SyncSender<GxCmd>,
     pub(crate) recycle_rx: mpsc::Receiver<GxFrameBatch>,
+    pub(crate) initial_batch: GxFrameBatch,
     pub(crate) handle: JoinHandle<()>,
     pub(crate) info: WorkerInitInfo,
 }
@@ -268,7 +462,8 @@ pub(crate) fn spawn_worker(
     config: GxRenderConfig,
     cache_dir: Option<PathBuf>,
 ) -> Result<SpawnedWorker, String> {
-    let (init_tx, init_rx) = mpsc::sync_channel::<Result<WorkerInitInfo, String>>(1);
+    let (init_tx, init_rx) =
+        mpsc::sync_channel::<Result<(WorkerInitInfo, GxFrameBatch), String>>(1);
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<GxCmd>(8);
     let (recycle_tx, recycle_rx) = mpsc::sync_channel::<GxFrameBatch>(8);
 
@@ -276,7 +471,7 @@ pub(crate) fn spawn_worker(
         .name("gc-gx-vk".into())
         .spawn(move || {
             let mut worker = match GpuWorker::new(config, cache_dir.as_deref(), recycle_tx) {
-                Ok(w) => {
+                Ok((w, initial_batch)) => {
                     let info = WorkerInitInfo {
                         device_info: w.ctx.device_info.clone(),
                         device_uuid: w.ctx.device_uuid,
@@ -284,7 +479,7 @@ pub(crate) fn spawn_worker(
                         supports_sharing: w.ctx.supports_sharing,
                         supports_dmabuf: w.ctx.supports_dmabuf,
                     };
-                    let _ = init_tx.send(Ok(info));
+                    let _ = init_tx.send(Ok((info, initial_batch)));
                     w
                 }
                 Err(e) => {
@@ -292,35 +487,36 @@ pub(crate) fn spawn_worker(
                     return;
                 }
             };
-            worker.run_loop(cmd_rx);
-            worker.destroy();
+            let (returned, recycle_rx) = worker.run_loop(cmd_rx);
+            worker.destroy(returned, recycle_rx);
         })
         .map_err(|e| format!("failed to spawn gc-gx-vk thread: {e}"))?;
 
-    let info =
+    let (info, initial_batch) =
         init_rx.recv().map_err(|_| "gc-gx-vk worker terminated during init".to_string())??;
 
-    Ok(SpawnedWorker { cmd_tx, recycle_rx, handle, info })
+    Ok(SpawnedWorker { cmd_tx, recycle_rx, initial_batch, handle, info })
+}
+
+struct SlabDescState {
+    ds_gfx_pool: vk::DescriptorPool,
+    ds_gfx_cache: FxHashMap<[BoundTexSlot; 8], vk::DescriptorSet>,
+    ds_gfx_allocs: u32,
+    ds_view_epoch: u64,
+    last_bound: Option<([BoundTexSlot; 8], vk::DescriptorSet)>,
 }
 
 struct FrameSlot {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
-    vtx_buf: Buffer,
-    idx_buf: Buffer,
-    xf_buf: Buffer,
-    ubo_buf: Buffer,
     post_ubo: Buffer,
     efb_copy_ubo: Buffer,
     tex_staging: Buffer,
     readback_buf: Buffer,
-    ds_gfx_pool: vk::DescriptorPool,
-    ds_gfx_cache: HashMap<[BoundTexSlot; 8], vk::DescriptorSet>,
-    ds_gfx_allocs: u32,
-    ds_view_epoch: u64,
     ds_deint: vk::DescriptorSet,
     ds_fxaa: vk::DescriptorSet,
     ds_efb_copy: vk::DescriptorSet,
+    attached_batch: Option<GxFrameBatch>,
     deferred_destroy_images: Vec<Image2D>,
     deferred_destroy_buffers: Vec<Buffer>,
 }
@@ -342,17 +538,19 @@ struct GpuWorker {
     has_xfb_snapshot: bool,
     staged_readback_slot: Option<(usize, u32, u32)>,
     slots: [FrameSlot; 2],
+    slab_descs: [SlabDescState; SLAB_COUNT],
     slot_idx: usize,
     tex_view_epoch: u64,
-    pipelines: HashMap<PipelineKey, vk::Pipeline>,
-    pending_compiles: HashSet<PipelineKey>,
+    pipelines: FxHashMap<PipelineKey, vk::Pipeline>,
+    pending_compiles: FxHashSet<PipelineKey>,
     compile_tx: Option<mpsc::SyncSender<PipelineKey>>,
     compiled_rx: mpsc::Receiver<(PipelineKey, vk::Pipeline)>,
     compile_stop: Arc<AtomicBool>,
     compile_handle: Option<JoinHandle<()>>,
     bg_pipeline_cache: vk::PipelineCache,
     async_pipeline_compile: bool,
-    gpu_textures: HashMap<TextureKey, Image2D>,
+    gpu_textures: FxHashMap<TextureKey, Image2D>,
+    draw_pipes_scratch: Vec<vk::Pipeline>,
     #[cfg(unix)]
     shared_ring: SharedRing,
     #[cfg(unix)]
@@ -364,7 +562,7 @@ impl GpuWorker {
         config: GxRenderConfig,
         cache_dir: Option<&std::path::Path>,
         recycle_tx: mpsc::SyncSender<GxFrameBatch>,
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, GxFrameBatch), String> {
         let ctx = VkContext::new(cache_dir)?;
         let scale = config.render_scale.clamp(1, 8);
         let efb_w = u32::from(EFB_WIDTH) * scale;
@@ -409,11 +607,23 @@ impl GpuWorker {
         let slot1 =
             create_frame_slot(&ctx, max_out_bytes, &out_buf_a, &out_buf_b, &prev_field_buf)?;
 
+        let slab_descs = [
+            create_slab_desc_state(&ctx)?,
+            create_slab_desc_state(&ctx)?,
+            create_slab_desc_state(&ctx)?,
+            create_slab_desc_state(&ctx)?,
+        ];
+        let initial_batch = GxFrameBatch::new_slab(&ctx, 0)?;
+        for id in 1..SLAB_COUNT {
+            let slab = GxFrameBatch::new_slab(&ctx, id)?;
+            let _ = recycle_tx.try_send(slab);
+        }
+
         // Pre-warm common Flipper fixed-function ubershader permutations in a single
         // batched `vkCreateGraphicsPipelines` call (using the compact looped ubershader)
         // so first-seen materials render with 0 ms stall and `"gc-gx-vk-pipe"` stays
         // immediately free for real gameplay specialized pipelines.
-        let mut pipelines = HashMap::new();
+        let mut pipelines = FxHashMap::default();
         let (mut all_ubers, bg_ubers) = split_common_ubershader_keys();
         all_ubers.extend(bg_ubers);
         for (k, pipe) in ctx.create_uber_pipelines_batch(&all_ubers)? {
@@ -447,50 +657,72 @@ impl GpuWorker {
             })
             .ok();
 
-        let pending_compiles = HashSet::new();
+        let pending_compiles = FxHashSet::default();
 
-        Ok(Self {
-            ctx,
-            config,
-            recycle_tx,
-            efb_color,
-            efb_depth,
-            efb_fb,
-            fallback_tex,
-            samplers,
-            out_buf_a,
-            out_buf_b,
-            prev_field_buf,
-            xfb_snapshot_buf,
-            xfb_snapshot_dims: (efb_w, 480 * scale),
-            has_xfb_snapshot: false,
-            staged_readback_slot: None,
-            slots: [slot0, slot1],
-            slot_idx: 0,
-            tex_view_epoch: 1,
-            pipelines,
-            pending_compiles,
-            compile_tx: compile_handle.as_ref().map(|_| compile_tx),
-            compiled_rx,
-            compile_stop,
-            compile_handle,
-            bg_pipeline_cache,
-            async_pipeline_compile: true,
-            gpu_textures: HashMap::new(),
-            #[cfg(unix)]
-            shared_ring: SharedRing::new(),
-            #[cfg(unix)]
-            dmabuf_ring: DmabufRing::new(),
-        })
+        Ok((
+            Self {
+                ctx,
+                config,
+                recycle_tx,
+                efb_color,
+                efb_depth,
+                efb_fb,
+                fallback_tex,
+                samplers,
+                out_buf_a,
+                out_buf_b,
+                prev_field_buf,
+                xfb_snapshot_buf,
+                xfb_snapshot_dims: (efb_w, 480 * scale),
+                has_xfb_snapshot: false,
+                staged_readback_slot: None,
+                slots: [slot0, slot1],
+                slab_descs,
+                slot_idx: 0,
+                tex_view_epoch: 1,
+                pipelines,
+                pending_compiles,
+                compile_tx: compile_handle.as_ref().map(|_| compile_tx),
+                compiled_rx,
+                compile_stop,
+                compile_handle,
+                bg_pipeline_cache,
+                async_pipeline_compile: true,
+                gpu_textures: FxHashMap::default(),
+                draw_pipes_scratch: Vec::with_capacity(512),
+                #[cfg(unix)]
+                shared_ring: SharedRing::new(),
+                #[cfg(unix)]
+                dmabuf_ring: DmabufRing::new(),
+            },
+            initial_batch,
+        ))
     }
 
-    fn run_loop(&mut self, rx: mpsc::Receiver<GxCmd>) {
+    fn recycle_batch(&self, mut batch: GxFrameBatch) {
+        batch.clear();
+        let _ = self.recycle_tx.try_send(batch);
+    }
+
+    fn recycle_all_attached_batches(&mut self) {
+        for slot in &mut self.slots {
+            if let Some(mut old) = slot.attached_batch.take() {
+                old.clear();
+                let _ = self.recycle_tx.try_send(old);
+            }
+        }
+    }
+
+    fn run_loop(
+        &mut self,
+        rx: mpsc::Receiver<GxCmd>,
+    ) -> (Vec<GxFrameBatch>, Option<mpsc::Receiver<GxFrameBatch>>) {
         while let Ok(cmd) = rx.recv() {
             match cmd {
-                GxCmd::SubmitBatch { mut batch } => {
-                    let _ = self.submit_draws_only(&batch);
-                    batch.clear();
-                    let _ = self.recycle_tx.try_send(batch);
+                GxCmd::SubmitBatch { batch } => {
+                    if let Some(returned) = self.submit_draws_only(batch) {
+                        self.recycle_batch(returned);
+                    }
                 }
                 GxCmd::SetConfig { config, reply } => {
                     let res = self.apply_config(config);
@@ -500,7 +732,7 @@ impl GpuWorker {
                     self.async_pipeline_compile = enable;
                 }
                 GxCmd::CopyXfbGpuOnly {
-                    mut batch,
+                    batch,
                     src_left,
                     src_top,
                     src_width,
@@ -509,8 +741,8 @@ impl GpuWorker {
                     post_clear,
                     stage_readback,
                 } => {
-                    let _ = self.execute_copy_xfb_async(
-                        &batch,
+                    if let Some(returned) = self.execute_copy_xfb_async(
+                        batch,
                         src_left,
                         src_top,
                         src_width,
@@ -518,12 +750,12 @@ impl GpuWorker {
                         odd_field,
                         post_clear,
                         stage_readback,
-                    );
-                    batch.clear();
-                    let _ = self.recycle_tx.try_send(batch);
+                    ) {
+                        self.recycle_batch(returned);
+                    }
                 }
                 GxCmd::CopyAndReadback {
-                    mut batch,
+                    batch,
                     src_left,
                     src_top,
                     src_width,
@@ -537,8 +769,7 @@ impl GpuWorker {
                         &batch, src_left, src_top, src_width, src_height, odd_field, post_clear,
                         out_buf,
                     );
-                    batch.clear();
-                    let _ = self.recycle_tx.try_send(batch);
+                    self.recycle_batch(batch);
                     let _ = reply.send(res);
                 }
                 GxCmd::ReadbackSnapshot { out_buf, reply } => {
@@ -546,7 +777,7 @@ impl GpuWorker {
                     let _ = reply.send(res);
                 }
                 GxCmd::SyncEfbRectToCpu {
-                    mut batch,
+                    batch,
                     src_left,
                     src_top,
                     src_width,
@@ -558,13 +789,12 @@ impl GpuWorker {
                     let res = self.execute_sync_efb_rect(
                         &batch, src_left, src_top, src_width, src_height, is_depth, post_clear,
                     );
-                    batch.clear();
-                    let _ = self.recycle_tx.try_send(batch);
+                    self.recycle_batch(batch);
                     let _ = reply.send(res);
                 }
                 #[cfg(unix)]
                 GxCmd::PresentShared {
-                    mut batch,
+                    batch,
                     src_left,
                     src_top,
                     src_width,
@@ -576,16 +806,17 @@ impl GpuWorker {
                     for id in released_ids {
                         self.shared_ring.mark_released(id);
                     }
-                    let res = self.execute_present_shared(
-                        &batch, src_left, src_top, src_width, src_height, odd_field,
+                    let (res, unattached) = self.execute_present_shared(
+                        batch, src_left, src_top, src_width, src_height, odd_field,
                     );
-                    batch.clear();
-                    let _ = self.recycle_tx.try_send(batch);
+                    if let Some(b) = unattached {
+                        self.recycle_batch(b);
+                    }
                     let _ = reply.send(res);
                 }
                 #[cfg(unix)]
                 GxCmd::PresentDmabuf {
-                    mut batch,
+                    batch,
                     src_left,
                     src_top,
                     src_width,
@@ -600,12 +831,12 @@ impl GpuWorker {
                     let res = self.execute_present_dmabuf(
                         &batch, src_left, src_top, src_width, src_height, odd_field,
                     );
-                    batch.clear();
-                    let _ = self.recycle_tx.try_send(batch);
+                    self.recycle_batch(batch);
                     let _ = reply.send(res);
                 }
                 GxCmd::Reset { reply } => {
                     self.ctx.wait_idle();
+                    self.recycle_all_attached_batches();
                     self.drain_all_deferred();
                     for (_, img) in self.gpu_textures.drain() {
                         self.ctx.destroy_image_2d(img);
@@ -616,16 +847,17 @@ impl GpuWorker {
                     let _ = init_efb_images(&self.ctx, &mut self.efb_color, &mut self.efb_depth);
                     let _ = reply.send(());
                 }
-                GxCmd::Shutdown { cache_dir } => {
+                GxCmd::Shutdown { cache_dir, returned_batches, recycle_rx } => {
                     self.stop_pipeline_compiler();
                     self.ctx.wait_idle();
                     if let Some(dir) = cache_dir {
                         let _ = self.ctx.persist_pipeline_cache(&dir);
                     }
-                    break;
+                    return (returned_batches, recycle_rx);
                 }
             }
         }
+        (Vec::new(), None)
     }
 
     fn drain_all_deferred(&mut self) {
@@ -651,6 +883,7 @@ impl GpuWorker {
         }
 
         self.ctx.wait_idle();
+        self.recycle_all_attached_batches();
         self.drain_all_deferred();
         if sampler_changed {
             let new_samplers =
@@ -764,7 +997,6 @@ impl GpuWorker {
     }
 
     fn get_or_create_pipeline(&mut self, key: PipelineKey) -> Result<vk::Pipeline, String> {
-        self.drain_compiled_pipelines();
         if let Some(&pipe) = self.pipelines.get(&key) {
             return Ok(pipe);
         }
@@ -806,25 +1038,10 @@ impl GpuWorker {
                 .reset_fences(&[fence])
                 .map_err(|e| format!("reset_fences failed: {e}"))?;
         }
-        // Keep per-slot descriptor sets cached across frames when no texture ImageViews
-        // or samplers changed (zero per-frame vkResetDescriptorPool/vkAllocateDescriptorSets
-        // in steady state).
-        if self.slots[idx].ds_view_epoch != self.tex_view_epoch
-            || self.slots[idx].ds_gfx_allocs >= MAX_SLOT_DRAWS as u32
-        {
-            // SAFETY: Slot fence was waited so no command buffer references `ds_gfx_pool`.
-            unsafe {
-                self.ctx
-                    .device
-                    .reset_descriptor_pool(
-                        self.slots[idx].ds_gfx_pool,
-                        vk::DescriptorPoolResetFlags::empty(),
-                    )
-                    .map_err(|e| format!("reset_descriptor_pool failed: {e}"))?;
-            }
-            self.slots[idx].ds_gfx_cache.clear();
-            self.slots[idx].ds_gfx_allocs = 0;
-            self.slots[idx].ds_view_epoch = self.tex_view_epoch;
+        // Recycle the direct-mapped batch slab whose GPU submission just completed.
+        if let Some(mut old_batch) = self.slots[idx].attached_batch.take() {
+            old_batch.clear();
+            let _ = self.recycle_tx.try_send(old_batch);
         }
 
         // Safe deferred destruction: fence wait guarantees prior slot submissions completed.
@@ -947,21 +1164,20 @@ impl GpuWorker {
         }
         if created_new_view {
             self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
-            // `record_texture_uploads` runs before any draw binds descriptor sets in `slot_idx`,
-            // so resetting `ds_gfx_pool` here ensures newly created/replaced views are bound cleanly.
-            // SAFETY: No draw has bound descriptor sets from `slot_idx`'s pool in this submission yet.
+            // `record_texture_uploads` runs before any draw binds descriptor sets in `batch.slab_id`,
+            // so resetting its `ds_gfx_pool` here ensures newly created/replaced views are bound cleanly.
+            let sd = &mut self.slab_descs[batch.slab_id];
+            // SAFETY: `batch` is not in flight and no draw has bound from this slab's pool yet.
             unsafe {
                 self.ctx
                     .device
-                    .reset_descriptor_pool(
-                        self.slots[slot_idx].ds_gfx_pool,
-                        vk::DescriptorPoolResetFlags::empty(),
-                    )
+                    .reset_descriptor_pool(sd.ds_gfx_pool, vk::DescriptorPoolResetFlags::empty())
                     .map_err(|e| format!("reset_descriptor_pool(upload) failed: {e}"))?;
             }
-            self.slots[slot_idx].ds_gfx_cache.clear();
-            self.slots[slot_idx].ds_gfx_allocs = 0;
-            self.slots[slot_idx].ds_view_epoch = self.tex_view_epoch;
+            sd.ds_gfx_cache.clear();
+            sd.ds_gfx_allocs = 0;
+            sd.last_bound = None;
+            sd.ds_view_epoch = self.tex_view_epoch;
         }
         Ok(())
     }
@@ -969,6 +1185,7 @@ impl GpuWorker {
     fn ensure_efb_tex_image(
         &mut self,
         slot_idx: usize,
+        slab_id: usize,
         key: TextureKey,
         dst_w: u32,
         dst_h: u32,
@@ -989,11 +1206,12 @@ impl GpuWorker {
                 self.slots[slot_idx].deferred_destroy_images.push(old);
             }
             self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
-            // Evict cached descriptor entries referencing `key` in this slot so subsequent draws
+            // Evict cached descriptor entries referencing `key` in this slab so subsequent draws
             // in the same command buffer allocate a fresh descriptor set pointing to the new view.
-            self.slots[slot_idx]
-                .ds_gfx_cache
+            let sd = &mut self.slab_descs[slab_id];
+            sd.ds_gfx_cache
                 .retain(|slots, _| !slots.iter().any(|s| s.is_some_and(|(k, _)| k == key)));
+            sd.last_bound = None;
         }
         Ok(())
     }
@@ -1001,6 +1219,7 @@ impl GpuWorker {
     fn record_efb_copy_to_tex(
         &mut self,
         slot_idx: usize,
+        slab_id: usize,
         efb_copy_slot: usize,
         efb_cmd: &GpuEfbCopyTexCmd,
     ) -> Result<(), String> {
@@ -1012,7 +1231,7 @@ impl GpuWorker {
         let dst_w = if efb_cmd.half_scale { src_w.div_ceil(2) } else { src_w };
         let dst_h = if efb_cmd.half_scale { src_h.div_ceil(2) } else { src_h };
 
-        self.ensure_efb_tex_image(slot_idx, efb_cmd.key, dst_w, dst_h)?;
+        self.ensure_efb_tex_image(slot_idx, slab_id, efb_cmd.key, dst_w, dst_h)?;
         let cmd = self.slots[slot_idx].cmd;
 
         // 1. Copy raw EFB color or depth rectangle into out_buf_a (exact alpha / depth preserved).
@@ -1196,29 +1415,37 @@ impl GpuWorker {
 
     fn get_or_alloc_gfx_desc_set(
         &mut self,
-        slot_idx: usize,
+        batch: &GxFrameBatch,
         bound_textures: &[BoundTexSlot; 8],
     ) -> Result<vk::DescriptorSet, String> {
-        if let Some(&cached) = self.slots[slot_idx].ds_gfx_cache.get(bound_textures) {
+        let slab_id = batch.slab_id;
+        let sd = &self.slab_descs[slab_id];
+        if let Some((ref prev_tex, ds)) = sd.last_bound
+            && prev_tex == bound_textures
+        {
+            return Ok(ds);
+        }
+        if let Some(&cached) = sd.ds_gfx_cache.get(bound_textures) {
+            self.slab_descs[slab_id].last_bound = Some((*bound_textures, cached));
             return Ok(cached);
         }
-        let ds_pool = self.slots[slot_idx].ds_gfx_pool;
+        let ds_pool = self.slab_descs[slab_id].ds_gfx_pool;
         let ds = self.ctx.alloc_desc_set_from(ds_pool, self.ctx.ds_layout_gfx)?;
-        self.slots[slot_idx].ds_gfx_allocs += 1;
+        self.slab_descs[slab_id].ds_gfx_allocs += 1;
         let vtx_info = vk::DescriptorBufferInfo {
-            buffer: self.slots[slot_idx].vtx_buf.handle,
+            buffer: batch.vertices.handle(),
             offset: 0,
-            range: self.slots[slot_idx].vtx_buf.size,
+            range: batch.vertices.byte_size(),
         };
         let ubo_info = vk::DescriptorBufferInfo {
-            buffer: self.slots[slot_idx].ubo_buf.handle,
+            buffer: batch.ubo_buf.handle(),
             offset: 0,
             range: std::mem::size_of::<TevUniforms>() as u64,
         };
         let xf_info = vk::DescriptorBufferInfo {
-            buffer: self.slots[slot_idx].xf_buf.handle,
+            buffer: batch.xf_pool.handle(),
             offset: 0,
-            range: self.slots[slot_idx].xf_buf.size,
+            range: batch.xf_pool.byte_size(),
         };
         let default_sampler = self.samplers[pack_sampler_idx(1, 1, true, true) as usize];
         let mut img_infos = [vk::DescriptorImageInfo {
@@ -1256,40 +1483,68 @@ impl GpuWorker {
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                 .buffer_info(std::slice::from_ref(&xf_info)),
         ];
-        // SAFETY: `ds` is freshly allocated for this idle slot and all handles are valid.
+        // SAFETY: `ds` is freshly allocated for this idle slab and all handles are valid.
         unsafe { self.ctx.device.update_descriptor_sets(&writes, &[]) };
-        self.slots[slot_idx].ds_gfx_cache.insert(*bound_textures, ds);
+        let sd = &mut self.slab_descs[slab_id];
+        sd.ds_gfx_cache.insert(*bound_textures, ds);
+        sd.last_bound = Some((*bound_textures, ds));
         Ok(ds)
     }
 
     fn record_batch_ops(&mut self, slot_idx: usize, batch: &GxFrameBatch) -> Result<(), String> {
+        let slab_id = batch.slab_id;
+        // Keep per-slab descriptor sets cached across frames when no texture ImageViews
+        // or samplers changed (zero per-frame vkResetDescriptorPool/vkAllocateDescriptorSets).
+        if self.slab_descs[slab_id].ds_view_epoch != self.tex_view_epoch
+            || self.slab_descs[slab_id].ds_gfx_allocs >= MAX_SLOT_DRAWS as u32
+        {
+            let sd = &mut self.slab_descs[slab_id];
+            // SAFETY: `batch` is idle (not attached to any in-flight `FrameSlot`).
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_descriptor_pool(sd.ds_gfx_pool, vk::DescriptorPoolResetFlags::empty())
+                    .map_err(|e| format!("reset_descriptor_pool failed: {e}"))?;
+            }
+            sd.ds_gfx_cache.clear();
+            sd.ds_gfx_allocs = 0;
+            sd.last_bound = None;
+            sd.ds_view_epoch = self.tex_view_epoch;
+        }
+
         self.record_texture_uploads(slot_idx, batch)?;
         if batch.ops.is_empty() {
             return Ok(());
         }
         let scale = self.config.render_scale.clamp(1, 8) as f32;
 
-        // Upload vertices, indices, unified XF pool, and per-draw UBOs once up front.
-        if !batch.vertices.is_empty() {
-            let vtx_count = batch.vertices.len().min(MAX_SLOT_VERTICES);
-            self.slots[slot_idx].vtx_buf.write_slice(0, &batch.vertices[..vtx_count]);
-        }
-        if !batch.indices.is_empty() {
-            let idx_count = batch.indices.len().min(MAX_SLOT_INDICES);
-            self.slots[slot_idx].idx_buf.write_slice(0, &batch.indices[..idx_count]);
-        }
-        if !batch.xf_pool.is_empty() {
-            let xf_words = batch.xf_pool.len().min(MAX_SLOT_XF_POOL_WORDS);
-            self.slots[slot_idx].xf_buf.write_slice(0, &batch.xf_pool[..xf_words]);
-        }
-        let idx_buf_handle = self.slots[slot_idx].idx_buf.handle;
+        // Zero-copy direct-mapped buffers: `vertices`, `indices`, `xf_pool`, and `ubo_buf`
+        // were already written directly into coherent host-mapped Vulkan memory on the CPU thread!
+        let idx_buf_handle = batch.indices.handle();
 
+        self.drain_compiled_pipelines();
         let draw_limit = batch.draws.len().min(MAX_SLOT_DRAWS);
-        let mut draw_pipes: Vec<vk::Pipeline> = Vec::with_capacity(draw_limit);
-        for (d_idx, d) in batch.draws.iter().take(draw_limit).enumerate() {
-            let ubo_off = d_idx * (UBO_SLOT_STRIDE as usize);
-            self.slots[slot_idx].ubo_buf.write_slice(ubo_off, std::slice::from_ref(&d.uniforms));
-            draw_pipes.push(self.get_or_create_pipeline(d.key)?);
+        let mut draw_pipes = std::mem::take(&mut self.draw_pipes_scratch);
+        draw_pipes.clear();
+        draw_pipes.reserve(draw_limit);
+        let mut last_pipe_key: Option<(PipelineKey, vk::Pipeline)> = None;
+        for d in batch.draws.iter().take(draw_limit) {
+            let pipe = if let Some((pk, pp)) = last_pipe_key
+                && pk == d.key
+            {
+                pp
+            } else {
+                let p = match self.get_or_create_pipeline(d.key) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        self.draw_pipes_scratch = draw_pipes;
+                        return Err(e);
+                    }
+                };
+                last_pipe_key = Some((d.key, p));
+                p
+            };
+            draw_pipes.push(pipe);
         }
 
         let cmd = self.slots[slot_idx].cmd;
@@ -1313,6 +1568,7 @@ impl GpuWorker {
                 }
             };
 
+        let mut res = Ok(());
         for op in &batch.ops {
             match *op {
                 GxBatchOp::Draw(d_idx) => {
@@ -1322,7 +1578,13 @@ impl GpuWorker {
                     let d = &batch.draws[d_idx];
                     let pipe = draw_pipes[d_idx];
                     // Allocate descriptor set lazily so any preceding EfbCopyToTex image exists!
-                    let ds_gfx = self.get_or_alloc_gfx_desc_set(slot_idx, &d.bound_textures)?;
+                    let ds_gfx = match self.get_or_alloc_gfx_desc_set(batch, &d.bound_textures) {
+                        Ok(ds) => ds,
+                        Err(e) => {
+                            res = Err(e);
+                            break;
+                        }
+                    };
 
                     if !in_render_pass {
                         begin_rp(
@@ -1357,7 +1619,7 @@ impl GpuWorker {
                         offset: vk::Offset2D { x: sc_x, y: sc_y },
                         extent: vk::Extent2D { width: sc_w.max(1), height: sc_h.max(1) },
                     };
-                    let dyn_off = (d_idx as u32) * (UBO_SLOT_STRIDE as u32);
+                    let dyn_off = d.ubo_idx * (UBO_SLOT_STRIDE as u32);
                     // SAFETY: Recording valid pipeline, dynamic state, index buffer, descriptor set, and indexed draw.
                     unsafe {
                         if !idx_bound {
@@ -1426,7 +1688,12 @@ impl GpuWorker {
                         in_render_pass = false;
                         bound_pipe = vk::Pipeline::null();
                     }
-                    self.record_efb_copy_to_tex(slot_idx, efb_copy_slot, &efb_cmd)?;
+                    if let Err(e) =
+                        self.record_efb_copy_to_tex(slot_idx, slab_id, efb_copy_slot, &efb_cmd)
+                    {
+                        res = Err(e);
+                        break;
+                    }
                     efb_copy_slot = efb_copy_slot.saturating_add(1);
                 }
             }
@@ -1436,43 +1703,44 @@ impl GpuWorker {
             // SAFETY: Matching `cmd_begin_render_pass`.
             unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
         }
-        Ok(())
+        self.draw_pipes_scratch = draw_pipes;
+        res
     }
 
-    fn submit_draws_only(&mut self, batch: &GxFrameBatch) -> Result<(), String> {
+    fn submit_draws_only(&mut self, batch: GxFrameBatch) -> Option<GxFrameBatch> {
         if batch.is_empty() {
-            return Ok(());
+            return Some(batch);
         }
-        let slot_idx = self.next_slot_ready()?;
+        let Ok(slot_idx) = self.next_slot_ready() else {
+            return Some(batch);
+        };
         let cmd = self.slots[slot_idx].cmd;
         let fence = self.slots[slot_idx].fence;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `cmd` is idle because `fence` was waited.
-        unsafe {
+        let begin_ok = unsafe {
             self.ctx
                 .device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
-            self.ctx
-                .device
-                .begin_command_buffer(cmd, &begin)
-                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+                .and_then(|()| self.ctx.device.begin_command_buffer(cmd, &begin))
+        };
+        if begin_ok.is_err() || self.record_batch_ops(slot_idx, &batch).is_err() {
+            return Some(batch);
         }
-        self.record_batch_ops(slot_idx, batch)?;
         // SAFETY: Ending command buffer and submitting asynchronously to graphics queue.
-        unsafe {
-            self.ctx
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| format!("end_command_buffer failed: {e}"))?;
+        let sub_ok = unsafe {
             let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
             self.ctx
                 .device
-                .queue_submit(self.ctx.queue, &[submit], fence)
-                .map_err(|e| format!("queue_submit failed: {e}"))?;
+                .end_command_buffer(cmd)
+                .and_then(|()| self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence))
+        };
+        if sub_ok.is_err() {
+            return Some(batch);
         }
-        Ok(())
+        self.slots[slot_idx].attached_batch = Some(batch);
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1674,7 +1942,7 @@ impl GpuWorker {
     #[allow(clippy::too_many_arguments)]
     fn execute_copy_xfb_async(
         &mut self,
-        batch: &GxFrameBatch,
+        batch: GxFrameBatch,
         src_left: u16,
         src_top: u16,
         src_width: u16,
@@ -1682,26 +1950,25 @@ impl GpuWorker {
         odd_field: bool,
         post_clear: Option<EfbClearCmd>,
         stage_readback: bool,
-    ) -> Result<(), String> {
-        let slot_idx = self.next_slot_ready()?;
+    ) -> Option<GxFrameBatch> {
+        let Ok(slot_idx) = self.next_slot_ready() else {
+            return Some(batch);
+        };
         let cmd = self.slots[slot_idx].cmd;
         let fence = self.slots[slot_idx].fence;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
 
         // SAFETY: `cmd` is idle after fence wait.
-        unsafe {
+        let begin_ok = unsafe {
             self.ctx
                 .device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
-            self.ctx
-                .device
-                .begin_command_buffer(cmd, &begin)
-                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+                .and_then(|()| self.ctx.device.begin_command_buffer(cmd, &begin))
+        };
+        if begin_ok.is_err() || self.record_batch_ops(slot_idx, &batch).is_err() {
+            return Some(batch);
         }
-
-        self.record_batch_ops(slot_idx, batch)?;
         let (w, h, final_buf) = self
             .record_postprocess_copy(slot_idx, src_left, src_top, src_width, src_height, odd_field);
         if stage_readback {
@@ -1723,18 +1990,18 @@ impl GpuWorker {
         self.record_post_clear(cmd, post_clear);
 
         // SAFETY: Ending command buffer and submitting asynchronously (zero CPU stall).
-        unsafe {
-            self.ctx
-                .device
-                .end_command_buffer(cmd)
-                .map_err(|e| format!("end_command_buffer failed: {e}"))?;
+        let sub_ok = unsafe {
             let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
             self.ctx
                 .device
-                .queue_submit(self.ctx.queue, &[submit], fence)
-                .map_err(|e| format!("queue_submit(copy_xfb_async) failed: {e}"))?;
+                .end_command_buffer(cmd)
+                .and_then(|()| self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence))
+        };
+        if sub_ok.is_err() {
+            return Some(batch);
         }
-        Ok(())
+        self.slots[slot_idx].attached_batch = Some(batch);
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2062,15 +2329,18 @@ impl GpuWorker {
     #[cfg(unix)]
     fn execute_present_shared(
         &mut self,
-        batch: &GxFrameBatch,
+        batch: GxFrameBatch,
         src_left: u16,
         src_top: u16,
         src_width: u16,
         src_height: u16,
         odd_field: bool,
-    ) -> Result<Option<SharedPresent>, String> {
+    ) -> (Result<Option<SharedPresent>, String>, Option<GxFrameBatch>) {
         if !self.ctx.supports_sharing {
-            return Err("Unix external-memory sharing not supported on this GPU".into());
+            return (
+                Err("Unix external-memory sharing not supported on this GPU".into()),
+                Some(batch),
+            );
         }
         let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
         let scale = self.config.render_scale.clamp(1, 8);
@@ -2080,27 +2350,37 @@ impl GpuWorker {
             (u32::from(src_width) * scale, u32::from(src_height) * scale)
         };
         let needed = (target_w as u64) * (target_h as u64) * 4;
-        let new_buffers = self.shared_ring.ensure_capacity(&self.ctx, needed)?;
+        let new_buffers = match self.shared_ring.ensure_capacity(&self.ctx, needed) {
+            Ok(nb) => nb,
+            Err(e) => return (Err(e), Some(batch)),
+        };
         let Some((id, dst_buf, _cap, wait_sem, ready_sem)) = self.shared_ring.acquire_free_slot()
         else {
-            return Ok(None);
+            return (Ok(None), Some(batch));
         };
 
-        let slot_idx = self.next_slot_ready()?;
+        let slot_idx = match self.next_slot_ready() {
+            Ok(i) => i,
+            Err(e) => return (Err(e), Some(batch)),
+        };
         let cmd = self.slots[slot_idx].cmd;
         let fence = self.slots[slot_idx].fence;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: `cmd` is idle after fence wait.
-        unsafe {
+        if let Err(e) = unsafe {
             self.ctx
                 .device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
-                .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
-            self.ctx
-                .device
-                .begin_command_buffer(cmd, &begin)
-                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+                .map_err(|e| format!("reset_command_buffer failed: {e}"))
+                .and_then(|()| {
+                    self.ctx
+                        .device
+                        .begin_command_buffer(cmd, &begin)
+                        .map_err(|e| format!("begin_command_buffer failed: {e}"))
+                })
+        } {
+            return (Err(e), Some(batch));
         }
 
         let (out_w, out_h, final_buf) = if use_snapshot {
@@ -2115,7 +2395,9 @@ impl GpuWorker {
             );
             (target_w, target_h, self.xfb_snapshot_buf.handle)
         } else {
-            self.record_batch_ops(slot_idx, batch)?;
+            if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                return (Err(e), Some(batch));
+            }
             self.record_postprocess_copy(
                 slot_idx, src_left, src_top, src_width, src_height, odd_field,
             )
@@ -2127,12 +2409,14 @@ impl GpuWorker {
             size: (out_w as u64) * (out_h as u64) * 4,
         };
         // SAFETY: Copying RGBA output directly into the exported external-memory ring slot.
-        unsafe {
+        if let Err(e) = unsafe {
             self.ctx.device.cmd_copy_buffer(cmd, final_buf, dst_buf, &[copy_reg]);
             self.ctx
                 .device
                 .end_command_buffer(cmd)
-                .map_err(|e| format!("end_command_buffer failed: {e}"))?;
+                .map_err(|e| format!("end_command_buffer failed: {e}"))
+        } {
+            return (Err(e), Some(batch));
         }
 
         let wait_sems = wait_sem.into_iter().collect::<Vec<_>>();
@@ -2144,17 +2428,29 @@ impl GpuWorker {
             submit = submit.wait_semaphores(&wait_sems).wait_dst_stage_mask(&wait_stages);
         }
         // SAFETY: Submitting with valid semaphore synchronization for zero-copy presentation.
-        unsafe {
+        if let Err(e) = unsafe {
             self.ctx
                 .device
                 .queue_submit(self.ctx.queue, &[submit], fence)
-                .map_err(|e| format!("queue_submit(shared) failed: {e}"))?;
+                .map_err(|e| format!("queue_submit(shared) failed: {e}"))
+        } {
+            return (Err(e), Some(batch));
         }
 
-        Ok(Some(SharedPresent {
-            new_buffers,
-            frame: SharedFrame { id, size: (out_w, out_h), offset: 0, stride: out_w * 4 },
-        }))
+        let unattached = if use_snapshot {
+            Some(batch)
+        } else {
+            self.slots[slot_idx].attached_batch = Some(batch);
+            None
+        };
+
+        (
+            Ok(Some(SharedPresent {
+                new_buffers,
+                frame: SharedFrame { id, size: (out_w, out_h), offset: 0, stride: out_w * 4 },
+            })),
+            unattached,
+        )
     }
 
     #[cfg(unix)]
@@ -2244,10 +2540,22 @@ impl GpuWorker {
         Ok(Some(DmabufFrame { id, fd, size: (out_w, out_h), offset: 0, stride: out_w * 4 }))
     }
 
-    fn destroy(mut self) {
+    fn destroy(
+        mut self,
+        returned_batches: Vec<GxFrameBatch>,
+        recycle_rx: Option<mpsc::Receiver<GxFrameBatch>>,
+    ) {
         self.stop_pipeline_compiler();
         self.ctx.wait_idle();
         self.drain_all_deferred();
+        for batch in returned_batches {
+            batch.destroy_buffers(&self.ctx);
+        }
+        if let Some(rx) = recycle_rx {
+            while let Ok(batch) = rx.try_recv() {
+                batch.destroy_buffers(&self.ctx);
+            }
+        }
         #[cfg(unix)]
         {
             self.shared_ring.destroy_all(&self.ctx);
@@ -2265,16 +2573,20 @@ impl GpuWorker {
             self.ctx.device.destroy_framebuffer(self.efb_fb, None);
         }
         destroy_sampler_table(&self.ctx, self.samplers);
+        for sd in self.slab_descs {
+            // SAFETY: Device is idle; destroying per-slab graphics descriptor pool.
+            unsafe {
+                self.ctx.device.destroy_descriptor_pool(sd.ds_gfx_pool, None);
+            }
+        }
         for slot in self.slots {
-            // SAFETY: Device is idle; destroying slot fence and per-slot descriptor pool.
+            if let Some(batch) = slot.attached_batch {
+                batch.destroy_buffers(&self.ctx);
+            }
+            // SAFETY: Device is idle; destroying slot fence.
             unsafe {
                 self.ctx.device.destroy_fence(slot.fence, None);
-                self.ctx.device.destroy_descriptor_pool(slot.ds_gfx_pool, None);
             }
-            self.ctx.destroy_buffer(slot.vtx_buf);
-            self.ctx.destroy_buffer(slot.idx_buf);
-            self.ctx.destroy_buffer(slot.xf_buf);
-            self.ctx.destroy_buffer(slot.ubo_buf);
             self.ctx.destroy_buffer(slot.post_ubo);
             self.ctx.destroy_buffer(slot.efb_copy_ubo);
             self.ctx.destroy_buffer(slot.tex_staging);
@@ -2427,6 +2739,17 @@ fn destroy_sampler_table(ctx: &VkContext, samplers: [vk::Sampler; SAMPLER_COUNT]
     }
 }
 
+fn create_slab_desc_state(ctx: &VkContext) -> Result<SlabDescState, String> {
+    let ds_gfx_pool = ctx.create_gfx_desc_pool(MAX_SLOT_GFX_SETS)?;
+    Ok(SlabDescState {
+        ds_gfx_pool,
+        ds_gfx_cache: FxHashMap::default(),
+        ds_gfx_allocs: 0,
+        ds_view_epoch: 0,
+        last_bound: None,
+    })
+}
+
 fn create_frame_slot(
     ctx: &VkContext,
     max_out_bytes: u64,
@@ -2436,20 +2759,8 @@ fn create_frame_slot(
 ) -> Result<FrameSlot, String> {
     let cmd = ctx.alloc_cmd_buf()?;
     let fence = ctx.create_fence(true)?;
-    let vtx_bytes = (MAX_SLOT_VERTICES * std::mem::size_of::<GpuVertex>()) as u64;
-    let idx_bytes = (MAX_SLOT_INDICES * std::mem::size_of::<u32>()) as u64;
-    let xf_bytes = (MAX_SLOT_XF_POOL_WORDS * std::mem::size_of::<[u32; 4]>()) as u64;
-    let ubo_bytes = (MAX_SLOT_DRAWS as u64) * UBO_SLOT_STRIDE;
     let efb_copy_ubo_bytes = (MAX_SLOT_EFB_COPIES as u64) * EFB_COPY_UBO_STRIDE;
 
-    let vtx_buf =
-        ctx.create_buffer(vtx_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, BufferMem::HostUpload)?;
-    let idx_buf =
-        ctx.create_buffer(idx_bytes, vk::BufferUsageFlags::INDEX_BUFFER, BufferMem::HostUpload)?;
-    let xf_buf =
-        ctx.create_buffer(xf_bytes, vk::BufferUsageFlags::STORAGE_BUFFER, BufferMem::HostUpload)?;
-    let ubo_buf =
-        ctx.create_buffer(ubo_bytes, vk::BufferUsageFlags::UNIFORM_BUFFER, BufferMem::HostUpload)?;
     let post_ubo =
         ctx.create_buffer(256, vk::BufferUsageFlags::UNIFORM_BUFFER, BufferMem::HostUpload)?;
     let efb_copy_ubo = ctx.create_buffer(
@@ -2468,7 +2779,6 @@ fn create_frame_slot(
         BufferMem::HostReadback,
     )?;
 
-    let ds_gfx_pool = ctx.create_gfx_desc_pool(MAX_SLOT_GFX_SETS)?;
     let ds_deint = ctx.alloc_desc_set(ctx.cp_deint.ds_layout)?;
     let ds_fxaa = ctx.alloc_desc_set(ctx.cp_fxaa.ds_layout)?;
     let ds_efb_copy = ctx.alloc_desc_set(ctx.cp_efb_copy.ds_layout)?;
@@ -2476,21 +2786,14 @@ fn create_frame_slot(
     let slot = FrameSlot {
         cmd,
         fence,
-        vtx_buf,
-        idx_buf,
-        xf_buf,
-        ubo_buf,
         post_ubo,
         efb_copy_ubo,
         tex_staging,
         readback_buf,
-        ds_gfx_pool,
-        ds_gfx_cache: HashMap::with_capacity(64),
-        ds_gfx_allocs: 0,
-        ds_view_epoch: 0,
         ds_deint,
         ds_fxaa,
         ds_efb_copy,
+        attached_batch: None,
         deferred_destroy_images: Vec::new(),
         deferred_destroy_buffers: Vec::new(),
     };

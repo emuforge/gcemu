@@ -12,7 +12,7 @@
 use crate::cache::PipelineKey;
 use crate::spv::{SpvBuilder, enums, op};
 
-/// Raw object-space GPU vertex format uploaded into `set = 0, binding = 0` (`144` bytes).
+/// Raw object-space GPU vertex format uploaded into `set = 0, binding = 0` (`64` bytes).
 pub type GpuVertex = gc_gx::cp::RawGpuVertex;
 
 /// Number of 16-byte `uvec4` words in one `XfPool` draw header (`18 x 16 = 288` bytes).
@@ -461,26 +461,23 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let vec4_ty = b.ty_vec4();
     let uvec4_ty = b.ty_uvec4();
 
-    // 1. GpuVertex (RawGpuVertex) SSBO at set=0, binding=0 (144 bytes)
-    let arr4_vec4 = b.ty_array(vec4_ty, 4);
-    b.decorate(arr4_vec4, enums::DEC_ARRAY_STRIDE, &[16]);
+    // 1. GpuVertex (RawGpuVertex) SSBO at set=0, binding=0 (64 bytes, 1 cache line)
     let vtx_struct = b.ty_struct(&[
-        vec3_ty,   // 0: pos (0)
-        u32_ty,    // 1: mtx_a (12)
-        vec3_ty,   // 2: nrm0 (16)
-        u32_ty,    // 3: mtx_b (28)
-        vec3_ty,   // 4: nrm1 (32)
-        u32_ty,    // 5: color0 (44)
-        vec3_ty,   // 6: nrm2 (48)
-        u32_ty,    // 7: color1 (60)
-        arr4_vec4, // 8: uv_pairs[4] (64)
-        uvec4_ty,  // 9: xf_meta (128): [xf_hdr_offset, 0, 0, 0]
+        vec3_ty, // 0: pos (0)
+        u32_ty,  // 1: mtx_a (12)
+        vec3_ty, // 2: nrm0 (16)
+        u32_ty,  // 3: mtx_b (28)
+        u32_ty,  // 4: color0 (32)
+        u32_ty,  // 5: color1 (36)
+        u32_ty,  // 6: xf_hdr_off (40)
+        u32_ty,  // 7: ext_off (44)
+        vec4_ty, // 8: uv01 (48)
     ]);
-    for (m, off) in [0u32, 12, 16, 28, 32, 44, 48, 60, 64, 128].iter().enumerate() {
+    for (m, off) in [0u32, 12, 16, 28, 32, 36, 40, 44, 48].iter().enumerate() {
         b.member_decorate(vtx_struct, m as u32, enums::DEC_OFFSET, &[*off]);
     }
     let vtx_rt_arr = b.ty_runtime_array(vtx_struct);
-    b.decorate(vtx_rt_arr, enums::DEC_ARRAY_STRIDE, &[144]);
+    b.decorate(vtx_rt_arr, enums::DEC_ARRAY_STRIDE, &[64]);
     let vtx_ssbo_ty = b.ty_struct(&[vtx_rt_arr]);
     b.decorate(vtx_ssbo_ty, enums::DEC_BLOCK, &[]);
     b.member_decorate(vtx_ssbo_ty, 0, enums::DEC_OFFSET, &[0]);
@@ -530,7 +527,6 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let c6_i = b.const_i32(6);
     let c7_i = b.const_i32(7);
     let c8_i = b.const_i32(8);
-    let c9_i = b.const_i32(9);
 
     let c0_u = b.const_u32(0);
     let c1_u = b.const_u32(1);
@@ -560,7 +556,6 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let ptr_ssbo_vec3 = b.ty_ptr(enums::SC_STORAGE_BUFFER, vec3_ty);
     let ptr_ssbo_vec4 = b.ty_ptr(enums::SC_STORAGE_BUFFER, vec4_ty);
     let ptr_ssbo_u32 = b.ty_ptr(enums::SC_STORAGE_BUFFER, u32_ty);
-    let ptr_ssbo_uvec4 = b.ty_ptr(enums::SC_STORAGE_BUFFER, uvec4_ty);
     let ptr_out_vec4 = b.ty_ptr(enums::SC_OUTPUT, vec4_ty);
     let ptr_fn_vec3 = b.ty_ptr(enums::SC_FUNCTION, vec3_ty);
     let arr8_vec3_fn = b.ty_array(vec3_ty, 8);
@@ -568,6 +563,11 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let main_id = b.begin_main();
 
     // Local variables (emitted in function entry block)
+    let raw_n1_var = b.local_var(vec3_ty);
+    let raw_n2_var = b.local_var(vec3_ty);
+    let uv1_var = b.local_var(vec4_ty);
+    let uv2_var = b.local_var(vec4_ty);
+    let uv3_var = b.local_var(vec4_ty);
     let norm0_var = b.local_var(vec3_ty);
     let norm1_var = b.local_var(vec3_ty);
     let norm2_var = b.local_var(vec3_ty);
@@ -578,6 +578,11 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let tc_arr_var = b.local_var(arr8_vec3_fn);
     let tc_tmp_var = b.local_var(vec3_ty);
 
+    b.store(raw_n1_var, v3_zero);
+    b.store(raw_n2_var, v3_zero);
+    b.store(uv1_var, v4_zero);
+    b.store(uv2_var, v4_zero);
+    b.store(uv3_var, v4_zero);
     b.store(norm0_var, v3_zero);
     b.store(norm1_var, v3_zero);
     b.store(norm2_var, v3_zero);
@@ -586,7 +591,7 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
 
     let idx = b.load(i32_ty, vtx_idx_var);
 
-    // Load raw vertex attributes from binding 0
+    // Load compact 64-byte raw vertex attributes from binding 0
     let p_pos = b.access_chain(ptr_ssbo_vec3, vtx_ssbo, &[c0_i, idx, c0_i]);
     let raw_pos = b.load(vec3_ty, p_pos);
     let p_ma = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c1_i]);
@@ -595,25 +600,58 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let raw_n0 = b.load(vec3_ty, p_n0);
     let p_mb = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c3_i]);
     let mtx_b = b.load(u32_ty, p_mb);
-    let p_n1 = b.access_chain(ptr_ssbo_vec3, vtx_ssbo, &[c0_i, idx, c4_i]);
-    let raw_n1 = b.load(vec3_ty, p_n1);
-    let p_c0 = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c5_i]);
+    let p_c0 = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c4_i]);
     let raw_c0_u = b.load(u32_ty, p_c0);
-    let p_n2 = b.access_chain(ptr_ssbo_vec3, vtx_ssbo, &[c0_i, idx, c6_i]);
-    let raw_n2 = b.load(vec3_ty, p_n2);
-    let p_c1 = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c7_i]);
+    let p_c1 = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c5_i]);
     let raw_c1_u = b.load(u32_ty, p_c1);
+    let p_xfh = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c6_i]);
+    let xf_hdr = b.load(u32_ty, p_xfh);
+    let p_ext = b.access_chain(ptr_ssbo_u32, vtx_ssbo, &[c0_i, idx, c7_i]);
+    let ext_off = b.load(u32_ty, p_ext);
+    let p_uv01 = b.access_chain(ptr_ssbo_vec4, vtx_ssbo, &[c0_i, idx, c8_i]);
+    let uv01 = b.load(vec4_ty, p_uv01);
 
-    let mut uv_pairs = [0u32; 4];
-    for (p_i, slot) in uv_pairs.iter_mut().enumerate() {
-        let cp = b.const_i32(p_i as i32);
-        let p_uv = b.access_chain(ptr_ssbo_vec4, vtx_ssbo, &[c0_i, idx, c8_i, cp]);
-        *slot = b.load(vec4_ty, p_uv);
+    // Conditionally fetch extended vertex attributes (`nrm1`, `nrm2`, `uv2..7`) from XfPool
+    let has_ext = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[ext_off, c0_u]);
+    let l_ext = b.id();
+    let l_ext_end = b.id();
+    b.branch_if(has_ext, l_ext, l_ext_end, l_ext_end);
+    b.label(l_ext);
+    {
+        let ext_base = b.emit_res(op::I_SUB, u32_ty, &[ext_off, c1_u]);
+        let e0 = load_pool_vec4(&mut b, xf_pool, ext_base);
+        let e0x = b.extract(f32_ty, e0, 0);
+        let e0y = b.extract(f32_ty, e0, 1);
+        let e0z = b.extract(f32_ty, e0, 2);
+        let e0_v3 = b.construct(vec3_ty, &[e0x, e0y, e0z]);
+        b.store(raw_n1_var, e0_v3);
+
+        let ext_1 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c1_u]);
+        let e1 = load_pool_vec4(&mut b, xf_pool, ext_1);
+        let e1x = b.extract(f32_ty, e1, 0);
+        let e1y = b.extract(f32_ty, e1, 1);
+        let e1z = b.extract(f32_ty, e1, 2);
+        let e1_v3 = b.construct(vec3_ty, &[e1x, e1y, e1z]);
+        b.store(raw_n2_var, e1_v3);
+
+        let ext_2 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c2_u]);
+        let e2 = load_pool_vec4(&mut b, xf_pool, ext_2);
+        b.store(uv1_var, e2);
+
+        let ext_3 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c3_u]);
+        let e3 = load_pool_vec4(&mut b, xf_pool, ext_3);
+        b.store(uv2_var, e3);
+
+        let ext_4 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c4_u]);
+        let e4 = load_pool_vec4(&mut b, xf_pool, ext_4);
+        b.store(uv3_var, e4);
+        b.emit(op::BRANCH, &[l_ext_end]);
     }
-
-    let p_xfm = b.access_chain(ptr_ssbo_uvec4, vtx_ssbo, &[c0_i, idx, c9_i]);
-    let vtx_xfm = b.load(uvec4_ty, p_xfm);
-    let xf_hdr = b.extract(u32_ty, vtx_xfm, 0);
+    b.label(l_ext_end);
+    let raw_n1 = b.load(vec3_ty, raw_n1_var);
+    let raw_n2 = b.load(vec3_ty, raw_n2_var);
+    let uv_pairs =
+        [uv01, b.load(vec4_ty, uv1_var), b.load(vec4_ty, uv2_var), b.load(vec4_ty, uv3_var)];
 
     // Load XfPool sub-block offsets (hdr + 0) & XF metadata (hdr + 3)
     let ptrs = load_pool_uvec4(&mut b, xf_pool, xf_hdr);

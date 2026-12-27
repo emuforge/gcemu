@@ -55,8 +55,12 @@ pub struct DeviceInfo {
 pub enum BufferMem {
     /// GPU device-local memory.
     DeviceLocal,
-    /// Host-visible coherent upload staging memory.
+    /// Host-visible coherent upload staging memory (prefers BAR/device-local).
     HostUpload,
+    /// Host-visible coherent cached streaming memory for direct zero-copy CPU
+    /// vertex/index/XF/UBO writes (full L1/L2/L3 cache speed on both writes and
+    /// occasional CPU reads such as `PE_BBOX` / `Points` / `Lines`).
+    HostCachedUpload,
     /// Host-visible coherent (prefer cached) readback memory.
     HostReadback,
 }
@@ -104,6 +108,58 @@ impl Buffer {
         unsafe {
             std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr().add(byte_offset), src.len());
         }
+    }
+
+    /// Returns a readable typed slice into the first `len` elements of a
+    /// persistently mapped host buffer (or `&[]` if unmapped/unaligned/out-of-bounds).
+    #[must_use]
+    pub fn as_slice_typed<T: Copy>(&self, len: usize) -> &[T] {
+        let Some(ptr) = self.mapped else {
+            return &[];
+        };
+        let elem_sz = std::mem::size_of::<T>();
+        if elem_sz == 0 || len == 0 {
+            return &[];
+        }
+        let Some(byte_len) = len.checked_mul(elem_sz) else {
+            return &[];
+        };
+        if (byte_len as u64) > self.size {
+            return &[];
+        }
+        let typed = ptr.as_ptr().cast::<T>();
+        if !typed.is_aligned() {
+            return &[];
+        }
+        // SAFETY: `ptr` is persistently mapped for `self.size >= byte_len` bytes,
+        // `typed` is verified aligned for `T`, `T: Copy`, and `&self` prevents aliasing writes.
+        unsafe { std::slice::from_raw_parts(typed, len) }
+    }
+
+    /// Returns a mutable typed slice into the first `len` elements of a
+    /// persistently mapped host buffer (or `&mut []` if unmapped/unaligned/out-of-bounds).
+    #[must_use]
+    pub fn as_mut_slice_typed<T: Copy>(&mut self, len: usize) -> &mut [T] {
+        let Some(ptr) = self.mapped else {
+            return &mut [];
+        };
+        let elem_sz = std::mem::size_of::<T>();
+        if elem_sz == 0 || len == 0 {
+            return &mut [];
+        }
+        let Some(byte_len) = len.checked_mul(elem_sz) else {
+            return &mut [];
+        };
+        if (byte_len as u64) > self.size {
+            return &mut [];
+        }
+        let typed = ptr.as_ptr().cast::<T>();
+        if !typed.is_aligned() {
+            return &mut [];
+        }
+        // SAFETY: `ptr` is persistently mapped for `self.size >= byte_len` bytes,
+        // `typed` is verified aligned for `T`, `T: Copy`, and `&mut self` guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(typed, len) }
     }
 
     /// Copies a `#[repr(C)]` slice into a persistently mapped host buffer at `byte_offset`.
@@ -653,7 +709,7 @@ impl VkContext {
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
             ),
-            BufferMem::HostReadback => (
+            BufferMem::HostCachedUpload | BufferMem::HostReadback => (
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
                 vk::MemoryPropertyFlags::HOST_CACHED,
             ),
@@ -691,7 +747,10 @@ impl VkContext {
         unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
             .map_err(|e| format!("vkBindBufferMemory failed: {e}"))?;
 
-        let mapped = if matches!(mem, BufferMem::HostUpload | BufferMem::HostReadback) {
+        let mapped = if matches!(
+            mem,
+            BufferMem::HostUpload | BufferMem::HostCachedUpload | BufferMem::HostReadback
+        ) {
             // SAFETY: `memory` is host-visible and mapped exclusively for `size` bytes.
             let raw =
                 unsafe { self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }

@@ -3,11 +3,95 @@
 //! EFB-to-Texture tracking, and disk-persisted `VkPipelineCache` helpers.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
 use gc_gx::bp::{BpState, PixelFormat, reg};
 use gc_gx::events::Primitive;
 use gc_gx::texture::{TextureFormat, TlutFormat, decode_texel_rgba8_tmem, decode_texture};
+
+/// Fast zero-dependency non-cryptographic 64-bit `FxHasher` for internal
+/// Vulkan pipeline, descriptor-set, and texture lookup tables (eliminating
+/// per-draw SipHash overhead on hot render loops).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517C_C1B7_2722_0A95;
+
+    #[inline(always)]
+    fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.mix(u64::from_ne_bytes(c));
+        }
+        let (chunks4, rem4) = rem.as_chunks::<4>();
+        for &c in chunks4 {
+            self.mix(u64::from(u32::from_ne_bytes(c)));
+        }
+        for &b in rem4 {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline(always)]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+/// Zero-size [`BuildHasher`] producing [`FxHasher`] instances.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FxBuildHasher;
+
+impl BuildHasher for FxBuildHasher {
+    type Hasher = FxHasher;
+
+    #[inline(always)]
+    fn build_hasher(&self) -> FxHasher {
+        FxHasher { hash: 0 }
+    }
+}
+
+/// Fast internal hash map using [`FxBuildHasher`].
+pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+
+/// Fast internal hash set using [`FxBuildHasher`].
+pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
 /// Canonical key identifying a specialized Vulkan graphics pipeline for Flipper GX.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -180,7 +264,7 @@ impl PipelineKey {
 
 /// Lookup key for a decoded GameCube block-tiled texture in MEM1/TMEM or a
 /// GPU-resident EFB-to-Texture copy.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextureKey {
     /// Physical MEM1 byte address (or TMEM even bank offset when manually managed).
     pub addr: u32,
@@ -238,17 +322,36 @@ pub enum ResolvedTexture<'a> {
     GpuEfb(TextureKey),
 }
 
+/// Per-unit O(1) register-signature cache avoiding HashMap lookups across
+/// consecutive draws binding the same texture unit within the same epoch.
+#[derive(Clone, Copy, Debug, Default)]
+struct UnitFastCache {
+    valid: bool,
+    image0: u32,
+    image1: u32,
+    image2: u32,
+    image3: u32,
+    tlut: u32,
+    epoch: u64,
+    pal_epoch: u64,
+    efb_gen: u64,
+    is_paletted: bool,
+    key: TextureKey,
+}
+
 /// Content-hashed Flipper texture cache supporting all GC block-tiled formats,
 /// TMEM-preloaded split `RGBA8`, epoch-based zero-hash draw hits, and
 /// GPU-resident EFB-to-Texture tracking.
 #[derive(Clone, Debug)]
 pub struct TextureCache {
-    entries: HashMap<TextureKey, CachedTextureEntry>,
-    efb_copies: HashMap<u32, EfbTexRecord>,
-    gpu_sampled_efb_addrs: HashSet<u32>,
+    entries: FxHashMap<TextureKey, CachedTextureEntry>,
+    efb_copies: FxHashMap<u32, EfbTexRecord>,
+    gpu_sampled_efb_addrs: FxHashSet<u32>,
+    unit_fast: [UnitFastCache; 8],
     next_generation: u64,
     epoch: u64,
     paletted_epoch: u64,
+    efb_gen: u64,
     hits: u64,
     misses: u64,
 }
@@ -264,12 +367,14 @@ impl TextureCache {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            efb_copies: HashMap::new(),
-            gpu_sampled_efb_addrs: HashSet::new(),
+            entries: FxHashMap::default(),
+            efb_copies: FxHashMap::default(),
+            gpu_sampled_efb_addrs: FxHashSet::default(),
+            unit_fast: [UnitFastCache::default(); 8],
             next_generation: 0,
             epoch: 1,
             paletted_epoch: 1,
+            efb_gen: 1,
             hits: 0,
             misses: 0,
         }
@@ -326,6 +431,8 @@ impl TextureCache {
         self.entries.clear();
         self.efb_copies.clear();
         self.gpu_sampled_efb_addrs.clear();
+        self.unit_fast = [UnitFastCache::default(); 8];
+        self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
         self.bump_epoch();
         self.bump_paletted_epoch();
     }
@@ -333,6 +440,7 @@ impl TextureCache {
     /// Invalidates only paletted (`C4`/`C8`/`C14X2`) entries on `GXLoadTlut`,
     /// preserving all non-paletted (`CMPR`/`RGB565`/`RGB5A3`/`RGBA8`/`I*`/`IA*`) textures.
     pub fn invalidate_paletted(&mut self) {
+        self.unit_fast = [UnitFastCache::default(); 8];
         self.entries.retain(|k, _| {
             !matches!(
                 TextureFormat::from_raw(k.format_raw),
@@ -343,6 +451,7 @@ impl TextureCache {
 
     /// Invalidates only manually managed TMEM entries on `BPMEM_PRELOAD_MODE`.
     pub fn invalidate_tmem(&mut self) {
+        self.unit_fast = [UnitFastCache::default(); 8];
         self.entries.retain(|k, _| !k.manual_tmem);
     }
 
@@ -351,6 +460,8 @@ impl TextureCache {
         if len == 0 {
             return;
         }
+        self.unit_fast = [UnitFastCache::default(); 8];
+        self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
         let end_addr = start_addr.saturating_add(len);
         self.entries.retain(|k, entry| {
             if k.manual_tmem {
@@ -411,6 +522,60 @@ impl TextureCache {
         }
     }
 
+    /// Fast draw-time texture resolution returning `(key, optional_new_rgba)` with
+    /// an O(1) per-unit register-signature cache that skips `HashMap` probes across
+    /// repeated draws within the same epoch.
+    #[inline]
+    pub fn resolve_unit_for_draw(
+        &mut self,
+        bp: &BpState,
+        mem1: &[u8],
+        unit_idx: usize,
+    ) -> Option<(TextureKey, Option<Vec<u8>>)> {
+        let u_idx = unit_idx & 7;
+        let unit = &bp.tex_units[u_idx];
+        let fc = &self.unit_fast[u_idx];
+        if fc.valid
+            && fc.image0 == unit.image0
+            && fc.image1 == unit.image1
+            && fc.image2 == unit.image2
+            && fc.image3 == unit.image3
+            && fc.tlut == unit.tlut
+            && fc.epoch == self.epoch
+            && (!fc.is_paletted || fc.pal_epoch == self.paletted_epoch)
+            && fc.efb_gen == self.efb_gen
+        {
+            self.hits += 1;
+            return Some((fc.key, None));
+        }
+        let (key, new_rgba, cacheable) = match self.resolve_unit_or_efb(bp, mem1, u_idx)? {
+            ResolvedTexture::GpuEfb(key) => (key, None, false),
+            ResolvedTexture::Decoded(entry, updated) => {
+                (entry.key, if updated { Some(entry.rgba.clone()) } else { None }, true)
+            }
+        };
+        if cacheable {
+            let is_paletted = matches!(
+                TextureFormat::from_raw(key.format_raw),
+                Some(TextureFormat::C4 | TextureFormat::C8 | TextureFormat::C14X2)
+            );
+            self.unit_fast[u_idx] = UnitFastCache {
+                valid: true,
+                image0: unit.image0,
+                image1: unit.image1,
+                image2: unit.image2,
+                image3: unit.image3,
+                tlut: unit.tlut,
+                epoch: self.epoch,
+                pal_epoch: self.paletted_epoch,
+                efb_gen: self.efb_gen,
+                is_paletted,
+                key,
+            };
+        }
+        Some((key, new_rgba))
+    }
+
     /// Resolves texture unit `unit_idx` (`0..8`), checking GPU-resident EFB copies
     /// first, then using the O(1) epoch-validated cache fast path, and falling back
     /// to fast 64-bit word content-hash verification and decoding.
@@ -422,7 +587,7 @@ impl TextureCache {
     ) -> Option<ResolvedTexture<'_>> {
         let unit = &bp.tex_units[unit_idx & 7];
         let manual = unit.cache_manually_managed();
-        if !manual {
+        if !manual && !self.efb_copies.is_empty() {
             let addr = unit.image_base_addr();
             if let Some(&rec) = self.efb_copies.get(&addr) {
                 // Verify CPU/DMA did not overwrite MEM1 at `addr` since the EFB copy.
@@ -434,6 +599,7 @@ impl TextureCache {
                 }
                 self.efb_copies.remove(&addr);
                 self.gpu_sampled_efb_addrs.remove(&addr);
+                self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
             }
         }
         // O(1) zero-hash fast path when already validated in the current epoch.
@@ -455,10 +621,10 @@ impl TextureCache {
         };
         let is_paletted =
             matches!(fmt, TextureFormat::C4 | TextureFormat::C8 | TextureFormat::C14X2);
-        if let Some(existing) = self.entries.get(&key)
-            && existing.validated_epoch == self.epoch
-            && (!is_paletted || existing.validated_pal_epoch == self.paletted_epoch)
-        {
+        if self.entries.get(&key).is_some_and(|existing| {
+            existing.validated_epoch == self.epoch
+                && (!is_paletted || existing.validated_pal_epoch == self.paletted_epoch)
+        }) {
             self.hits += 1;
             return Some(ResolvedTexture::Decoded(self.entries.get(&key)?, false));
         }
@@ -550,52 +716,85 @@ impl TextureCache {
             hash = fast_hash64_extend(hash, &tlut_slice[..t_end]);
         }
 
-        if let Some(existing) = self.entries.get_mut(&key)
-            && existing.content_hash == hash
-        {
-            existing.validated_epoch = self.epoch;
-            existing.validated_pal_epoch = self.paletted_epoch;
-            self.hits += 1;
-            return Some((self.entries.get(&key)?, false));
-        }
-
-        self.misses += 1;
-        self.next_generation += 1;
-        let generation = self.next_generation;
-        let mut rgba = vec![0u8; width * height * 4];
-        if is_split_rgba8 {
-            for y in 0..height {
-                for x in 0..width {
-                    let px = decode_texel_rgba8_tmem(src_slice, src_gb_slice, x, y, width);
-                    let off = (y * width + x) * 4;
-                    rgba[off..off + 4].copy_from_slice(&px);
+        match self.entries.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let existing = occ.get_mut();
+                if existing.content_hash == hash {
+                    existing.validated_epoch = self.epoch;
+                    existing.validated_pal_epoch = self.paletted_epoch;
+                    self.hits += 1;
+                    return Some((occ.into_mut(), false));
                 }
+                self.misses += 1;
+                self.next_generation += 1;
+                let generation = self.next_generation;
+                let mut rgba = vec![0u8; width * height * 4];
+                if is_split_rgba8 {
+                    for y in 0..height {
+                        for x in 0..width {
+                            let px = decode_texel_rgba8_tmem(src_slice, src_gb_slice, x, y, width);
+                            let off = (y * width + x) * 4;
+                            rgba[off..off + 4].copy_from_slice(&px);
+                        }
+                    }
+                } else {
+                    decode_texture(
+                        &mut rgba,
+                        src_slice,
+                        width,
+                        height,
+                        fmt,
+                        tlut_slice,
+                        TlutFormat::from_raw(tlut_fmt_raw),
+                    );
+                }
+                *existing = CachedTextureEntry {
+                    key,
+                    content_hash: hash,
+                    byte_len: byte_len as u32,
+                    generation,
+                    validated_epoch: self.epoch,
+                    validated_pal_epoch: self.paletted_epoch,
+                    rgba,
+                };
+                Some((occ.into_mut(), true))
             }
-        } else {
-            decode_texture(
-                &mut rgba,
-                src_slice,
-                width,
-                height,
-                fmt,
-                tlut_slice,
-                TlutFormat::from_raw(tlut_fmt_raw),
-            );
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                self.misses += 1;
+                self.next_generation += 1;
+                let generation = self.next_generation;
+                let mut rgba = vec![0u8; width * height * 4];
+                if is_split_rgba8 {
+                    for y in 0..height {
+                        for x in 0..width {
+                            let px = decode_texel_rgba8_tmem(src_slice, src_gb_slice, x, y, width);
+                            let off = (y * width + x) * 4;
+                            rgba[off..off + 4].copy_from_slice(&px);
+                        }
+                    }
+                } else {
+                    decode_texture(
+                        &mut rgba,
+                        src_slice,
+                        width,
+                        height,
+                        fmt,
+                        tlut_slice,
+                        TlutFormat::from_raw(tlut_fmt_raw),
+                    );
+                }
+                let entry = vac.insert(CachedTextureEntry {
+                    key,
+                    content_hash: hash,
+                    byte_len: byte_len as u32,
+                    generation,
+                    validated_epoch: self.epoch,
+                    validated_pal_epoch: self.paletted_epoch,
+                    rgba,
+                });
+                Some((entry, true))
+            }
         }
-
-        self.entries.insert(
-            key,
-            CachedTextureEntry {
-                key,
-                content_hash: hash,
-                byte_len: byte_len as u32,
-                generation,
-                validated_epoch: self.epoch,
-                validated_pal_epoch: self.paletted_epoch,
-                rgba,
-            },
-        );
-        Some((self.entries.get(&key)?, true))
     }
 }
 

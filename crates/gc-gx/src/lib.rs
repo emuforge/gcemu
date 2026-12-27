@@ -1350,6 +1350,7 @@ mod tests {
             cpu_calls: usize,
             last_prim: Option<Primitive>,
             last_raw: Vec<cp::RawGpuVertex>,
+            last_ext: Vec<[u32; 4]>,
         }
         impl GxEventSink for RawSpySink {
             fn needs_cpu_xf_transform(&self) -> bool {
@@ -1389,7 +1390,16 @@ mod tests {
                 self.raw_calls += 1;
                 self.last_prim = Some(primitive);
                 self.last_raw.clear();
-                cp.decode_vertices_raw(vtx_bytes, num_verts, vat, 42, mem1, &mut self.last_raw);
+                self.last_ext.clear();
+                cp.decode_vertices_raw(
+                    vtx_bytes,
+                    num_verts,
+                    vat,
+                    42,
+                    mem1,
+                    &mut self.last_raw,
+                    &mut self.last_ext,
+                );
             }
         }
 
@@ -1433,14 +1443,20 @@ mod tests {
         fifo.extend_from_slice(&0x0000_2000u32.to_be_bytes());
         fifo.extend_from_slice(&(dl_len as u32).to_be_bytes());
 
-        let mut spy =
-            RawSpySink { raw_calls: 0, cpu_calls: 0, last_prim: None, last_raw: Vec::new() };
+        let mut spy = RawSpySink {
+            raw_calls: 0,
+            cpu_calls: 0,
+            last_prim: None,
+            last_raw: Vec::new(),
+            last_ext: Vec::new(),
+        };
         frontend.submit_fifo_to(&fifo, &mut mem1, &mut spy);
 
         assert_eq!(spy.cpu_calls, 0);
         assert_eq!(spy.raw_calls, 2);
         assert_eq!(spy.last_prim, Some(Primitive::Triangles));
         assert_eq!(spy.last_raw.len(), 3);
+        assert!(spy.last_ext.is_empty());
 
         // Compare RawGpuVertex output against InputVertex decoding.
         let mut ref_verts = Vec::new();
@@ -1450,8 +1466,101 @@ mod tests {
             assert_eq!(raw.nrm0, iv.normal[0]);
             assert_eq!(raw.color0, u32::from_le_bytes(iv.color[0]));
             assert_eq!(raw.mtx_a & 0x3F, u32::from(iv.pos_mtx));
-            assert_eq!([raw.uv_pairs[0][0], raw.uv_pairs[0][1]], iv.tex_coords[0]);
-            assert_eq!(raw.xf_meta[0], 42);
+            assert_eq!([raw.uv01[0], raw.uv01[1]], iv.tex_coords[0]);
+            assert_eq!(raw.xf_hdr_off, 42);
+            assert_eq!(raw.ext_off, 0);
         }
+    }
+
+    #[test]
+    fn raw_gpu_vertex_64b_index8_and_ext_pool_ntb_tex2() {
+        assert_eq!(std::mem::size_of::<cp::RawGpuVertex>(), 64);
+
+        let mut cp = CpState::default();
+        let mut mem1 = vec![0u8; 0x1000];
+        // Position array at 0x100, stride 12 (2 F32 XYZ positions)
+        cp.load_cp_reg(0xA0, 0x100);
+        cp.load_cp_reg(0xB0, 12);
+        let p0 = [1.5f32, -2.25, 3.0];
+        let p1 = [-4.0f32, 0.5, 8.75];
+        for (i, p) in [p0, p1].iter().enumerate() {
+            for (j, f) in p.iter().enumerate() {
+                let off = 0x100 + i * 12 + j * 4;
+                mem1[off..off + 4].copy_from_slice(&f.to_be_bytes());
+            }
+        }
+        // VCD: Pos Index8 (mode=2 at bits 9..10), VAT0: Pos XYZ F32
+        cp.load_cp_reg(0x50, 2 << 9);
+        cp.load_cp_reg(0x60, 0);
+        cp.load_cp_reg(0x70, 1 | (4 << 1));
+        assert!(!cp.vat_needs_ext(0));
+
+        let mut out = [cp::RawGpuVertex::default(); 2];
+        let mut ext = [[0u32; 4]; 16];
+        let mut ext_written = 0usize;
+        let n = cp.decode_vertices_raw_slice(
+            &[0, 1],
+            2,
+            0,
+            7,
+            &mem1,
+            &mut out,
+            &mut ext,
+            100,
+            &mut ext_written,
+        );
+        assert_eq!(n, 2);
+        assert_eq!(ext_written, 0);
+        assert_eq!(out[0].pos, p0);
+        assert_eq!(out[1].pos, p1);
+        assert_eq!(out[0].xf_hdr_off, 7);
+        assert_eq!(out[0].ext_off, 0);
+
+        // Now enable Direct NBT normal + Direct Tex2 ST F32 -> triggers ext_pool spill!
+        // VCD_LO: Pos Direct (1<<9) | Norm Direct (1<<11)
+        // VCD_HI: Tex2 Direct (1<<4)
+        // VAT0_A: Pos XYZ F32 | Norm NBT (1<<9) F32 (4<<10)
+        // VAT0_B: Tex2 ST (1<<9) F32 (4<<10)
+        cp.load_cp_reg(0x50, (1 << 9) | (1 << 11));
+        cp.load_cp_reg(0x60, 1 << 4);
+        cp.load_cp_reg(0x70, 1 | (4 << 1) | (1 << 9) | (4 << 10));
+        cp.load_cp_reg(0x80, (1 << 9) | (4 << 10));
+        assert!(cp.vat_needs_ext(0));
+
+        let mut stream = Vec::new();
+        for f in [
+            1.0f32, 2.0, 3.0, // pos
+            0.0, 0.0, 1.0, // nrm0
+            1.0, 0.0, 0.0, // nrm1 (tangent)
+            0.0, 1.0, 0.0, // nrm2 (binormal)
+            0.25, 0.75, // tex2 (s2, t2)
+        ] {
+            stream.extend_from_slice(&f.to_be_bytes());
+        }
+        let mut ext_out = [cp::RawGpuVertex::default(); 1];
+        let mut ext_buf = [[0u32; 4]; 10];
+        let mut ext_w = 0usize;
+        let written = cp.decode_vertices_raw_slice(
+            &stream,
+            1,
+            0,
+            99,
+            &mem1,
+            &mut ext_out,
+            &mut ext_buf,
+            50,
+            &mut ext_w,
+        );
+        assert_eq!(written, 1);
+        assert_eq!(ext_w, 5);
+        assert_eq!(ext_out[0].pos, [1.0, 2.0, 3.0]);
+        assert_eq!(ext_out[0].nrm0, [0.0, 0.0, 1.0]);
+        assert_eq!(ext_out[0].ext_off, 51); // 50 + 0 + 1
+        assert_eq!(ext_buf[0], [1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0]);
+        assert_eq!(ext_buf[1], [0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(), 0]);
+        assert_eq!(
+            ext_buf[2],
+            [0.25f32.to_bits(), 0.75f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()]
+        );
     }
 }

@@ -115,9 +115,11 @@ synchronization events to any `impl GxEventSink`:
   `XfState::transform_vertex` and delivering transformed vertices via `on_draw`. Hardware backends
   such as `gc-gx-vk` override it to `false` so `GxFrontend` skips CPU XF transformation and
   `InputVertex` staging completely, executing `CALL_DL` display lists zero-copy directly from MEM1
-  and forwarding raw vertex slices to `on_draw_raw`, where `CpState::decode_vertices_raw` decodes
-  directly into GPU-ready 144-byte `RawGpuVertex` records via precomputed fixed-offset specialized
-  decoders in a single pass.
+  and forwarding raw vertex slices to `on_draw_raw`, where `CpState::decode_vertices_raw_slice`
+  decodes directly into pre-allocated slices of compact 64-byte (1-cache-line) `RawGpuVertex`
+  records via precomputed fixed-offset specialized decoders (`Index16` and `Index8` positions,
+  spilling optional `NBT` tangent/binormal and `tex2..7` attributes into an external `uvec4` pool
+  only when `vat_needs_ext` is true) in a single zero-allocation pass.
 - `GxEventSink::needs_cpu_efb_clear` defaults to `false` so hardware backends skip redundant
   CPU-side `640x528` EFB clears while `SoftwareRenderer` overrides it to `true`.
 - `BpState` and `XfState` maintain non-serialized monotonic generation counters (`generation`,

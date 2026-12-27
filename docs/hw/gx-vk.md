@@ -16,11 +16,13 @@ self-contained SPIR-V 1.3 (`0x0001_0300`, Vulkan 1.1 baseline) binary module bui
 structural validator. `shaders.rs` generates six shader families, all verified against Khronos
 `spirv-val --target-env vulkan1.1`:
 
-1. **Flipper GPU-XF Vertex Shader (`build_uber_vertex_spirv`):** Reads compact 144-byte
-   `RawGpuVertex` records (`set = 0, binding = 0`) decoded directly from the GP FIFO by
-   `CpState::decode_vertices_raw` (bypassing CPU `XfState::transform_vertex` and `InputVertex`
-   staging completely) and a unified NaN-proof `uvec4[]` `XfPool` SSBO (`set = 0, binding = 3`)
-   addressed per-vertex via `xf_meta[0]`. Executes the full Flipper Transform Unit on the GPU:
+1. **Flipper GPU-XF Vertex Shader (`build_uber_vertex_spirv`):** Reads compact 64-byte
+   (1-cache-line) `RawGpuVertex` records (`set = 0, binding = 0`) decoded directly from the GP FIFO
+   into persistently mapped Vulkan memory by `CpState::decode_vertices_raw_slice` (bypassing CPU
+   `XfState::transform_vertex`, `InputVertex` staging, and worker-thread vertex `memcpy`
+   completely) and a unified NaN-proof `uvec4[]` `XfPool` SSBO (`set = 0, binding = 3`) addressed
+   per-vertex via `xf_hdr_off` (plus optional conditional fetch via `ext_off` when `NBT` normals
+   or `tex2..7` are present). Executes the full Flipper Transform Unit on the GPU:
    modelview matrix skinning (`PosMatIdx`), perspective/orthographic projection into Vulkan NDC
    (`0 <= z <= w`, inverted Y when `viewport.ht < 0`), line and point-sprite quad corner expansion,
    conditional normal and NTB transformation, 2-channel 8-light Flipper hardware lighting (all
@@ -71,17 +73,21 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   `CullMode::NONE` for `Points`, `Lines`, and `LineStrip`.
 - **Dedicated `MTGS` Render Thread (`worker.rs`):** All Vulkan handles live exclusively on the
   `"gc-gx-vk"` OS thread (with specialized pipeline compilation offloaded to `"gc-gx-vk-pipe"`).
-  Recycled `GxFrameBatch` buffers carry flat vertex/index/draw arrays, batched texture uploads
-  (copied via per-slot persistently mapped `8 MiB` `tex_staging` rings directly on the active
-  command buffer with in-place `Image2D` reuse and 2-slot deferred destruction, zero
-  `vkDeviceWaitIdle` or per-texture fence waits), epoch-persistent per-slot descriptor sets (zero
-  per-frame descriptor pool resets or allocations in steady state), and inline GPU EFB-to-Texture ops.
+  Four recycled direct-mapped `GxFrameBatch` slabs (`BufferMem::HostCachedUpload`, `2` in-flight
+  `FrameSlot`s + `1` active CPU slab + `1` ready recycled slab) let the emulation thread write
+  64-byte vertices, indices, `XfPool` headers, and deduplicated `TevUniforms` (`MappedUboBuf`)
+  straight into host-visible coherent Vulkan buffers with zero worker-thread `memcpy` and zero
+  steady-state heap allocations. Batched texture uploads copy via per-slot persistently mapped
+  `8 MiB` `tex_staging` rings with in-place `Image2D` reuse and 2-slot deferred destruction (zero
+  `vkDeviceWaitIdle` or per-texture fence waits). Internal pipeline, texture, and per-slab
+  descriptor tables use a fast zero-dependency `FxHasher` plus 1-entry inline last-bound caches
+  and epoch-persistent per-slab descriptor pools (`MAX_SLOT_GFX_SETS = 2 * MAX_SLOT_DRAWS`).
 - **Incremental `XfPool` Arena and Cross-XF Draw Coalescing (`lib.rs`, `worker.rs`):**
   `XfUniformCache` tracks dirty XF sub-blocks (`pos_matrices`, `normal_matrices`, `post_matrices`,
   `lights`) via `XfState` generation counters, lazily skipping unused normal/post/light sub-blocks
-  when disabled, and appends only changed active sub-blocks plus an 18-word header into a per-frame
-  `uvec4[]` `XfPool` SSBO (`binding = 3`). Because each `RawGpuVertex` carries its own
-  `xf_hdr_offset` in `xf_meta[0]`, `LastDrawState` compares only O(1) BP/viewport/texture/topology
+  when disabled, and appends only changed active sub-blocks plus an 18-word header directly into
+  the slab's mapped `uvec4[]` `XfPool` SSBO (`binding = 3`). Because each `RawGpuVertex` carries
+  its own `xf_hdr_off`, `LastDrawState` compares only O(1) BP/viewport/texture/topology
   generations, merging consecutive display-list draws even across XF matrix, light, and material
   register changes into single `vkCmdDrawIndexed` calls without rebuilding `TevUniforms` or
   querying `TextureCache`.
@@ -119,9 +125,10 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   limits.
 - **Flipper Texture Cache (`cache.rs`):** Decodes all GameCube block-tiled formats (including
   split even-AR / odd-GB TMEM-preloaded `RGBA8`), tracks GPU-resident EFB-to-Texture entries with
-  MEM1 sentinel verification, uses fast 64-bit word hashing with O(1) epoch-validated draw-call
-  hits (`bump_epoch` on `GXInvalidateTexAll` / `GXLoadTlut` / frame end), and supports selective
-  paletted, TMEM, and MEM1 dirty-range invalidation.
+  MEM1 sentinel verification, uses fast `FxHashMap` tables, an 8-slot per-unit register-signature
+  fast cache (`resolve_unit_for_draw`), and fast 64-bit word hashing with O(1) epoch-validated
+  draw-call hits (skipping redundant frame-end `bump_epoch` when `GXInvalidateTexAll` already ran
+  in the frame), plus selective paletted, TMEM, and MEM1 dirty-range invalidation.
 - **MoltenVK Portability & Zero-Copy Sharing (`share.rs`):** Searches macOS/iOS MoltenVK bundle
   and Homebrew paths, enables `VK_KHR_portability_enumeration` + `VK_KHR_portability_subset`,
   exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` and Linux DMA-BUF

@@ -29,7 +29,7 @@ use gc_gx::xf::XfState;
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
 
-use crate::cache::{PipelineKey, ResolvedTexture, TextureCache};
+use crate::cache::{PipelineKey, TextureCache};
 use crate::shaders::{GpuVertex, TevUniforms, XF_HDR_WORDS};
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
@@ -38,7 +38,7 @@ pub use crate::worker::WorkerInitInfo;
 use crate::worker::{
     BoundTexSlot, EfbClearCmd, GpuDrawCall, GpuEfbCopyTexCmd, GxBatchOp, GxCmd, GxFrameBatch,
     MAX_SLOT_DRAWS, MAX_SLOT_EFB_COPIES, MAX_SLOT_INDICES, MAX_SLOT_VERTICES,
-    MAX_SLOT_XF_POOL_WORDS, TextureUpload, pack_sampler_idx, spawn_worker,
+    MAX_SLOT_XF_POOL_WORDS, MappedBuf, TextureUpload, pack_sampler_idx, spawn_worker,
 };
 
 /// O(1) generation-counter snapshot of the most recent draw call so consecutive
@@ -136,10 +136,25 @@ impl XfUniformCache {
     }
 
     /// Ensures the current `xf` + `bp` texgen state is present in `xf_pool`,
-    /// lazily skipping unused normal/post/light sub-blocks and returning the
-    /// `uvec4` word offset of its 18-word header with zero copies when unchanged.
+    /// lazily skipping unused normal/post/light sub-blocks and writing directly
+    /// into the persistently mapped `xf_pool` buffer with zero copies when unchanged.
     #[inline]
-    fn sync_and_push(&mut self, xf: &XfState, bp: &BpState, xf_pool: &mut Vec<[u32; 4]>) -> u32 {
+    fn sync_and_push(
+        &mut self,
+        xf: &XfState,
+        bp: &BpState,
+        xf_pool: &mut MappedBuf<[u32; 4]>,
+    ) -> u32 {
+        if self.batch_valid
+            && self.pos_mtx_gen == xf.pos_mtx_gen
+            && self.norm_mtx_gen == xf.norm_mtx_gen
+            && self.post_mtx_gen == xf.post_mtx_gen
+            && self.lights_gen == xf.lights_gen
+            && self.regs_gen == xf.regs_gen
+            && self.bp_tc_gen == bp.tex_coord_gen
+        {
+            return self.last_hdr_off;
+        }
         let fresh = !self.batch_valid;
         let need_norm = xf.need_norm0() || xf.need_ntb();
         let post_skip = xf.post_skip_mask();
@@ -157,143 +172,152 @@ impl XfUniformCache {
             return self.last_hdr_off;
         }
 
+        let base_len = xf_pool.len();
+        let spare = xf_pool.spare_slice_mut();
+        let mut cursor = 0usize;
+
         if pos_dirty {
             self.pos_mtx_gen = xf.pos_mtx_gen;
-            self.pos_off = xf_pool.len() as u32;
+            self.pos_off = (base_len + cursor) as u32;
             self.pos_valid = true;
             let (rows, _) = xf.pos_matrices.as_chunks::<4>();
-            xf_pool.extend(rows.iter().map(|&r| f4_to_u4(r)));
+            if cursor + rows.len() <= spare.len() {
+                for (dst, &r) in spare[cursor..cursor + rows.len()].iter_mut().zip(rows.iter()) {
+                    *dst = f4_to_u4(r);
+                }
+                cursor += rows.len();
+            }
         }
         if norm_dirty {
             self.norm_mtx_gen = xf.norm_mtx_gen;
-            self.norm_off = xf_pool.len() as u32;
+            self.norm_off = (base_len + cursor) as u32;
             self.norm_valid = true;
             let (rows, _) = xf.normal_matrices.as_chunks::<3>();
-            xf_pool.extend(rows.iter().map(|&r| f4_to_u4([r[0], r[1], r[2], 0.0])));
+            if cursor + rows.len() <= spare.len() {
+                for (dst, &r) in spare[cursor..cursor + rows.len()].iter_mut().zip(rows.iter()) {
+                    *dst = f4_to_u4([r[0], r[1], r[2], 0.0]);
+                }
+                cursor += rows.len();
+            }
         }
         if post_dirty {
             self.post_mtx_gen = xf.post_mtx_gen;
-            self.post_off = xf_pool.len() as u32;
+            self.post_off = (base_len + cursor) as u32;
             self.post_valid = true;
             let (rows, _) = xf.post_matrices.as_chunks::<4>();
-            xf_pool.extend(rows.iter().map(|&r| f4_to_u4(r)));
+            if cursor + rows.len() <= spare.len() {
+                for (dst, &r) in spare[cursor..cursor + rows.len()].iter_mut().zip(rows.iter()) {
+                    *dst = f4_to_u4(r);
+                }
+                cursor += rows.len();
+            }
         }
         if lights_dirty {
             self.lights_gen = xf.lights_gen;
-            self.lights_off = xf_pool.len() as u32;
+            self.lights_off = (base_len + cursor) as u32;
             self.lights_valid = true;
-            xf_pool.reserve(40);
-            for l in &xf.lights {
-                xf_pool.push(f4_to_u4([
-                    f32::from(l.color[0]),
-                    f32::from(l.color[1]),
-                    f32::from(l.color[2]),
-                    f32::from(l.color[3]),
-                ]));
-                xf_pool.push(f4_to_u4([l.cos_att[0], l.cos_att[1], l.cos_att[2], 0.0]));
-                xf_pool.push(f4_to_u4([l.dist_att[0], l.dist_att[1], l.dist_att[2], 0.0]));
-                xf_pool.push(f4_to_u4([l.pos[0], l.pos[1], l.pos[2], 0.0]));
-                xf_pool.push(f4_to_u4([l.dir[0], l.dir[1], l.dir[2], 0.0]));
+            if cursor + 40 <= spare.len() {
+                for l in &xf.lights {
+                    spare[cursor] = f4_to_u4([
+                        f32::from(l.color[0]),
+                        f32::from(l.color[1]),
+                        f32::from(l.color[2]),
+                        f32::from(l.color[3]),
+                    ]);
+                    spare[cursor + 1] = f4_to_u4([l.cos_att[0], l.cos_att[1], l.cos_att[2], 0.0]);
+                    spare[cursor + 2] =
+                        f4_to_u4([l.dist_att[0], l.dist_att[1], l.dist_att[2], 0.0]);
+                    spare[cursor + 3] = f4_to_u4([l.pos[0], l.pos[1], l.pos[2], 0.0]);
+                    spare[cursor + 4] = f4_to_u4([l.dir[0], l.dir[1], l.dir[2], 0.0]);
+                    cursor += 5;
+                }
             }
         }
         self.regs_gen = xf.regs_gen;
         self.bp_tc_gen = bp.tex_coord_gen;
 
-        let hdr_off = xf_pool.len() as u32;
-        xf_pool.reserve(XF_HDR_WORDS);
-
-        // 0: sub-block offsets (unneeded sub-blocks point safely to `pos_off` = 0)
-        xf_pool.push([
-            self.pos_off,
-            if self.norm_valid { self.norm_off } else { 0 },
-            if self.post_valid { self.post_off } else { 0 },
-            if self.lights_valid { self.lights_off } else { 0 },
-        ]);
-        // 1..2: projection + ortho + y_flip
-        let p = &xf.projection.raw;
-        xf_pool.push(f4_to_u4([p[0], p[1], p[2], p[3]]));
-        xf_pool.push(f4_to_u4([
-            p[4],
-            p[5],
-            if xf.projection.ortho { 1.0 } else { 0.0 },
-            if xf.viewport.ht < 0.0 { -1.0 } else { 1.0 },
-        ]));
-        // 3: meta
-        let flags = u32::from(xf.dual_tex_enabled)
-            | (u32::from(xf.need_norm0()) << 1)
-            | (u32::from(xf.need_ntb()) << 2)
-            | (u32::from(xf.post_skip_mask()) << 8);
-        xf_pool.push([
-            (xf.num_chan as usize).min(2) as u32,
-            (xf.num_tex_gen as usize).min(8) as u32,
-            flags,
-            0,
-        ]);
-        // 4..5: amb_color[0..2]
-        for amb in xf.amb_color {
-            let a = amb.to_be_bytes();
-            xf_pool.push(f4_to_u4([
-                f32::from(a[0]),
-                f32::from(a[1]),
-                f32::from(a[2]),
-                f32::from(a[3]),
-            ]));
+        let hdr_off = (base_len + cursor) as u32;
+        if cursor + XF_HDR_WORDS <= spare.len() {
+            let hdr = &mut spare[cursor..cursor + XF_HDR_WORDS];
+            // 0: sub-block offsets
+            hdr[0] = [
+                self.pos_off,
+                if self.norm_valid { self.norm_off } else { 0 },
+                if self.post_valid { self.post_off } else { 0 },
+                if self.lights_valid { self.lights_off } else { 0 },
+            ];
+            // 1..2: projection + ortho + y_flip
+            let p = &xf.projection.raw;
+            hdr[1] = f4_to_u4([p[0], p[1], p[2], p[3]]);
+            hdr[2] = f4_to_u4([
+                p[4],
+                p[5],
+                if xf.projection.ortho { 1.0 } else { 0.0 },
+                if xf.viewport.ht < 0.0 { -1.0 } else { 1.0 },
+            ]);
+            // 3: meta
+            let flags = u32::from(xf.dual_tex_enabled)
+                | (u32::from(xf.need_norm0()) << 1)
+                | (u32::from(xf.need_ntb()) << 2)
+                | (u32::from(xf.post_skip_mask()) << 8);
+            hdr[3] = [
+                (xf.num_chan as usize).min(2) as u32,
+                (xf.num_tex_gen as usize).min(8) as u32,
+                flags,
+                0,
+            ];
+            // 4..5: amb_color[0..2]
+            for (i, amb) in xf.amb_color.iter().enumerate() {
+                let a = amb.to_be_bytes();
+                hdr[4 + i] =
+                    f4_to_u4([f32::from(a[0]), f32::from(a[1]), f32::from(a[2]), f32::from(a[3])]);
+            }
+            // 6..7: mat_color[0..2]
+            for (i, mat) in xf.mat_color.iter().enumerate() {
+                let m = mat.to_be_bytes();
+                hdr[6 + i] =
+                    f4_to_u4([f32::from(m[0]), f32::from(m[1]), f32::from(m[2]), f32::from(m[3])]);
+            }
+            // 8: chan_ctrl
+            hdr[8] = [xf.color_chan[0], xf.color_chan[1], xf.alpha_chan[0], xf.alpha_chan[1]];
+            // 9..10: tex_mtx_info
+            hdr[9] =
+                [xf.tex_mtx_info[0], xf.tex_mtx_info[1], xf.tex_mtx_info[2], xf.tex_mtx_info[3]];
+            hdr[10] =
+                [xf.tex_mtx_info[4], xf.tex_mtx_info[5], xf.tex_mtx_info[6], xf.tex_mtx_info[7]];
+            // 11..12: post_mtx_info
+            hdr[11] = [
+                xf.post_mtx_info[0],
+                xf.post_mtx_info[1],
+                xf.post_mtx_info[2],
+                xf.post_mtx_info[3],
+            ];
+            hdr[12] = [
+                xf.post_mtx_info[4],
+                xf.post_mtx_info[5],
+                xf.post_mtx_info[6],
+                xf.post_mtx_info[7],
+            ];
+            // 13..16: tex_scales
+            for i in 0..4 {
+                let t0 = &bp.tex_coords[i * 2];
+                let t1 = &bp.tex_coords[i * 2 + 1];
+                hdr[13 + i] = f4_to_u4([
+                    ((t0.s & 0xFFFF) + 1) as f32,
+                    ((t0.t & 0xFFFF) + 1) as f32,
+                    ((t1.s & 0xFFFF) + 1) as f32,
+                    ((t1.t & 0xFFFF) + 1) as f32,
+                ]);
+            }
+            // 17: line_pt
+            let lp = bp.regs[reg::LINE_PT_WIDTH as usize];
+            let line_half_ndc = ((lp & 0xFF).max(6) as f32) / (12.0 * 320.0);
+            let pt_rx = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 320.0);
+            let pt_ry = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 240.0);
+            hdr[17] = f4_to_u4([line_half_ndc, pt_rx, pt_ry, 0.0]);
+            cursor += XF_HDR_WORDS;
         }
-        // 6..7: mat_color[0..2]
-        for mat in xf.mat_color {
-            let m = mat.to_be_bytes();
-            xf_pool.push(f4_to_u4([
-                f32::from(m[0]),
-                f32::from(m[1]),
-                f32::from(m[2]),
-                f32::from(m[3]),
-            ]));
-        }
-        // 8: chan_ctrl
-        xf_pool.push([xf.color_chan[0], xf.color_chan[1], xf.alpha_chan[0], xf.alpha_chan[1]]);
-        // 9..10: tex_mtx_info
-        xf_pool.push([
-            xf.tex_mtx_info[0],
-            xf.tex_mtx_info[1],
-            xf.tex_mtx_info[2],
-            xf.tex_mtx_info[3],
-        ]);
-        xf_pool.push([
-            xf.tex_mtx_info[4],
-            xf.tex_mtx_info[5],
-            xf.tex_mtx_info[6],
-            xf.tex_mtx_info[7],
-        ]);
-        // 11..12: post_mtx_info
-        xf_pool.push([
-            xf.post_mtx_info[0],
-            xf.post_mtx_info[1],
-            xf.post_mtx_info[2],
-            xf.post_mtx_info[3],
-        ]);
-        xf_pool.push([
-            xf.post_mtx_info[4],
-            xf.post_mtx_info[5],
-            xf.post_mtx_info[6],
-            xf.post_mtx_info[7],
-        ]);
-        // 13..16: tex_scales
-        for i in 0..4 {
-            let t0 = &bp.tex_coords[i * 2];
-            let t1 = &bp.tex_coords[i * 2 + 1];
-            xf_pool.push(f4_to_u4([
-                ((t0.s & 0xFFFF) + 1) as f32,
-                ((t0.t & 0xFFFF) + 1) as f32,
-                ((t1.s & 0xFFFF) + 1) as f32,
-                ((t1.t & 0xFFFF) + 1) as f32,
-            ]));
-        }
-        // 17: line_pt
-        let lp = bp.regs[reg::LINE_PT_WIDTH as usize];
-        let line_half_ndc = ((lp & 0xFF).max(6) as f32) / (12.0 * 320.0);
-        let pt_rx = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 320.0);
-        let pt_ry = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 240.0);
-        xf_pool.push(f4_to_u4([line_half_ndc, pt_rx, pt_ry, 0.0]));
+        xf_pool.advance_len(cursor);
 
         self.last_hdr_off = hdr_off;
         self.batch_valid = true;
@@ -314,9 +338,9 @@ pub struct VulkanGxBackend {
     pub info: WorkerInitInfo,
 
     cmd_tx: mpsc::SyncSender<GxCmd>,
-    recycle_rx: mpsc::Receiver<GxFrameBatch>,
+    recycle_rx: Option<mpsc::Receiver<GxFrameBatch>>,
     worker_handle: Option<JoinHandle<()>>,
-    active_batch: GxFrameBatch,
+    active_batch: Option<GxFrameBatch>,
     last_draw_state: LastDrawState,
     xf_cache: XfUniformCache,
     xfb_scratch: XfbScratch,
@@ -332,6 +356,7 @@ pub struct VulkanGxBackend {
     efb_gpu_depth_dirty: bool,
     force_efb_copy_to_ram: bool,
     has_presented_xfb: bool,
+    tex_invalidated_this_frame: bool,
 }
 
 impl std::fmt::Debug for VulkanGxBackend {
@@ -375,9 +400,9 @@ impl VulkanGxBackend {
             tex_cache: TextureCache::new(),
             info: spawned.info,
             cmd_tx: spawned.cmd_tx,
-            recycle_rx: spawned.recycle_rx,
+            recycle_rx: Some(spawned.recycle_rx),
             worker_handle: Some(spawned.handle),
-            active_batch: GxFrameBatch::new(),
+            active_batch: Some(spawned.initial_batch),
             last_draw_state: LastDrawState::default(),
             xf_cache: XfUniformCache::default(),
             xfb_scratch: XfbScratch::default(),
@@ -393,6 +418,7 @@ impl VulkanGxBackend {
             efb_gpu_depth_dirty: false,
             force_efb_copy_to_ram: false,
             has_presented_xfb: false,
+            tex_invalidated_this_frame: false,
         })
     }
 
@@ -444,13 +470,18 @@ impl VulkanGxBackend {
     /// Submits raw GX FIFO bytes with full MEM1 access for display lists, indexed
     /// vertices, textures, and EFB copies.
     pub fn submit_fifo_with_mem(&mut self, bytes: &[u8], mem1: &mut [u8]) {
+        let (Some(batch), Some(recycle_rx)) =
+            (self.active_batch.as_mut(), self.recycle_rx.as_ref())
+        else {
+            return;
+        };
         let mut collector = VkBatchCollector {
             tex_cache: &mut self.tex_cache,
-            batch: &mut self.active_batch,
+            batch,
             last_draw_state: &mut self.last_draw_state,
             xf_cache: &mut self.xf_cache,
             cmd_tx: &self.cmd_tx,
-            recycle_rx: &self.recycle_rx,
+            recycle_rx,
             xfb_scratch: &mut self.xfb_scratch,
             xfb_rgba_scratch: &mut self.xfb_rgba_scratch,
             last_rgba: &mut self.last_rgba,
@@ -466,6 +497,7 @@ impl VulkanGxBackend {
             efb_gpu_depth_dirty: &mut self.efb_gpu_depth_dirty,
             force_efb_copy_to_ram: self.force_efb_copy_to_ram,
             has_presented_xfb: &mut self.has_presented_xfb,
+            tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
         };
         self.frontend.submit_fifo_to(bytes, mem1, &mut collector);
     }
@@ -473,13 +505,18 @@ impl VulkanGxBackend {
     /// Drains the MEM1 GP FIFO ring buffer (`CPReadPointer` -> `CPWritePointer` /
     /// `CPBreakpoint`) into the Vulkan renderer.
     pub fn process_gp_fifo(&mut self, mem1: &mut [u8]) {
+        let (Some(batch), Some(recycle_rx)) =
+            (self.active_batch.as_mut(), self.recycle_rx.as_ref())
+        else {
+            return;
+        };
         let mut collector = VkBatchCollector {
             tex_cache: &mut self.tex_cache,
-            batch: &mut self.active_batch,
+            batch,
             last_draw_state: &mut self.last_draw_state,
             xf_cache: &mut self.xf_cache,
             cmd_tx: &self.cmd_tx,
-            recycle_rx: &self.recycle_rx,
+            recycle_rx,
             xfb_scratch: &mut self.xfb_scratch,
             xfb_rgba_scratch: &mut self.xfb_rgba_scratch,
             last_rgba: &mut self.last_rgba,
@@ -495,6 +532,7 @@ impl VulkanGxBackend {
             efb_gpu_depth_dirty: &mut self.efb_gpu_depth_dirty,
             force_efb_copy_to_ram: self.force_efb_copy_to_ram,
             has_presented_xfb: &mut self.has_presented_xfb,
+            tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
         };
         self.frontend.process_gp_fifo_to(mem1, &mut collector);
     }
@@ -530,7 +568,9 @@ impl VulkanGxBackend {
 
     /// Synchronizes the GPU EFB color or depth plane into `frontend.state.pe` on demand.
     fn sync_efb_plane_to_cpu(&mut self, is_depth: bool) {
-        let batch = self.take_active_batch();
+        let Some(batch) = self.take_active_batch() else {
+            return;
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         if self
             .cmd_tx
@@ -621,7 +661,9 @@ impl VulkanGxBackend {
         height: u16,
         released_ids: Vec<u32>,
     ) -> Result<Option<SharedPresent>, String> {
-        let batch = self.take_active_batch();
+        let batch = self
+            .take_active_batch()
+            .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel(1);
         self.odd_field = !self.odd_field;
         self.cmd_tx
@@ -651,7 +693,9 @@ impl VulkanGxBackend {
         height: u16,
         released_ids: Vec<u32>,
     ) -> Result<Option<DmabufFrame>, String> {
-        let batch = self.take_active_batch();
+        let batch = self
+            .take_active_batch()
+            .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel(1);
         self.odd_field = !self.odd_field;
         self.cmd_tx
@@ -673,17 +717,27 @@ impl VulkanGxBackend {
         Ok(res)
     }
 
-    fn take_active_batch(&mut self) -> GxFrameBatch {
+    fn take_active_batch(&mut self) -> Option<GxFrameBatch> {
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
-        let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
-        std::mem::replace(&mut self.active_batch, replacement)
+        let replacement = self.recycle_rx.as_ref()?.recv().ok()?;
+        let active = self.active_batch.as_mut()?;
+        Some(std::mem::replace(active, replacement))
     }
 }
 
 impl Drop for VulkanGxBackend {
     fn drop(&mut self) {
-        let _ = self.cmd_tx.send(GxCmd::Shutdown { cache_dir: self.cache_dir.clone() });
+        let mut returned_batches = Vec::with_capacity(4);
+        if let Some(active) = self.active_batch.take() {
+            returned_batches.push(active);
+        }
+        let recycle_rx = self.recycle_rx.take();
+        let _ = self.cmd_tx.send(GxCmd::Shutdown {
+            cache_dir: self.cache_dir.clone(),
+            returned_batches,
+            recycle_rx,
+        });
         if let Some(handle) = self.worker_handle.take() {
             let _ = handle.join();
         }
@@ -707,7 +761,9 @@ impl GxBackend for VulkanGxBackend {
         if width == 0 || height == 0 {
             return;
         }
-        let batch = self.take_active_batch();
+        let Some(batch) = self.take_active_batch() else {
+            return;
+        };
         let out_buf = std::mem::take(&mut self.last_rgba);
         let (tx, rx) = mpsc::sync_channel(1);
         self.odd_field = !self.odd_field;
@@ -756,7 +812,9 @@ impl GxBackend for VulkanGxBackend {
     fn reset(&mut self) {
         self.frontend.reset();
         self.tex_cache.invalidate_all();
-        self.active_batch.clear();
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.clear();
+        }
         self.last_draw_state.valid = false;
         self.xf_cache.reset_all();
         self.used_shared_present = false;
@@ -764,6 +822,7 @@ impl GxBackend for VulkanGxBackend {
         self.efb_gpu_color_dirty = false;
         self.efb_gpu_depth_dirty = false;
         self.has_presented_xfb = false;
+        self.tex_invalidated_this_frame = false;
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
             let _ = rx.recv();
@@ -799,6 +858,7 @@ struct VkBatchCollector<'a> {
     efb_gpu_depth_dirty: &'a mut bool,
     force_efb_copy_to_ram: bool,
     has_presented_xfb: &'a mut bool,
+    tex_invalidated_this_frame: &'a mut bool,
 }
 
 impl VkBatchCollector<'_> {
@@ -808,7 +868,10 @@ impl VkBatchCollector<'_> {
         }
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
-        let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
+        let Ok(replacement) = self.recycle_rx.recv() else {
+            self.batch.clear();
+            return;
+        };
         let flushed = std::mem::replace(self.batch, replacement);
         let _ = self.cmd_tx.send(GxCmd::SubmitBatch { batch: flushed });
     }
@@ -823,7 +886,7 @@ impl VkBatchCollector<'_> {
         if bound_textures[unit].is_some() {
             return;
         }
-        let Some(resolved) = self.tex_cache.resolve_unit_or_efb(bp, mem1, unit) else {
+        let Some((key, new_rgba)) = self.tex_cache.resolve_unit_for_draw(bp, mem1, unit) else {
             return;
         };
         let mode0 = bp.tex_units[unit].mode0;
@@ -832,18 +895,9 @@ impl VkBatchCollector<'_> {
         let mag_linear = ((mode0 >> 4) & 1) != 0;
         let min_linear = ((mode0 >> 7) & 1) != 0;
         let s_idx = pack_sampler_idx(wrap_s, wrap_t, mag_linear, min_linear);
-        match resolved {
-            ResolvedTexture::GpuEfb(key) => {
-                bound_textures[unit] = Some((key, s_idx));
-            }
-            ResolvedTexture::Decoded(entry, newly_updated) => {
-                bound_textures[unit] = Some((entry.key, s_idx));
-                if newly_updated {
-                    self.batch
-                        .texture_uploads
-                        .push(TextureUpload { key: entry.key, rgba: entry.rgba.clone() });
-                }
-            }
+        bound_textures[unit] = Some((key, s_idx));
+        if let Some(rgba) = new_rgba {
+            self.batch.texture_uploads.push(TextureUpload { key, rgba });
         }
     }
     fn finish_draw(
@@ -925,7 +979,7 @@ impl VkBatchCollector<'_> {
         );
 
         // Secondary coalescing check when an unrelated BP register changed without altering
-        // effective PipelineKey/TevUniforms/textures.
+        // effective PipelineKey/TevUniforms/textures (checked BEFORE writing UBO slot!).
         if let Some(&GxBatchOp::Draw(prev_idx)) = self.batch.ops.last() {
             let prev = &mut self.batch.draws[prev_idx];
             if prev.first_index.saturating_add(prev.index_count) == first_index
@@ -934,17 +988,20 @@ impl VkBatchCollector<'_> {
                 && prev.viewport == viewport
                 && prev.depth_range == depth_range
                 && prev.scissor == scissor
-                && prev.uniforms == uniforms
+                && self.batch.ubo_buf.len() > 0
+                && prev.ubo_idx == (self.batch.ubo_buf.len() - 1) as u32
+                && self.batch.ubo_buf.last() == Some(&uniforms)
             {
                 prev.index_count = prev.index_count.saturating_add(index_count);
                 return;
             }
         }
 
+        let ubo_idx = self.batch.ubo_buf.push_or_reuse(&uniforms);
         let draw_idx = self.batch.draws.len();
         self.batch.draws.push(GpuDrawCall {
             key,
-            uniforms,
+            ubo_idx,
             first_index,
             index_count,
             viewport,
@@ -984,8 +1041,11 @@ impl GxEventSink for VkBatchCollector<'_> {
             _ => num_verts,
         };
         let est_indices = num_verts.saturating_mul(6);
+        let est_ext_words = if cp.vat_needs_ext(vat) { num_verts.saturating_mul(5) } else { 0 };
         if self.batch.draws.len() >= MAX_SLOT_DRAWS
-            || self.batch.xf_pool.len().saturating_add(256) >= MAX_SLOT_XF_POOL_WORDS
+            || self.batch.ubo_buf.len() >= MAX_SLOT_DRAWS
+            || self.batch.xf_pool.len().saturating_add(256).saturating_add(est_ext_words)
+                >= MAX_SLOT_XF_POOL_WORDS
             || self.batch.vertices.len().saturating_add(est_verts) >= MAX_SLOT_VERTICES
             || self.batch.indices.len().saturating_add(est_indices) >= MAX_SLOT_INDICES
         {
@@ -1003,6 +1063,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             cp,
             mem1,
             &mut self.batch.vertices,
+            &mut self.batch.xf_pool,
             &mut self.batch.indices,
         );
         let index_count = (self.batch.indices.len() as u32) - first_index;
@@ -1012,8 +1073,9 @@ impl GxEventSink for VkBatchCollector<'_> {
             if pe.bbox_active {
                 update_vulkan_bbox(
                     primitive,
-                    &self.batch.vertices,
-                    &self.batch.indices[first_index as usize..(first_index + index_count) as usize],
+                    self.batch.vertices.as_slice(),
+                    &self.batch.indices.as_slice()
+                        [first_index as usize..(first_index + index_count) as usize],
                     xf,
                     bp,
                     pe,
@@ -1041,8 +1103,11 @@ impl GxEventSink for VkBatchCollector<'_> {
             _ => n,
         };
         let est_indices = n.saturating_mul(6);
+        let est_ext_words = n.saturating_mul(5);
         if self.batch.draws.len() >= MAX_SLOT_DRAWS
-            || self.batch.xf_pool.len().saturating_add(256) >= MAX_SLOT_XF_POOL_WORDS
+            || self.batch.ubo_buf.len() >= MAX_SLOT_DRAWS
+            || self.batch.xf_pool.len().saturating_add(256).saturating_add(est_ext_words)
+                >= MAX_SLOT_XF_POOL_WORDS
             || self.batch.vertices.len().saturating_add(est_verts) >= MAX_SLOT_VERTICES
             || self.batch.indices.len().saturating_add(est_indices) >= MAX_SLOT_INDICES
         {
@@ -1056,6 +1121,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             packet.vertices,
             xf_hdr_off,
             &mut self.batch.vertices,
+            &mut self.batch.xf_pool,
             &mut self.batch.indices,
         );
         let index_count = (self.batch.indices.len() as u32) - first_index;
@@ -1065,8 +1131,9 @@ impl GxEventSink for VkBatchCollector<'_> {
             if pe.bbox_active {
                 update_vulkan_bbox(
                     packet.primitive,
-                    &self.batch.vertices,
-                    &self.batch.indices[first_index as usize..(first_index + index_count) as usize],
+                    self.batch.vertices.as_slice(),
+                    &self.batch.indices.as_slice()
+                        [first_index as usize..(first_index + index_count) as usize],
                     xf,
                     bp,
                     pe,
@@ -1125,8 +1192,9 @@ impl GxEventSink for VkBatchCollector<'_> {
             if needs_ram_sync {
                 let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
                 self.xf_cache.invalidate_batch();
-                let replacement =
-                    self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
+                let Ok(replacement) = self.recycle_rx.recv() else {
+                    return;
+                };
                 let batch = std::mem::replace(self.batch, replacement);
                 let (tx, rx) = mpsc::sync_channel(1);
                 if self
@@ -1196,10 +1264,15 @@ impl GxEventSink for VkBatchCollector<'_> {
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
         let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
-        let replacement = self.recycle_rx.try_recv().unwrap_or_else(|_| GxFrameBatch::new());
+        let Ok(replacement) = self.recycle_rx.recv() else {
+            return;
+        };
         let batch = std::mem::replace(self.batch, replacement);
         *self.odd_field = !*self.odd_field;
-        self.tex_cache.bump_epoch();
+        if !*self.tex_invalidated_this_frame {
+            self.tex_cache.bump_epoch();
+        }
+        *self.tex_invalidated_this_frame = false;
 
         // Fast asynchronous GPU-only XFB path when zero-copy presentation is active OR
         // when running >1x / FXAA (where `gc-core` reads `readout_rgba()` at end of frame
@@ -1312,6 +1385,7 @@ impl GxEventSink for VkBatchCollector<'_> {
         // Bump epoch (O(1)) without evicting cached GPU textures: next bind verifies
         // fast 64-bit content hash and re-uploads ONLY if source bytes actually changed.
         self.tex_cache.bump_epoch();
+        *self.tex_invalidated_this_frame = true;
     }
 }
 
@@ -1595,16 +1669,19 @@ fn write_rgba_to_xfb_mem1(
         }
         let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
         let dst_row = &mut mem1[dst_off..dst_off + row_bytes];
-        let mut x = 0usize;
-        while x + 1 < w {
-            let o0 = x * 4;
-            let o1 = o0 + 4;
-            let r0 = i32::from(src_row[o0]);
-            let g0 = i32::from(src_row[o0 + 1]);
-            let b0 = i32::from(src_row[o0 + 2]);
-            let r1 = i32::from(src_row[o1]);
-            let g1 = i32::from(src_row[o1 + 1]);
-            let b1 = i32::from(src_row[o1 + 2]);
+        let pairs = w / 2;
+        for (src, dst) in src_row[..pairs * 8]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(dst_row[..pairs * 4].as_chunks_mut::<4>().0.iter_mut())
+        {
+            let r0 = i32::from(src[0]);
+            let g0 = i32::from(src[1]);
+            let b0 = i32::from(src[2]);
+            let r1 = i32::from(src[4]);
+            let g1 = i32::from(src[5]);
+            let b1 = i32::from(src[6]);
 
             let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16) as u8;
             let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16) as u8;
@@ -1614,12 +1691,10 @@ fn write_rgba_to_xfb_mem1(
             let u = (((-38 * rm - 74 * gm + 112 * bm + 256) >> 9) + 128).clamp(0, 255) as u8;
             let v = (((112 * rm - 94 * gm - 18 * bm + 256) >> 9) + 128).clamp(0, 255) as u8;
 
-            let d = x * 2;
-            dst_row[d] = y0;
-            dst_row[d + 1] = u;
-            dst_row[d + 2] = y1;
-            dst_row[d + 3] = v;
-            x += 2;
+            dst[0] = y0;
+            dst[1] = u;
+            dst[2] = y1;
+            dst[3] = v;
         }
         if (w & 1) != 0 {
             let o = (w - 1) * 4;
@@ -1634,7 +1709,11 @@ fn write_rgba_to_xfb_mem1(
 }
 
 #[inline]
-fn pack_input_vertex(v: &gc_gx::cp::InputVertex, xf_hdr_off: u32) -> RawGpuVertex {
+fn pack_input_vertex(
+    v: &gc_gx::cp::InputVertex,
+    xf_hdr_off: u32,
+    xf_pool: &mut MappedBuf<[u32; 4]>,
+) -> RawGpuVertex {
     let mtx_a = u32::from(v.pos_mtx & 0x3F)
         | (u32::from(v.tex_mtx[0] & 0x3F) << 6)
         | (u32::from(v.tex_mtx[1] & 0x3F) << 12)
@@ -1644,22 +1723,53 @@ fn pack_input_vertex(v: &gc_gx::cp::InputVertex, xf_hdr_off: u32) -> RawGpuVerte
         | (u32::from(v.tex_mtx[5] & 0x3F) << 6)
         | (u32::from(v.tex_mtx[6] & 0x3F) << 12)
         | (u32::from(v.tex_mtx[7] & 0x3F) << 18);
+    let has_ext = v.normal[1] != [0.0; 3]
+        || v.normal[2] != [0.0; 3]
+        || v.tex_coords[2..8].iter().any(|&t| t != [0.0; 2]);
+    let ext_off = if has_ext {
+        let base_word = xf_pool.len();
+        let spare = xf_pool.spare_slice_mut();
+        if spare.len() >= 5 {
+            spare[0] =
+                [v.normal[1][0].to_bits(), v.normal[1][1].to_bits(), v.normal[1][2].to_bits(), 0];
+            spare[1] =
+                [v.normal[2][0].to_bits(), v.normal[2][1].to_bits(), v.normal[2][2].to_bits(), 0];
+            spare[2] = f4_to_u4([
+                v.tex_coords[2][0],
+                v.tex_coords[2][1],
+                v.tex_coords[3][0],
+                v.tex_coords[3][1],
+            ]);
+            spare[3] = f4_to_u4([
+                v.tex_coords[4][0],
+                v.tex_coords[4][1],
+                v.tex_coords[5][0],
+                v.tex_coords[5][1],
+            ]);
+            spare[4] = f4_to_u4([
+                v.tex_coords[6][0],
+                v.tex_coords[6][1],
+                v.tex_coords[7][0],
+                v.tex_coords[7][1],
+            ]);
+            xf_pool.advance_len(5);
+            (base_word as u32) + 1
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     RawGpuVertex {
         pos: v.position,
         mtx_a,
         nrm0: v.normal[0],
         mtx_b,
-        nrm1: v.normal[1],
         color0: u32::from_le_bytes(v.color[0]),
-        nrm2: v.normal[2],
         color1: u32::from_le_bytes(v.color[1]),
-        uv_pairs: [
-            [v.tex_coords[0][0], v.tex_coords[0][1], v.tex_coords[1][0], v.tex_coords[1][1]],
-            [v.tex_coords[2][0], v.tex_coords[2][1], v.tex_coords[3][0], v.tex_coords[3][1]],
-            [v.tex_coords[4][0], v.tex_coords[4][1], v.tex_coords[5][0], v.tex_coords[5][1]],
-            [v.tex_coords[6][0], v.tex_coords[6][1], v.tex_coords[7][0], v.tex_coords[7][1]],
-        ],
-        xf_meta: [xf_hdr_off, 0, 0, 0],
+        xf_hdr_off,
+        ext_off,
+        uv01: [v.tex_coords[0][0], v.tex_coords[0][1], v.tex_coords[1][0], v.tex_coords[1][1]],
     }
 }
 
@@ -1668,49 +1778,62 @@ fn emit_indices_for_raw_range(
     prim: Primitive,
     base: u32,
     count: usize,
-    out_verts: &mut Vec<GpuVertex>,
-    out_indices: &mut Vec<u32>,
+    out_verts: &mut MappedBuf<GpuVertex>,
+    out_indices: &mut MappedBuf<u32>,
 ) {
     match prim {
         Primitive::Quads | Primitive::Quads2 => {
-            let valid = count & !3;
-            out_indices.reserve((valid / 4) * 6);
-            let mut i = 0u32;
-            while i + 3 < valid as u32 {
-                let b = base + i;
-                out_indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-                i += 4;
+            let quads = count / 4;
+            let spare = out_indices.spare_slice_mut();
+            let fit_quads = (spare.len() / 6).min(quads);
+            for (q, dst) in spare[..fit_quads * 6].as_chunks_mut::<6>().0.iter_mut().enumerate() {
+                let b = base + (q as u32) * 4;
+                *dst = [b, b + 1, b + 2, b, b + 2, b + 3];
             }
+            out_indices.advance_len(fit_quads * 6);
         }
         Primitive::Triangles => {
             let valid = (count / 3) * 3;
-            out_indices.extend(base..base + valid as u32);
+            let spare = out_indices.spare_slice_mut();
+            let n = valid.min(spare.len());
+            for (i, dst) in spare[..n].iter_mut().enumerate() {
+                *dst = base + i as u32;
+            }
+            out_indices.advance_len(n);
         }
         Primitive::TriangleStrip => {
             if count < 3 {
                 return;
             }
-            out_indices.reserve((count - 2) * 3);
-            let end = count as u32;
-            let mut i = 2u32;
-            while i + 1 < end {
-                let b = base + i;
-                out_indices.extend_from_slice(&[b - 2, b - 1, b, b, b - 1, b + 1]);
-                i += 2;
+            let tris = count - 2;
+            let spare = out_indices.spare_slice_mut();
+            let fit_tris = (spare.len() / 3).min(tris);
+            let pairs = fit_tris / 2;
+            for (p, dst) in spare[..pairs * 6].as_chunks_mut::<6>().0.iter_mut().enumerate() {
+                let b = base + 2 + (p as u32) * 2;
+                *dst = [b - 2, b - 1, b, b, b - 1, b + 1];
             }
-            if i < end {
-                let b = base + i;
-                out_indices.extend_from_slice(&[b - 2, b - 1, b]);
+            if (fit_tris & 1) != 0 {
+                let b = base + 2 + (pairs as u32) * 2;
+                let off = pairs * 6;
+                spare[off] = b - 2;
+                spare[off + 1] = b - 1;
+                spare[off + 2] = b;
             }
+            out_indices.advance_len(fit_tris * 3);
         }
         Primitive::TriangleFan => {
             if count < 3 {
                 return;
             }
-            out_indices.reserve((count - 2) * 3);
-            for i in 2..count as u32 {
-                out_indices.extend_from_slice(&[base, base + i - 1, base + i]);
+            let tris = count - 2;
+            let spare = out_indices.spare_slice_mut();
+            let fit_tris = (spare.len() / 3).min(tris);
+            for (t, dst) in spare[..fit_tris * 3].as_chunks_mut::<3>().0.iter_mut().enumerate() {
+                let i = (t as u32) + 2;
+                *dst = [base, base + i - 1, base + i];
             }
+            out_indices.advance_len(fit_tris * 3);
         }
         Primitive::Lines | Primitive::LineStrip => {
             if count < 2 {
@@ -1719,9 +1842,8 @@ fn emit_indices_for_raw_range(
             // Duplicate the `count` decoded vertices with corner_code=1 (+Y line thickness offset)
             let b_us = base as usize;
             let dup_base = out_verts.len() as u32;
-            out_verts.reserve(count);
             for k in 0..count {
-                let mut v = out_verts[b_us + k];
+                let mut v = out_verts.as_slice()[b_us + k];
                 v.mtx_b = (v.mtx_b & 0x00FF_FFFF) | (1u32 << 24);
                 out_verts.push(v);
             }
@@ -1739,13 +1861,11 @@ fn emit_indices_for_raw_range(
         Primitive::Points => {
             // Expand each decoded point vertex into 4 quad corners (corner codes 2..=5).
             let b_us = base as usize;
-            out_verts.reserve(count * 3);
-            out_indices.reserve(count * 6);
             for k in 0..count {
-                let mut ll = out_verts[b_us + k];
+                let mut ll = out_verts.as_slice()[b_us + k];
                 let clean_b = ll.mtx_b & 0x00FF_FFFF;
                 ll.mtx_b = clean_b | (2u32 << 24);
-                out_verts[b_us + k] = ll;
+                out_verts.as_mut_slice()[b_us + k] = ll;
                 let mut lr = ll;
                 lr.mtx_b = clean_b | (3u32 << 24);
                 let mut ur = ll;
@@ -1772,8 +1892,9 @@ fn emit_raw_topology_indexed(
     xf_hdr_off: u32,
     cp: &CpState,
     mem1: &[u8],
-    out_verts: &mut Vec<GpuVertex>,
-    out_indices: &mut Vec<u32>,
+    out_verts: &mut MappedBuf<GpuVertex>,
+    xf_pool: &mut MappedBuf<[u32; 4]>,
+    out_indices: &mut MappedBuf<u32>,
 ) {
     let valid_count = match prim {
         Primitive::Quads | Primitive::Quads2 => num_verts & !3,
@@ -1798,16 +1919,35 @@ fn emit_raw_topology_indexed(
         return;
     }
     let base = out_verts.len() as u32;
-    cp.decode_vertices_raw(vtx_bytes, valid_count, vat, xf_hdr_off, mem1, out_verts);
-    emit_indices_for_raw_range(prim, base, valid_count, out_verts, out_indices);
+    let ext_base_word = xf_pool.len() as u32;
+    let mut ext_written = 0usize;
+    let written = cp.decode_vertices_raw_slice(
+        vtx_bytes,
+        valid_count,
+        vat,
+        xf_hdr_off,
+        mem1,
+        out_verts.spare_slice_mut(),
+        xf_pool.spare_slice_mut(),
+        ext_base_word,
+        &mut ext_written,
+    );
+    out_verts.advance_len(written);
+    if ext_written > 0 {
+        xf_pool.advance_len(ext_written);
+    }
+    if written > 0 {
+        emit_indices_for_raw_range(prim, base, written, out_verts, out_indices);
+    }
 }
 
 fn emit_input_topology_indexed(
     prim: Primitive,
     input_verts: &[gc_gx::cp::InputVertex],
     xf_hdr_off: u32,
-    out_verts: &mut Vec<GpuVertex>,
-    out_indices: &mut Vec<u32>,
+    out_verts: &mut MappedBuf<GpuVertex>,
+    xf_pool: &mut MappedBuf<[u32; 4]>,
+    out_indices: &mut MappedBuf<u32>,
 ) {
     let n = input_verts.len();
     let valid_count = match prim {
@@ -1833,11 +1973,14 @@ fn emit_input_topology_indexed(
         return;
     }
     let base = out_verts.len() as u32;
-    out_verts.reserve(valid_count);
     for v in &input_verts[..valid_count] {
-        out_verts.push(pack_input_vertex(v, xf_hdr_off));
+        let raw = pack_input_vertex(v, xf_hdr_off, xf_pool);
+        out_verts.push(raw);
     }
-    emit_indices_for_raw_range(prim, base, valid_count, out_verts, out_indices);
+    let written = (out_verts.len() as u32).saturating_sub(base) as usize;
+    if written > 0 {
+        emit_indices_for_raw_range(prim, base, written, out_verts, out_indices);
+    }
 }
 
 fn build_tev_uniforms(xf: &XfState, bp: &BpState, render_scale: u32) -> TevUniforms {
@@ -1981,6 +2124,8 @@ mod tests {
 
     use gc_gx::{BpState, SoftwareGx, bp, opcode, pe, xf};
     use gc_types::{DeinterlaceMode, GxBackend, GxRenderConfig, PiIrq, TextureFilter};
+
+    use crate::cache::ResolvedTexture;
 
     use super::*;
     use crate::cache::{PipelineKey, TextureCache};
@@ -3159,7 +3304,7 @@ mod tests {
         let mut vk_mem1 = mem1.clone();
         vk_gx.submit_fifo_with_mem(&fifo, &mut vk_mem1);
         assert_eq!(
-            vk_gx.active_batch.draws.len(),
+            vk_gx.active_batch.as_ref().expect("active batch").draws.len(),
             1,
             "expected consecutive draws across XF pos_matrix writes to coalesce into 1 GpuDrawCall"
         );
@@ -3535,5 +3680,154 @@ mod tests {
         let (w2, h2) = vk_gx.readout_rgba(&mut rgba2);
         assert_eq!((w2, h2), (640, 480));
         assert_eq!(rgba1, rgba2);
+    }
+
+    #[test]
+    fn headless_vulkan_64b_vertex_ext_tex2_and_ubo_dedup() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let mut vk_gx = shared_test_vk();
+        let mut mem1 = vec![0u8; 0x20_0000];
+        // Write a solid bright-cyan 4x4 RGBA8 tile at 0x40000 in MEM1.
+        let tex_addr = 0x4_0000usize;
+        for i in 0..16 {
+            mem1[tex_addr + i * 2] = 0xFF; // A
+            mem1[tex_addr + i * 2 + 1] = 0x00; // R
+            mem1[tex_addr + 32 + i * 2] = 0xFF; // G
+            mem1[tex_addr + 32 + i * 2 + 1] = 0xFF; // B
+        }
+
+        let push_cp = |buf: &mut Vec<u8>, sub: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(sub);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val24: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.extend_from_slice(
+                &(((u32::from(reg)) << 24) | (val24 & 0x00FF_FFFF)).to_be_bytes(),
+            );
+        };
+        let push_xf_u32 = |buf: &mut Vec<u8>, base: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            buf.extend_from_slice(&((words.len() - 1) as u16).to_be_bytes());
+            buf.extend_from_slice(&base.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let push_xf_f32 = |buf: &mut Vec<u8>, base: u16, floats: &[f32]| {
+            let words: Vec<u32> = floats.iter().map(|f| f.to_bits()).collect();
+            push_xf_u32(buf, base, &words);
+        };
+
+        let mut fifo = Vec::new();
+        push_xf_f32(
+            &mut fifo,
+            0x0000,
+            &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        );
+        push_xf_f32(&mut fifo, 0x101A, &[320.0, -240.0, 16_777_215.0, 320.0, 240.0, 16_777_215.0]);
+        push_xf_f32(&mut fifo, 0x1020, &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        push_xf_u32(&mut fifo, 0x1026, &[1]); // ortho
+        push_xf_u32(&mut fifo, 0x1009, &[1]); // 1 color chan
+        push_xf_u32(&mut fifo, 0x100E, &[1]); // reg mat color
+        push_xf_u32(&mut fifo, 0x1010, &[1]);
+        push_xf_u32(&mut fifo, 0x100C, &[0xFFFF_FFFF]);
+        push_xf_u32(&mut fifo, 0x103F, &[3]); // 3 texgens (0, 1, 2)
+        // TexGen 2 reads source = TEX2 (input_row = 6 -> bits 7..10 = 6)
+        push_xf_u32(&mut fifo, 0x1040, &[4 << 7, 5 << 7, 6 << 7]);
+
+        push_bp(&mut fifo, bp::reg::SCISSOR_TL, 0);
+        push_bp(&mut fifo, bp::reg::SCISSOR_BR, (479 << 12) | 639);
+        push_bp(&mut fifo, bp::reg::SCISSOR_OFFSET, 0);
+        push_bp(&mut fifo, bp::reg::GENMODE, 3 | (1 << 4)); // 3 texgens, 1 TEV stage
+        push_bp(&mut fifo, bp::reg::ZMODE, 0);
+        push_bp(&mut fifo, bp::reg::BLENDMODE, 0x18);
+        push_bp(&mut fifo, bp::reg::ALPHA_COMPARE, (7 << 16) | (7 << 19));
+        // Unit 0: 4x4 RGBA8 at 0x40000
+        push_bp(&mut fifo, 0x80, 0);
+        push_bp(&mut fifo, 0x88, 3 | (3 << 10) | (6 << 20));
+        push_bp(&mut fifo, 0x94, (tex_addr as u32) >> 5);
+        push_bp(&mut fifo, bp::reg::SU_SSIZE + 4, 3); // texcoord 2 scale s=4, t=4
+        push_bp(&mut fifo, bp::reg::SU_SSIZE + 5, 3);
+        // TEV stage 0: texmap=0, texcoord=2, tex_en=1, output = TEXC
+        push_bp(&mut fifo, bp::reg::TREF, (2 << 3) | (1 << 6));
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            8 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (4 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        // VCD: Pos Direct + Tex2 Direct (triggers 64B vertex + ext_pool spill!)
+        push_cp(&mut fifo, 0x50, 1 << 9);
+        push_cp(&mut fifo, 0x60, 1 << 4);
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1));
+        push_cp(&mut fifo, 0x80, (1 << 9) | (4 << 10));
+
+        fifo.push(0x80); // GX_DRAW_QUADS
+        fifo.extend_from_slice(&4u16.to_be_bytes());
+        for (p, uv) in [
+            ([-0.5f32, 0.5, -0.5], [0.0f32, 0.0]),
+            ([0.5, 0.5, -0.5], [1.0, 0.0]),
+            ([0.5, -0.5, -0.5], [1.0, 1.0]),
+            ([-0.5, -0.5, -0.5], [0.0, 1.0]),
+        ] {
+            for f in p {
+                fifo.extend_from_slice(&f.to_be_bytes());
+            }
+            for f in uv {
+                fifo.extend_from_slice(&f.to_be_bytes());
+            }
+        }
+        // Second quad with different scissor (prevents coalescing, tests MappedUboBuf dedup!)
+        push_bp(&mut fifo, bp::reg::SCISSOR_BR, (478 << 12) | 638);
+        fifo.push(0x80);
+        fifo.extend_from_slice(&4u16.to_be_bytes());
+        for (p, uv) in [
+            ([-0.5f32, 0.5, -0.5], [0.0f32, 0.0]),
+            ([0.5, 0.5, -0.5], [1.0, 0.0]),
+            ([0.5, -0.5, -0.5], [1.0, 1.0]),
+            ([-0.5, -0.5, -0.5], [0.0, 1.0]),
+        ] {
+            for f in p {
+                fifo.extend_from_slice(&f.to_be_bytes());
+            }
+            for f in uv {
+                fifo.extend_from_slice(&f.to_be_bytes());
+            }
+        }
+
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+        {
+            let b = vk_gx.active_batch.as_ref().expect("active batch");
+            assert_eq!(b.draws.len(), 2, "expected 2 uncoalesced draws");
+            assert_eq!(
+                b.ubo_buf.len(),
+                1,
+                "expected identical TevUniforms to deduplicate to 1 UBO"
+            );
+            assert!(b.vertices.as_slice().iter().all(|v| v.ext_off > 0));
+        }
+
+        vk_gx.copy_efb_to_xfb(0x1_0000, 640, 480);
+        let mut rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w, h), (640, 480));
+        let center = (240 * 640 + 320) * 4;
+        assert!(
+            rgba[center] < 15 && rgba[center + 1] > 240 && rgba[center + 2] > 240,
+            "expected cyan tex2 sampled via ext_off in XfPool, got {:?}",
+            &rgba[center..center + 4]
+        );
     }
 }
