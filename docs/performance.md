@@ -1,8 +1,9 @@
 # Performance
 
-This page records verified, hardware-accurate optimization passes across `gc-jit`, `gc-dsp`
-(Macronix DSP LLE), `gc-gx` (CPU Flipper GX frontend), and `gc-gx-vk` (Vulkan 1.1+ Flipper GX),
-along with how equivalence was checked and what the measurements do and do not show.
+This page records verified, hardware-accurate optimization passes across `gc-jit`, `gc-dsp`,
+`gc-dsp-jit` (Macronix DSP LLE + native JIT), `gc-gx` (CPU Flipper GX frontend), and `gc-gx-vk`
+(Vulkan 1.1+ Flipper GX), along with how equivalence was checked and what the measurements do
+and do not show.
 
 ## Measurement setup
 
@@ -34,6 +35,10 @@ target/release/gcemu-dev verify /path/to/game.rvz --frames 60 --cpu interpreter 
 | 8 | `a4876f5` | `gc-types`, `gc-bus`, `gc-core`, `apps/gcemu` | Added `FastmemArena` MEM1 bus backing (`0x0000_0000`, `0x8000_0000`, `0xC000_0000`), `step_frame_for_present(skip_cpu_scanout)` skipping redundant GPU `readout_rgba()` stalls and ~1 ms/f CPU YUV422 scanout during Unix zero-copy Vulkan presentation, and guarded DSP MMIO read catch-ups on mailbox polling loops | Active VI dimensions are read directly from VI registers without mutating emulated state; DSP catch-up still triggers whenever cycles advance or the DSP event deadline is reached; `BUS0`/`GCEM` shape hashes unchanged |
 | 9 | `f15ada6` | `gc-dsp` | Register-only `ExtWb`, `WR == 0xFFFF` fast paths, 64-slot Fibonacci-hashed `CompiledLoop` cache with backward-liveness dead-`SR` elision, `PureOp::MaddLdaxN` FIR run-length fusion, 6 hot 2-op pairs, and cold IFX bailout before mutating architectural state | `CompiledLoop` is a derived cache excluded from `Stateful`/`PartialEq` and cleared on IRAM invalidation; cold IFX bailout reconstructs exact product/PC/loop state so audio output matches single-stepping bit-for-bit (`0xC6F8210E4A9BC372`) |
 | 10 | `4724db2` | `gc-jit` | Ported Dolphin `Jit64` Hardware Fastmem (`FastmemArena` + `MOVBE` + async-signal-safe `SIGSEGV` fault redirection/backpatching + 4 KiB `mprotect` SMC), O(N) basic-block GPR (8 host regs + constant propagation) and FPR (12 host XMMs) `RegCache`, `downcount` in `R14`, CR/branch fusion, dead-CR/deferred-`FPRF`, vectorized SSE2 FP/PS guards with branchless `FPSCR.NI` FTZ, and plain supervisor `mfspr` lowering | Differential `run_checked` tests and all 6 bare-metal `.dol` hardware tests (`--check-jit`) match `gc-cpu` bit-for-bit across GPRs, FPRs, CR, XER, FPSCR, WGP bursts, MMIO/SMC faults, and 24 MiB MEM1 |
+| 11 | `d65795e` | `gc-types`, `gc-core`, `apps/gcemu`, `apps/gcemu-dev` | Added `Bus::write_gather_pipe_bulk` single-drain MEM1 FIFO copy, `p50`/`p95`/`p99`/`max` hiccup telemetry in `gcemu-dev --profile`, scoped DSP MMIO `--profile` timer to catch-ups, and broke the `Arc<Shared>` reference cycle in `apps/gcemu` so `Machine`/`VulkanGxBackend` drop cleanly and `vk-pipeline-cache.bin` persists on exit | Bulk WGP preserves FIFO wrap and exact deferred `PE_TOKEN`/`PE_FINISH` cycle scheduling; `Weak::upgrade().is_none()` verifies clean teardown |
+| 12 | `e629cbc` | `gc-gx`, `gc-gx-vk` | Hybrid Async Ubershaders in `gc-gx-vk` (compact `OpLoopMerge` SPIR-V ubershader, batched startup pre-warm, dedicated `"gc-gx-vk-pipe"` background compiler thread merging `VkPipelineCache`, zero-stall fallback on `PipelineKey` miss, epoch-persistent descriptor sets with `ds_gfx_allocs` capacity tracking), plus fixed-offset `CompiledVat` `decode_raw_idx16_fast` and zero-copy `CALL_DL` in `gc-gx` | Cold and warm pipeline caches produce bit-identical frame hashes (`0x3A2800CA17917A52`); `spirv-val --target-env vulkan1.1` validates all 7 SPIR-V modules; `SoftwareGx` keeps exact pinned `GXXB` shape hash |
+| 13 | `b431536`, `392f9dc` | `gc-dsp-jit`, `gc-dsp`, `gc-core` | Ported Dolphin `Core/DSP/Jit/x64/` into `gc-dsp-jit` (2 MiB `CodeMemory`, 8,192-slot direct IRAM+IROM dispatch, 118/125 `MainOp`s + all 25 `ExtOp`s, self-looping `BLOOP`/`BLOOPI` burst kernel with dead-`SR_CMP_MASK` elision, cold IFX bailout, automatic `iram_gen` invalidation) and wired into `gc-core` for default `DspMode::Lle` execution while keeping `gc-dsp` and `gc-core` `#![forbid(unsafe_code)]` | 9/9 differential tests and 120f Luigi Circuit Slot 0 match `DspLle` interpreter bit-for-bit (`final_pc = 0x800EB638`, `fb_hash = 0xF649E000E94E1343`, `128,128` 32 kHz audio samples); `DSP0`/`GCEM` shape hashes unchanged |
+| 14 | `2aed21a` | `gc-jit` | Expanded inline WGP staging to 4 KiB (`write_gather_pipe_bulk` + `sync`/`eieio` ordering), added Dolphin `BLR` hardware RSB (`call rel32` + `ret 8`) + inline 64-bit indirect dispatch, extended `Rc=1` compare-branch fusion, inlined `mftb(268/269)`, `rfi`, and `mtspr(HID0)`, added direct C-ABI MMIO + Locked-L1 (`0xE000_0000`) + L2 SMC trampolines, and raised ring code cache to 32 MiB | 23/23 differential `run_checked` tests and all 6 bare-metal `.dol` tests (`--check-jit`) match `gc-cpu` bit-for-bit; `sync`/`eieio` drains WGP before MEM1 reads |
 
 ## Measured headless results
 
@@ -90,33 +95,49 @@ Measured with `target/release/gcemu-dev --cpu jit --gpu vulkan --dsp lle --disc-
 | F-Zero GX (`60f`, Vulkan 1x + DSP LLE): `cpu_jit` / total | `103.900 ms/f` (`9.47 fps`, `422,487 interp/f`) | **`18.427 ms/f`** (**`52.41 fps`**, `105,820 interp/f`, `4724db2`) | **5.64x** faster `cpu_jit`, **4.0x** fewer fallbacks; exact `fb_hash = 0xE9B6DAE8E49548F5` |
 | Super Monkey Ball 2 (`150f`, Vulkan 1x + DSP LLE) | hung at frame 119 | **`121.83 fps`** (`cpu_jit = 6.556 ms/f`, `4724db2`) | Runs cleanly past frame 119 to frame 150+ (`258,236` non-black pixels, `114,352` audio samples) |
 
+### Rounds 11 to 14: Hybrid Async Ubershaders, bulk WGP, direct MMIO, and Macronix DSP JIT (`d65795e` to `392f9dc`)
+
+Measured with `target/release/gcemu-dev --cpu jit --gpu vulkan --dsp lle --disc-speed fast --profile`:
+
+| Workload | Before Round 2 (`7640f56`) | After Round 2 (`392f9dc`) | Speedup / Parity |
+|---|---:|---:|---|
+| Luigi Circuit 3D race (`300f`, Vulkan 2x + FXAA + DSP LLE, cold `VkPipelineCache`) | `14.28 ms` p50, `23.77 ms` p99, `49` frames `> 16.67 ms` (`42` shader spikes) | **`109.17 fps`** (`8.387 ms/f`, `p50 = 8.194 ms`, `p95 = 9.287 ms`, **`p99 = 9.636 ms`**, `over_16.67ms = 2` warmup only) | **0 cold shader spikes**; `cpu_jit = 3.542`, `gx_fifo = 1.801`, `dsp = 2.426`, `scanout = 0.471 ms/f` |
+| Luigi Circuit 3D race (`300f`, Vulkan 2x + FXAA + DSP LLE, warm `VkPipelineCache`) | `12.80 ms` p50, `17.81 ms` p99, `7` frames `> 16.67 ms` | **`107.26 fps`** (`8.544 ms/f`, `p50 = 8.334 ms`, `p99 = 11.248 ms`, **`over_16.67ms = 1`** frame #1 only) | **0 gameplay spikes across frames 2..300**; exact `fb_hash = 0x3A2800CA17917A52`, `320,320` audio samples |
+| Luigi Circuit 3D race (`120f`, JIT + `DspJit` vs Interpreter + `DspLle`, 2x + FXAA) | `76.91 fps` (`12.218 ms/f`) | **`98.38 fps`** (`9.382 ms/f` vs `12.63 fps` interp) | **100% bit-exact parity** (`final_pc = 0x800EB638`, `fb_hash = 0xF649E000E94E1343`, `128,128` samples) |
+| Macronix DSP microbench (`120f x 500k` insts, pure Zelda FIR / mixed branchy + FIR) | `1.448 ms/f` (`345.3 MOPS`) / `2.484 ms/f` (`201.3 MOPS`) | **`0.488 ms/f`** (**`1,025.2 MOPS`**) / **`0.592 ms/f`** (`844.1 MOPS`) | **2.97x** FIR speedup, **4.19x** mixed branchy + FIR speedup; 100% bit-exact |
+| Super Smash Bros. Melee (`240f`, Vulkan 1x + DSP LLE): `gx_fifo` / total | `0.954 ms/f` / `5.118 ms/f` | **`0.620 ms/f`** / **`3.376 ms/f`** (`278.69 fps`, `e629cbc`) | **1.54x** faster GX, `p50 = 3.102 ms`, `p95 = 3.455 ms` |
+| Metroid Prime 2 (`180f`, Vulkan 1x + DSP LLE): `cpu_jit` / `interp/f` | `24.52 ms/f` (`76,902/f`) | **`4.451 ms/f`** (`224.6/f`, **`148.20 fps`**, `2aed21a`) | **5.51x** faster CPU, **-99.7%** fallbacks |
+| F-Zero GX (`120f`, Vulkan 1x + DSP LLE): `cpu_jit` / total | `12.28 ms/f` (`59,401/f`) | **`4.383 ms/f`** (**`177.70 fps`**, `2aed21a`) | **2.80x** faster CPU |
+| Soulcalibur II (`180f`, Vulkan 1x + DSP LLE): `cpu_jit` / `interp/f` | `13.67 ms/f` (`180,965/f`) | **`6.063 ms/f`** (`232.6/f`, **`105.04 fps`**, `2aed21a`) | **2.25x** faster CPU, **-99.9%** fallbacks |
+| Metal Gear Solid: The Twin Snakes Disc 2 (`180f`, Vulkan 1x + DSP LLE): `cpu_jit` | `12.48 ms/f` (`177,414/f`) | **`7.417 ms/f`** (**`113.11 fps`**, `p50 = 4.361 ms`, `2aed21a`) | **1.68x** faster CPU, **-77%** fallbacks |
+
 ## Equivalence verification
 
-- **Workspace tests:** **173/173** tests pass across all 14 crates with zero clippy warnings on
+- **Workspace tests:** **189/189** tests pass across all 15 crates with zero clippy warnings on
   `x86_64` and `aarch64-unknown-linux-musl`.
-- **`gc-jit`:** 20/20 unit tests including `run_checked` differential state comparison (GPRs,
+- **`gc-jit`:** 23/23 unit tests including `run_checked` differential state comparison (GPRs,
   FPRs, CR, XER, FPSCR, LR, CTR, PC, cycles, and 24 MiB MEM1) against `gc-cpu`, covering live
   `FastmemArena` zero-check loads/stores, MMIO `SIGSEGV` backpatching, mixed-page L2 SMC RW resume
-  and true SMC invalidation/unprotect, >8 GPR / >12 FPR `RegCache` spill pressure, fused CR
-  branches, `FPSCR.C` preservation, branchless `NI=1` FTZ, quantized `psq_*`, 68-byte inline WGP
-  staging, and `aarch64` clippy verification.
-- **`gc-dsp`:** 21/21 unit tests including `timed_lazy_catch_up_matches_single_cycle_stepping`,
-  `lle_multiblock_pure_wait_loop_fast_forward_is_bit_exact_and_wakes_on_irq`,
-  `lle_straight_line_hw_loop_burst_and_dead_sr_match_single_step_bit_for_bit`,
-  `lle_pure_loop_fir_madd_ldax_run_and_ifx_bailout_match_single_step`, and pinned `DSP0` v1 shape
-  hash (`0xea63_86ff_2085_cdc1`).
+  and true SMC invalidation/unprotect, >8 GPR / >12 FPR `RegCache` spill pressure, 4 KiB bulk WGP
+  + `sync`, `BLR` RSB + >64 recursion cap, extended `Rc=1` branch fusion, `mftb`/`rfi`/`HID0`,
+  direct MMIO + Locked-L1 trampolines, `FPSCR.C` preservation, branchless `NI=1` FTZ, quantized
+  `psq_*`, and `aarch64` clippy verification.
+- **`gc-dsp` and `gc-dsp-jit`:** 21/21 `gc-dsp` + 9/9 `gc-dsp-jit` differential unit tests
+  matching `DspLle::step` bit-for-bit across ALU, saturation, `BLOOP`/`BLOOPI` FIR kernels,
+  circular `WR`, cold IFX bailout, and `free_dsp_rom` boot, with pinned `DSP0` v1 shape hash
+  (`0xea63_86ff_2085_cdc1`) intact.
 - **`gc-gx`:** 20/20 unit tests including `CompiledVat` and `XfCompiledCache` savestate reload
   equivalence, `decode_vertices_raw_and_on_draw_raw_sink_path`, `GxEventSink::needs_cpu_efb_clear()`,
   and pinned `SoftwareGx` shape hash (`0x087F_185A_F64F_6B7B`).
-- **`gc-gx-vk`:** 11/11 unit and headless GPU tests including Khronos `spirv-val --target-env
-  vulkan1.1` validation on all 7 generated SPIR-V 1.3 modules, GPU-XF lighting/Dual-Tex/coalescing
-  parity, on-demand EFB color/Z24 peek, `PE_BBOX`, GPU EFB-to-Texture alpha/MEM1 parity, TEV
-  compare, perspective fog vs `SoftwareGx`, `PresentShared` post-clear snapshot, and 1x pixel +
-  MEM1 YUV422 XFB parity against `SoftwareGx`.
+- **`gc-gx-vk`:** 12/12 unit and headless GPU tests including Khronos `spirv-val --target-env
+  vulkan1.1` validation on all 7 generated SPIR-V 1.3 modules, Hybrid Async Ubershader compile and
+  seamless swap, GPU-XF lighting/Dual-Tex/coalescing parity, on-demand EFB color/Z24 peek,
+  `PE_BBOX`, GPU EFB-to-Texture alpha/MEM1 parity, TEV compare, perspective fog vs `SoftwareGx`,
+  `PresentShared` post-clear snapshot, and 1x pixel + MEM1 YUV422 XFB parity against `SoftwareGx`.
 - **Clean-room bare-metal `.dol` hardware accuracy tests (`gcemu-dev hwtest tools/hwtests/build`):**
   **6/6 PASS (26/26 subtests)** covering `cpu_fpu_fprf`, `cpu_paired_singles`, `cpu_int_mmu`,
   `gx_tev_efb`, `gx_lighting_fog_ind`, and `bus_vi_exi_dsp` across Software 1x, Vulkan 1x, Vulkan
-  2x, and JIT `--check-jit` lockstep.
+  2x, `JIT + DspJit`, and JIT `--check-jit` lockstep.
 - **Savestate round-trip:** `gcemu-dev verify` and `GCEM` v1 shape hash (`0x26B2_2B35_7C58_1396`)
   verified across all optimization commits.
 
@@ -125,7 +146,7 @@ Measured with `target/release/gcemu-dev --cpu jit --gpu vulkan --dsp lle --disc-
 - Headless `gcemu-dev` throughput excludes desktop window presentation, compositor latency, VSync,
   and live host audio pacing overhead in standalone `apps/gcemu` or `apps/gcemu-core`.
 - Native `AArch64` (+ NEON) JIT performance on Apple Silicon and Android ARM64 hardware has not
-  been benchmarked yet (only cross-compiled/linted from Linux `x86_64`).
-- Heavy CPU-side DSP LLE workloads (`~3.1 ms/f` on Luigi Circuit) are near the safe-Rust
-  interpreter ceiling; a future dedicated `gc-dsp-jit` crate and remaining `gc-jit` fallback
-  lowering (for workloads like F-Zero GX) are the next headroom targets.
+  been benchmarked yet (only cross-compiled/linted from Linux `x86_64`), and `gc-dsp-jit`
+  currently targets `x86_64` with transparent `DspLle` fallback on `AArch64`.
+- Frame #1 cold JIT compilation on a fresh savestate load (`~63 ms` on frame #1 before settling to
+  `p50 = 8.2 ms` / `p99 = 9.6 ms` across frames 2..300) is a one-time cold-cache warmup spike.
