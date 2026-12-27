@@ -1,13 +1,16 @@
 //! Raw ISO/GCM, CISO, and GCZ GameCube disc container readers.
 
+use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use flate2::read::ZlibDecoder;
+use forge_disc::opened::ReadAt;
 use gc_types::{DiscDrive, DiscError};
 
 use crate::metadata::GC_DISC_MAGIC;
-use crate::source::{DataSource, FileSource, MemSource};
+use crate::source::{DataSource, MemSource, ReadAtSource};
 
 /// Magic bytes at offset `0` of a CISO file (`"CISO"`).
 pub const CISO_MAGIC: [u8; 4] = *b"CISO";
@@ -19,6 +22,7 @@ const CISO_UNUSED_BLOCK: u16 = u16::MAX;
 pub const GCZ_MAGIC: u32 = 0xB10B_C001;
 const GCZ_HEADER_SIZE: usize = 32;
 const GCZ_UNCOMPRESSED_FLAG: u64 = 1 << 63;
+const GCZ_BLOCK_CACHE_SLOTS: usize = 8;
 
 /// Raw uncompressed GameCube `.iso` / `.gcm` disc image reader.
 pub struct IsoReader {
@@ -30,12 +34,20 @@ pub struct IsoReader {
 }
 
 impl IsoReader {
-    /// Opens a raw `.iso` or `.gcm` file from disk.
+    /// Opens a raw `.iso` or `.gcm` file from disk or a registered streaming source.
     ///
     /// # Errors
     /// Returns [`DiscError`] if the file cannot be opened or lacks the GC disc magic.
     pub fn open(path: &Path) -> Result<Self, DiscError> {
-        Self::from_source(Box::new(FileSource::open(path)?))
+        Self::from_source(Box::new(ReadAtSource::open_path(path)?))
+    }
+
+    /// Opens a raw `.iso` or `.gcm` image from a random-access streaming source.
+    ///
+    /// # Errors
+    /// Returns [`DiscError`] if the stream is too small or lacks the GC disc magic.
+    pub fn open_stream(source: Arc<dyn ReadAt>) -> Result<Self, DiscError> {
+        Self::from_source(Box::new(ReadAtSource::from_read_at(source)))
     }
 
     /// Opens a raw `.iso` or `.gcm` image from memory.
@@ -46,7 +58,7 @@ impl IsoReader {
         Self::from_source(Box::new(MemSource::new(bytes)))
     }
 
-    fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
+    pub(crate) fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
         let size = source.len();
         if size < 0x20 {
             return Err(DiscError::Corrupt("ISO image smaller than 32-byte header".into()));
@@ -99,12 +111,20 @@ pub struct CisoReader {
 }
 
 impl CisoReader {
-    /// Opens a `.ciso` file from disk.
+    /// Opens a `.ciso` file from disk or a registered streaming source.
     ///
     /// # Errors
     /// Returns [`DiscError`] on invalid magic, block size, or I/O errors.
     pub fn open(path: &Path) -> Result<Self, DiscError> {
-        Self::from_source(Box::new(FileSource::open(path)?))
+        Self::from_source(Box::new(ReadAtSource::open_path(path)?))
+    }
+
+    /// Opens a `.ciso` image from a random-access streaming source.
+    ///
+    /// # Errors
+    /// Returns [`DiscError`] on invalid magic, block size, or I/O errors.
+    pub fn open_stream(source: Arc<dyn ReadAt>) -> Result<Self, DiscError> {
+        Self::from_source(Box::new(ReadAtSource::from_read_at(source)))
     }
 
     /// Opens a `.ciso` image from memory.
@@ -115,7 +135,7 @@ impl CisoReader {
         Self::from_source(Box::new(MemSource::new(bytes)))
     }
 
-    fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
+    pub(crate) fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
         if source.len() < CISO_HEADER_SIZE as u64 {
             return Err(DiscError::Corrupt("CISO file smaller than 32 KiB header".into()));
         }
@@ -224,19 +244,27 @@ pub struct GczReader {
     block_size: u32,
     data_offset: u64,
     block_pointers: Vec<u64>,
-    cached_block: Option<(u64, Vec<u8>)>,
+    block_cache: VecDeque<(u64, Vec<u8>)>,
     game_id: [u8; 6],
     disc_number: u8,
     revision: u8,
 }
 
 impl GczReader {
-    /// Opens a `.gcz` file from disk.
+    /// Opens a `.gcz` file from disk or a registered streaming source.
     ///
     /// # Errors
     /// Returns [`DiscError`] on invalid magic, corrupt headers, or I/O errors.
     pub fn open(path: &Path) -> Result<Self, DiscError> {
-        Self::from_source(Box::new(FileSource::open(path)?))
+        Self::from_source(Box::new(ReadAtSource::open_path(path)?))
+    }
+
+    /// Opens a `.gcz` image from a random-access streaming source.
+    ///
+    /// # Errors
+    /// Returns [`DiscError`] on invalid magic, corrupt headers, or I/O errors.
+    pub fn open_stream(source: Arc<dyn ReadAt>) -> Result<Self, DiscError> {
+        Self::from_source(Box::new(ReadAtSource::from_read_at(source)))
     }
 
     /// Opens a `.gcz` image from memory.
@@ -247,7 +275,7 @@ impl GczReader {
         Self::from_source(Box::new(MemSource::new(bytes)))
     }
 
-    fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
+    pub(crate) fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
         let file_len = source.len();
         if file_len < GCZ_HEADER_SIZE as u64 {
             return Err(DiscError::Corrupt("GCZ file too small".into()));
@@ -308,7 +336,7 @@ impl GczReader {
             block_size,
             data_offset,
             block_pointers,
-            cached_block: None,
+            block_cache: VecDeque::with_capacity(GCZ_BLOCK_CACHE_SLOTS),
             game_id: [0; 6],
             disc_number: 0,
             revision: 0,
@@ -330,10 +358,13 @@ impl GczReader {
     }
 
     fn load_block(&mut self, block_idx: u64) -> Result<&[u8], DiscError> {
-        if let Some((cached, _)) = &self.cached_block
-            && *cached == block_idx
-        {
-            return Ok(&self.cached_block.as_ref().expect("checked").1);
+        if let Some(pos) = self.block_cache.iter().position(|(idx, _)| *idx == block_idx) {
+            if pos + 1 != self.block_cache.len()
+                && let Some(entry) = self.block_cache.remove(pos)
+            {
+                self.block_cache.push_back(entry);
+            }
+            return Ok(&self.block_cache.back().expect("just moved").1);
         }
 
         let idx = usize::try_from(block_idx).map_err(|_| DiscError::OutOfBounds)?;
@@ -376,8 +407,11 @@ impl GczReader {
             out
         };
 
-        self.cached_block = Some((block_idx, decoded));
-        Ok(&self.cached_block.as_ref().expect("just set").1)
+        if self.block_cache.len() >= GCZ_BLOCK_CACHE_SLOTS {
+            self.block_cache.pop_front();
+        }
+        self.block_cache.push_back((block_idx, decoded));
+        Ok(&self.block_cache.back().expect("just pushed").1)
     }
 }
 

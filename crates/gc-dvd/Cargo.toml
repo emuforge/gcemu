@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 bzip2-rs = "0.1"
 flate2 = "1.1"
+forge-disc = { path = "../../../gcemu-forge/crates/forge-disc" }
 forge-state.workspace = true
 gc-types.workspace = true
 lzma-rust2 = { version = "0.22", default-features = false, features = ["std"] }

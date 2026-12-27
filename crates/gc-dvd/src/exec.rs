@@ -1,6 +1,7 @@
 //! Standalone GameCube DOL and big-endian 32-bit PowerPC ELF executable loaders.
 
 use gc_types::DiscError;
+use sha1::{Digest, Sha1};
 
 /// Size of the fixed GameCube DOL header (`0x100` bytes).
 pub const DOL_HEADER_SIZE: usize = 0x100;
@@ -45,6 +46,8 @@ pub struct DolImage {
     pub bss_size: u32,
     /// Entry point virtual address.
     pub entry_point: u32,
+    /// Lowercase 40-character SHA-1 hex digest of the raw DOL bytes.
+    pub sha1_hex: String,
 }
 
 impl DolImage {
@@ -101,7 +104,7 @@ impl DolImage {
             return Err(DiscError::Corrupt("DOL has no sections or zero entry point".into()));
         }
 
-        Ok(Self { sections, bss_address, bss_size, entry_point })
+        Ok(Self { sections, bss_address, bss_size, entry_point, sha1_hex: sha1_hex(bytes) })
     }
 
     /// Computes the total byte length of a DOL embedded in a disc image by
@@ -171,6 +174,8 @@ pub struct ElfImage {
     pub entry_point: u32,
     /// Loadable `PT_LOAD` program segments.
     pub segments: Vec<ElfSegment>,
+    /// Lowercase 40-character SHA-1 hex digest of the raw ELF bytes.
+    pub sha1_hex: String,
 }
 
 impl ElfImage {
@@ -249,8 +254,20 @@ impl ElfImage {
             });
         }
 
-        Ok(Self { entry_point, segments })
+        Ok(Self { entry_point, segments, sha1_hex: sha1_hex(bytes) })
     }
+}
+
+fn sha1_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(40);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 #[inline]

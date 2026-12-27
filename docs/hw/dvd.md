@@ -10,13 +10,40 @@ arcade mediaboard commands are intentionally omitted).
 
 | Format | Magic / Detection | Notes |
 |---|---|---|
-| **RVZ** | `RVZ\x01` at `0x00` | Header 1 & Header 2 SHA-1 verification, Zstd/Bzip2/LZMA/LZMA2/None chunks, 8-slot chunk cache, and lossless Lagged Fibonacci Generator (`j=32, k=521`) RVZ junk-data unpacking (`rvz_packed_size`). |
+| **RVZ** | `RVZ\x01` at `0x00` | Header 1 & Header 2 SHA-1 verification, Zstd/Bzip2/LZMA/LZMA2/None chunks, 16-slot LRU chunk cache, cached raw/group tables, and lossless Lagged Fibonacci Generator (`j=32, k=521`) RVZ junk-data unpacking (`rvz_packed_size`). |
 | **WIA** | `WIA\x01` at `0x00` | Header SHA-1 verification, Purge/Bzip2/LZMA/LZMA2/None chunks (GameCube `disc_type = 1`, zero partitions). |
 | **ISO / GCM** | `0xC2339F3D` at `0x1C` | Raw uncompressed GameCube miniDVD images (standard logical size `0x5705_8000` / 1,459,978,240 bytes). |
 | **CISO** | `CISO` at `0x00` | 32 KiB header (`0x8000`) with little-endian block size and sparse zero-filled unmapped blocks. |
-| **GCZ** | `0xB10BC001` (LE) at `0x00` | Dolphin zlib block-compressed GameCube images (`sub_type = 0`), supporting per-block uncompressed flags (bit 63). |
+| **GCZ** | `0xB10BC001` (LE) at `0x00` | Dolphin zlib block-compressed GameCube images (`sub_type = 0`), 8-slot LRU block cache, supporting per-block uncompressed flags (bit 63). |
 | **DOL** | Valid 256-byte header | Standalone GameCube executables (7 text sections, 11 data sections, BSS range, entry point, 32-byte alignment). |
 | **ELF** | `\x7FELF` (32-bit BE PPC) | Standalone `EM_PPC` executables (devkitPPC homebrew and `gc-hwtests`). |
+
+## Random-Access Disc Streaming and Block Caching
+
+All container readers (`IsoReader`, `CisoReader`, `GczReader`, `RvzReader`),
+`DiscImage::open`, and `identify_path` route through
+`forge_disc::opened::open_at(path)`, transparently supporting local files,
+Android Storage Access Framework (SAF) file/folder descriptors, and remote /
+`forge-c` `FilesC` streaming sources (`provide_sources`) without buffering a
+1.4 GiB disc image in memory. Direct streaming entry points are also exposed as
+`DiscImage::open_stream`, `identify_stream`, `Machine::load_stream`, and
+`Machine::swap_disc_stream` for any `Arc<dyn forge_disc::opened::ReadAt>`.
+
+- **Single-open identification:** `DiscImage::open` and `Machine::load_path`
+  open the backing source once, probe the 32-byte magic header through the same
+  cached stream, and identify via `DiscImage::identify` without re-opening or
+  re-decompressing RVZ group tables.
+- **Bounded 4 MiB LRU block cache:** `ReadAtSource` caches up to `64` aligned
+  `64 KiB` blocks (`4 MiB` ceiling) with LRU eviction.
+- **Adaptive sequential read-ahead:** Consecutive block misses ramp coalesced
+  `ReadAt::read_at` fetches from `64 KiB` to `128 KiB` to `256 KiB` (clamped to
+  EOF and uncached blocks) so sequential DVD DMA reads (Apploader loads, THP
+  movies, DTK audio, and RVZ chunk scans) minimize round-trips. Monolithic reads
+  larger than `256 KiB` bypass the block cache in one request so they never
+  evict hot metadata blocks.
+- **Container-level LRU caches:** `RvzReader` keeps parsed raw/group tables in
+  memory with a 16-slot LRU decompressed chunk cache, and `GczReader` maintains
+  an 8-slot LRU decompressed block cache.
 
 ## Disc Layout and Metadata
 

@@ -7,15 +7,17 @@
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 use bzip2_rs::DecoderReader as Bzip2Decoder;
+use forge_disc::opened::ReadAt;
 use gc_types::{DiscDrive, DiscError};
 use lzma_rust2::{Lzma2Reader, LzmaReader};
 use ruzstd::decoding::StreamingDecoder as ZstdDecoder;
 use sha1::{Digest, Sha1};
 
 use crate::lfg::rvz_unpack;
-use crate::source::{DataSource, FileSource, MemSource};
+use crate::source::{DataSource, MemSource, ReadAtSource};
 
 /// Magic bytes at offset `0` of an RVZ file (`"RVZ\x01"`).
 pub const RVZ_MAGIC: [u8; 4] = *b"RVZ\x01";
@@ -38,7 +40,7 @@ const WIA_VERSION_READ_COMPATIBLE: u32 = 0x0008_0000;
 
 const GC_SECTOR_ALIGN: u64 = 0x8000;
 const WIA_GROUP_ALIGN: u32 = 0x0020_0000; // 2 MiB
-const CHUNK_CACHE_SLOTS: usize = 8;
+const CHUNK_CACHE_SLOTS: usize = 16;
 
 /// Compression algorithm stored in a WIA or RVZ header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,13 +137,21 @@ pub struct RvzReader {
 }
 
 impl RvzReader {
-    /// Opens an RVZ or WIA file from disk (read-only).
+    /// Opens an RVZ or WIA file from disk or a registered streaming source (read-only).
     ///
     /// # Errors
     /// Returns [`DiscError`] on I/O errors, invalid headers/hashes, or non-GameCube discs.
     pub fn open(path: &Path) -> Result<Self, DiscError> {
-        let source = FileSource::open(path)?;
+        let source = ReadAtSource::open_path(path)?;
         Self::from_source(Box::new(source))
+    }
+
+    /// Opens an RVZ or WIA image from a random-access streaming source.
+    ///
+    /// # Errors
+    /// Returns [`DiscError`] on I/O errors, invalid headers/hashes, or non-GameCube discs.
+    pub fn open_stream(source: Arc<dyn ReadAt>) -> Result<Self, DiscError> {
+        Self::from_source(Box::new(ReadAtSource::from_read_at(source)))
     }
 
     /// Opens an RVZ or WIA image from an in-memory byte vector.
@@ -158,7 +168,7 @@ impl RvzReader {
         &self.info
     }
 
-    fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
+    pub(crate) fn from_source(mut source: Box<dyn DataSource>) -> Result<Self, DiscError> {
         let file_len = source.len();
         if file_len < (WIA_HEADER_1_SIZE + WIA_HEADER_2_MIN_SIZE) as u64 {
             return Err(DiscError::Corrupt("file too small for RVZ/WIA header".into()));
@@ -381,7 +391,12 @@ impl RvzReader {
 
         let cache_key = ((group_idx as u64) << 32) ^ (group_offset_in_data & 0xFFFF_FFFF);
         if let Some(pos) = self.cache.iter().position(|c| c.key == cache_key) {
-            return Ok(&self.cache[pos].data);
+            if pos + 1 != self.cache.len()
+                && let Some(entry) = self.cache.remove(pos)
+            {
+                self.cache.push_back(entry);
+            }
+            return Ok(&self.cache.back().expect("just moved").data);
         }
 
         let data = if comp_size == 0 {

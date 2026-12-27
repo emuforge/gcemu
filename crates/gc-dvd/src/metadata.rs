@@ -1,11 +1,13 @@
 //! GameCube disc header (`boot.bin`, `bi2.bin`), Apploader, FST, and title identification.
 
-use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use forge_disc::opened::ReadAt;
 use gc_types::{DiscDrive, DiscError, Region};
 use sha1::{Digest, Sha1};
 
+use crate::DiscImage;
 use crate::containers::{CISO_MAGIC, CisoReader, GCZ_MAGIC, GczReader, IsoReader};
 use crate::exec::{DOL_HEADER_SIZE, DolImage, ELF_MAGIC, ElfImage};
 use crate::rvz::{RVZ_MAGIC, RvzReader, WIA_MAGIC};
@@ -449,50 +451,25 @@ pub struct DiscIdentity {
     pub format: DiscFormat,
 }
 
-/// Identifies a GameCube disc image or standalone DOL/ELF file on disk.
+/// Identifies a GameCube disc image or standalone DOL/ELF file on disk or via a
+/// registered [`forge_disc::opened`] streaming / SAF source.
 ///
 /// # Errors
 /// Returns [`DiscError`] if the file cannot be read or is not a supported format.
 pub fn identify_path(path: &Path) -> Result<DiscIdentity, DiscError> {
-    let mut head = [0u8; 32];
-    {
-        use std::io::Read;
-        let mut f = fs::File::open(path).map_err(|e| DiscError::Io(e.to_string()))?;
-        let n = f.read(&mut head).map_err(|e| DiscError::Io(e.to_string()))?;
-        if n < 4 {
-            return Err(DiscError::UnsupportedFormat("file too small to identify".into()));
-        }
-    }
+    let mut image = DiscImage::open(path)?;
+    let fallback_title = path.file_stem().and_then(|s| s.to_str());
+    image.identify(fallback_title)
+}
 
-    if head[0..4] == RVZ_MAGIC || head[0..4] == WIA_MAGIC {
-        let mut reader = RvzReader::open(path)?;
-        let fmt = if reader.header_info().is_rvz { DiscFormat::Rvz } else { DiscFormat::Wia };
-        return identify_drive(&mut reader, fmt);
-    }
-    if head[0..4] == CISO_MAGIC {
-        let mut reader = CisoReader::open(path)?;
-        return identify_drive(&mut reader, DiscFormat::Ciso);
-    }
-    if u32::from_le_bytes([head[0], head[1], head[2], head[3]]) == GCZ_MAGIC {
-        let mut reader = GczReader::open(path)?;
-        return identify_drive(&mut reader, DiscFormat::Gcz);
-    }
-    if head[0..4] == ELF_MAGIC {
-        let bytes = fs::read(path).map_err(|e| DiscError::Io(e.to_string()))?;
-        let fallback_title =
-            path.file_stem().and_then(|s| s.to_str()).unwrap_or("Homebrew ELF").to_string();
-        return identify_elf(&bytes, fallback_title);
-    }
-    if be_u32(&head, 0x1C) == GC_DISC_MAGIC {
-        let mut reader = IsoReader::open(path)?;
-        return identify_drive(&mut reader, DiscFormat::Iso);
-    }
-
-    // Fallback: attempt standalone DOL executable parsing.
-    let bytes = fs::read(path).map_err(|e| DiscError::Io(e.to_string()))?;
-    let fallback_title =
-        path.file_stem().and_then(|s| s.to_str()).unwrap_or("Homebrew DOL").to_string();
-    identify_dol(&bytes, fallback_title)
+/// Identifies a GameCube disc image or standalone DOL/ELF from a random-access
+/// streaming [`ReadAt`] source without buffering the full disc in memory.
+///
+/// # Errors
+/// Returns [`DiscError`] if the stream cannot be read or is not a supported format.
+pub fn identify_stream(source: Arc<dyn ReadAt>) -> Result<DiscIdentity, DiscError> {
+    let mut image = DiscImage::open_stream(source)?;
+    image.identify(None)
 }
 
 /// Identifies a GameCube disc image or standalone DOL/ELF from an in-memory buffer.

@@ -21,6 +21,7 @@ pub mod bridge;
 pub mod gx;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use forge_state::{StateIo, Stateful};
@@ -40,7 +41,7 @@ use gc_types::{
 
 pub use boot::{BootError, BootSummary};
 pub use bridge::{BusState, CoreBus, FrameProfile};
-pub use gc_dvd::{DiscFormat, identify_bytes, identify_path};
+pub use gc_dvd::{DiscFormat, ReadAt, identify_bytes, identify_path, identify_stream};
 #[cfg(unix)]
 pub use gc_gx_vk::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 pub use gx::ActiveGx;
@@ -540,11 +541,27 @@ impl Machine {
     /// Opens and boots a GameCube disc image (`.rvz`, `.wia`, `.iso`, `.gcm`,
     /// `.ciso`, `.gcz`) or executable (`.dol`, `.elf`) from `path` (strictly read-only).
     ///
+    /// Routes through `forge_disc::opened::open_at`, so local files, Android
+    /// Storage Access Framework descriptors, and remote / `forge-c` streaming
+    /// sources all open once with bounded LRU block caching and read-ahead.
+    ///
     /// # Errors
     /// Returns [`BootError`] if opening, parsing, or booting the image fails.
     pub fn load_path(&mut self, path: &Path) -> Result<BootSummary, BootError> {
-        let identity = identify_path(path)?;
-        let image = DiscImage::open(path)?;
+        let mut image = DiscImage::open(path)?;
+        let fallback_title = path.file_stem().and_then(|s| s.to_str());
+        let identity = image.identify(fallback_title)?;
+        self.load_image(image, identity)
+    }
+
+    /// Opens and boots a GameCube disc image or executable from a random-access
+    /// streaming [`ReadAt`] source without buffering the full disc in memory.
+    ///
+    /// # Errors
+    /// Returns [`BootError`] if opening, parsing, or booting the stream fails.
+    pub fn load_stream(&mut self, source: Arc<dyn ReadAt>) -> Result<BootSummary, BootError> {
+        let mut image = DiscImage::open_stream(source)?;
+        let identity = image.identify(None)?;
         self.load_image(image, identity)
     }
 
@@ -553,8 +570,8 @@ impl Machine {
     /// # Errors
     /// Returns [`BootError`] if parsing or booting the image fails.
     pub fn load_bytes(&mut self, bytes: Vec<u8>) -> Result<BootSummary, BootError> {
-        let identity = identify_bytes(&bytes)?;
-        let image = DiscImage::from_bytes(bytes)?;
+        let mut image = DiscImage::from_bytes(bytes)?;
+        let identity = image.identify(None)?;
         self.load_image(image, identity)
     }
 
@@ -564,8 +581,28 @@ impl Machine {
     /// # Errors
     /// Returns [`BootError`] if `path` cannot be opened or is not an optical disc image.
     pub fn swap_disc_path(&mut self, path: &Path) -> Result<DiscIdentity, BootError> {
-        let identity = identify_path(path)?;
         let mut image = DiscImage::open(path)?;
+        let fallback_title = path.file_stem().and_then(|s| s.to_str());
+        let identity = image.identify(fallback_title)?;
+        self.swap_disc_image(image, identity)
+    }
+
+    /// Performs a hot multi-disc swap from a random-access streaming [`ReadAt`]
+    /// source while the console is powered on.
+    ///
+    /// # Errors
+    /// Returns [`BootError`] if `source` cannot be opened or is not an optical disc image.
+    pub fn swap_disc_stream(&mut self, source: Arc<dyn ReadAt>) -> Result<DiscIdentity, BootError> {
+        let mut image = DiscImage::open_stream(source)?;
+        let identity = image.identify(None)?;
+        self.swap_disc_image(image, identity)
+    }
+
+    fn swap_disc_image(
+        &mut self,
+        mut image: DiscImage,
+        identity: DiscIdentity,
+    ) -> Result<DiscIdentity, BootError> {
         let disc_size = image
             .as_drive_mut()
             .ok_or_else(|| {
@@ -1464,5 +1501,281 @@ mod tests {
         let mut probe = StateIo::probe();
         jit_m.state(&mut probe);
         assert_eq!(probe.shape_hash(), GCEM_V1_SHAPE_HASH);
+    }
+
+    struct SliceReadAt(Vec<u8>);
+
+    impl ReadAt for SliceReadAt {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+            let start = usize::try_from(offset).map_err(std::io::Error::other)?;
+            let end = start.checked_add(bytes.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            let slice = self.0.get(start..end).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            bytes.copy_from_slice(slice);
+            Ok(())
+        }
+    }
+
+    /// Builds a self-contained bootable GameCube ISO containing a real 32-bit BE PPC
+    /// Apploader at `0x2440` that loads our `build_mini_dol()` text section via `app_main`
+    /// into MEM1 `0x8000_3100` and returns `0x8000_3100` from `app_close`.
+    fn build_bootable_synthetic_iso(game_id: &[u8; 6]) -> Vec<u8> {
+        let mut iso = vec![0u8; 0x20000];
+        iso[0x00..0x06].copy_from_slice(game_id);
+        iso[0x1C..0x20].copy_from_slice(&gc_dvd::GC_DISC_MAGIC.to_be_bytes());
+        let title = b"Stream Boot Test\0";
+        iso[0x20..0x20 + title.len()].copy_from_slice(title);
+        iso[0x420..0x424].copy_from_slice(&0x0000_4000u32.to_be_bytes());
+        iso[0x444..0x448].copy_from_slice(&0x0180_0000u32.to_be_bytes()); // 24 MiB
+        iso[0x458..0x45C].copy_from_slice(&1u32.to_be_bytes()); // NTSC-U
+
+        // Apploader header at 0x2440 -> loaded at 0x8120_0000, entry 0x8120_0000.
+        iso[0x2440..0x244A].copy_from_slice(b"2003/04/17");
+        iso[0x2450..0x2454].copy_from_slice(&0x8120_0000u32.to_be_bytes());
+        iso[0x2454..0x2458].copy_from_slice(&0x0000_0100u32.to_be_bytes()); // code size
+        iso[0x2458..0x245C].copy_from_slice(&0x0000_0000u32.to_be_bytes());
+
+        // Apploader PPC code loaded at 0x8120_0000 (file offset 0x2460):
+        //   0x00..0x24: app_entry(r3=&init, r4=&main, r5=&close)
+        //   0x28:       app_init()
+        //   0x2C..0x74: app_main(r3=&dst, r4=&len, r5=&off)
+        //   0x78..0x80: app_close() -> 0x8000_3100
+        //   0x88:       static u32 done_flag (initially 0)
+        let app: &[(usize, u32)] = &[
+            // app_entry @ 0x00:
+            (0x00, 0x3CC0_8120),
+            (0x04, 0x60C6_0028), // app_init = 0x8120_0028
+            (0x08, 0x90C3_0000),
+            (0x0C, 0x3CC0_8120),
+            (0x10, 0x60C6_002C), // app_main = 0x8120_002C
+            (0x14, 0x90C4_0000),
+            (0x18, 0x3CC0_8120),
+            (0x1C, 0x60C6_0078), // app_close = 0x8120_0078
+            (0x20, 0x90C5_0000),
+            (0x24, 0x4E80_0020),
+            // app_init @ 0x28:
+            (0x28, 0x4E80_0020),
+            // app_main @ 0x2C:
+            (0x2C, 0x3CE0_8120), // lis r7, 0x8120
+            (0x30, 0x80C7_0088), // lwz r6, 0x88(r7)
+            (0x34, 0x2C06_0000), // cmpwi r6, 0
+            (0x38, 0x4082_0030), // bne +0x30 (-> 0x68)
+            (0x3C, 0x38C0_0001), // li r6, 1
+            (0x40, 0x90C7_0088), // stw r6, 0x88(r7)
+            (0x44, 0x3CC0_8000), // lis r6, 0x8000
+            (0x48, 0x60C6_3100), // ori r6, r6, 0x3100 (dst)
+            (0x4C, 0x90C3_0000), // stw r6, 0(r3)
+            (0x50, 0x38C0_0020), // li r6, 0x20 (len)
+            (0x54, 0x90C4_0000), // stw r6, 0(r4)
+            (0x58, 0x38C0_4100), // li r6, 0x4100 (dvd_offset)
+            (0x5C, 0x90C5_0000), // stw r6, 0(r5)
+            (0x60, 0x3860_0001), // li r3, 1 (more)
+            (0x64, 0x4E80_0020), // blr
+            // done branch @ 0x68:
+            (0x68, 0x38C0_0000), // li r6, 0
+            (0x6C, 0x90C4_0000), // stw r6, 0(r4)
+            (0x70, 0x3860_0000), // li r3, 0 (finished)
+            (0x74, 0x4E80_0020), // blr
+            // app_close @ 0x78:
+            (0x78, 0x3C60_8000), // lis r3, 0x8000
+            (0x7C, 0x6063_3100), // ori r3, r3, 0x3100
+            (0x80, 0x4E80_0020), // blr
+        ];
+        for &(off, word) in app {
+            iso[0x2460 + off..0x2460 + off + 4].copy_from_slice(&word.to_be_bytes());
+        }
+
+        // Put `build_mini_dol()` at 0x4000 (code payload sits at 0x4100) + marker at 0x10000.
+        let dol = build_mini_dol();
+        iso[0x4000..0x4000 + dol.len()].copy_from_slice(&dol);
+        iso[0x10000..0x10020].copy_from_slice(b"GCEMU-STREAMING-DISC-DMA-OK!0123");
+        iso
+    }
+
+    fn compress_iso_to_rvz(iso: &[u8]) -> Vec<u8> {
+        use sha1::{Digest, Sha1};
+        let sha1 = |d: &[u8]| -> [u8; 20] {
+            let mut h = Sha1::new();
+            h.update(d);
+            h.finalize().into()
+        };
+        let chunk_size: u32 = 0x8000;
+        let num_groups = iso.len().div_ceil(chunk_size as usize) as u32;
+
+        let mut raw_table = Vec::new();
+        raw_table.extend_from_slice(&0x80u64.to_be_bytes());
+        raw_table.extend_from_slice(&((iso.len() as u64) - 0x80).to_be_bytes());
+        raw_table.extend_from_slice(&0u32.to_be_bytes());
+        raw_table.extend_from_slice(&num_groups.to_be_bytes());
+        let raw_comp = ruzstd::encoding::compress_to_vec(
+            raw_table.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+
+        let mut out = vec![0u8; 0x48 + 0xDC];
+        let raw_off = out.len() as u64;
+        out.extend_from_slice(&raw_comp);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+
+        let mut group_table = Vec::new();
+        for g in 0..num_groups as usize {
+            while !out.len().is_multiple_of(4) {
+                out.push(0);
+            }
+            let start = g * chunk_size as usize;
+            let end = (start + chunk_size as usize).min(iso.len());
+            let comp = ruzstd::encoding::compress_to_vec(
+                &iso[start..end],
+                ruzstd::encoding::CompressionLevel::Fastest,
+            );
+            let off_div4 = (out.len() as u32) >> 2;
+            let size_field = (comp.len() as u32) | 0x8000_0000;
+            group_table.extend_from_slice(&off_div4.to_be_bytes());
+            group_table.extend_from_slice(&size_field.to_be_bytes());
+            group_table.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&comp);
+        }
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+        let group_off = out.len() as u64;
+        let group_comp = ruzstd::encoding::compress_to_vec(
+            group_table.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        out.extend_from_slice(&group_comp);
+        let total_size = out.len() as u64;
+
+        let mut h2 = [0u8; 0xDC];
+        h2[0x00..0x04].copy_from_slice(&1u32.to_be_bytes());
+        h2[0x04..0x08].copy_from_slice(&5u32.to_be_bytes()); // Zstd
+        h2[0x08..0x0C].copy_from_slice(&3i32.to_be_bytes());
+        h2[0x0C..0x10].copy_from_slice(&chunk_size.to_be_bytes());
+        h2[0x10..0x90].copy_from_slice(&iso[0..0x80]);
+        h2[0x90..0x94].copy_from_slice(&0u32.to_be_bytes());
+        h2[0x94..0x98].copy_from_slice(&48u32.to_be_bytes());
+        h2[0x98..0xA0].copy_from_slice(&0x124u64.to_be_bytes());
+        h2[0xA0..0xB4].copy_from_slice(&sha1(&[]));
+        h2[0xB4..0xB8].copy_from_slice(&1u32.to_be_bytes());
+        h2[0xB8..0xC0].copy_from_slice(&raw_off.to_be_bytes());
+        h2[0xC0..0xC4].copy_from_slice(&(raw_comp.len() as u32).to_be_bytes());
+        h2[0xC4..0xC8].copy_from_slice(&num_groups.to_be_bytes());
+        h2[0xC8..0xD0].copy_from_slice(&group_off.to_be_bytes());
+        h2[0xD0..0xD4].copy_from_slice(&(group_comp.len() as u32).to_be_bytes());
+        h2[0xD4] = 0;
+
+        let mut h1 = [0u8; 0x48];
+        h1[0x00..0x04].copy_from_slice(&gc_dvd::RVZ_MAGIC);
+        h1[0x04..0x08].copy_from_slice(&0x0100_0000u32.to_be_bytes());
+        h1[0x08..0x0C].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        h1[0x0C..0x10].copy_from_slice(&(0xDCu32).to_be_bytes());
+        h1[0x10..0x24].copy_from_slice(&sha1(&h2));
+        h1[0x24..0x2C].copy_from_slice(&(iso.len() as u64).to_be_bytes());
+        h1[0x2C..0x34].copy_from_slice(&total_size.to_be_bytes());
+        let h1_hash = sha1(&h1[0..0x34]);
+        h1[0x34..0x48].copy_from_slice(&h1_hash);
+
+        out[0..0x48].copy_from_slice(&h1);
+        out[0x48..0x48 + 0xDC].copy_from_slice(&h2);
+        out
+    }
+
+    #[test]
+    fn machine_load_stream_and_provide_sources_boot_dol_iso_rvz_and_swap() {
+        let pads = [PadInput::connected(); 4];
+
+        // 1. Boot standalone `.dol` via `Machine::load_stream`.
+        let mut dol_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        dol_m.set_cpu_mode(CpuMode::Interpreter);
+        let dol_src: Arc<dyn ReadAt> = Arc::new(SliceReadAt(build_mini_dol()));
+        let dol_boot = dol_m.load_stream(dol_src).expect("boot streamed DOL");
+        assert_eq!(dol_boot.entry_pc, 0x8000_3100);
+        let _ = dol_m.step_frame(&pads);
+        assert!(dol_m.cpu.gpr[3] > 0);
+
+        // 2. Boot a real synthetic GameCube Zstd-compressed RVZ disc via `Machine::load_stream`
+        //    (runs the PPC Apploader, loads code from the streamed RVZ into MEM1, steps frame,
+        //    performs DI DVD DMA read from the streamed RVZ, and hot-swaps to disc 2 via stream).
+        let iso_disc1 = build_bootable_synthetic_iso(b"GSTR01");
+        let rvz_disc1 = compress_iso_to_rvz(&iso_disc1);
+        let iso_disc2 = build_bootable_synthetic_iso(b"GSTR02");
+
+        let mut rvz_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        rvz_m.set_cpu_mode(CpuMode::Interpreter);
+        rvz_m.set_disc_speed(DiscSpeed::Fast);
+        let rvz_boot =
+            rvz_m.load_stream(Arc::new(SliceReadAt(rvz_disc1.clone()))).expect("boot streamed RVZ");
+        assert_eq!(rvz_boot.entry_pc, 0x8000_3100);
+        assert_eq!(rvz_boot.apploader_reads, 1);
+        assert_eq!(rvz_boot.apploader_bytes, 0x20);
+        assert_eq!(rvz_m.identity.as_ref().unwrap().id, "GSTR01");
+        assert_eq!(rvz_m.identity.as_ref().unwrap().format, DiscFormat::Rvz);
+
+        let frame = rvz_m.step_frame(&pads);
+        assert!(frame.field_completed);
+        assert!(rvz_m.cpu.gpr[3] > 0, "Apploader-loaded streamed game code must execute");
+
+        // Issue DI ReadDiscID (0xA800_0040) then DI Read (0xA800_0000) of 0x20 bytes at 0x10000.
+        let now = rvz_m.cpu.cycles;
+        rvz_m.with_bridge(|b| {
+            use gc_types::Bus;
+            // ReadDiscID -> MEM1 0x0001_0000
+            b.write32(0xCC00_6008, 0xA800_0040, now);
+            b.write32(0xCC00_600C, 0, now);
+            b.write32(0xCC00_6010, 0x20, now);
+            b.write32(0xCC00_6014, 0x0001_0000, now);
+            b.write32(0xCC00_6018, 0x20, now);
+            b.write32(0xCC00_601C, 0x03, now);
+            b.catch_up(now + 2_000);
+
+            // Read 0x20 bytes from disc offset 0x10000 -> MEM1 0x0002_0000
+            let t2 = now + 3_000;
+            b.write32(0xCC00_6008, 0xA800_0000, t2);
+            b.write32(0xCC00_600C, 0x10000 >> 2, t2);
+            b.write32(0xCC00_6010, 0x20, t2);
+            b.write32(0xCC00_6014, 0x0002_0000, t2);
+            b.write32(0xCC00_6018, 0x20, t2);
+            b.write32(0xCC00_601C, 0x03, t2);
+            b.catch_up(t2 + 2_000);
+        });
+        let mut dma_out = [0u8; 32];
+        rvz_m.read_mem1(0x8002_0000, &mut dma_out);
+        assert_eq!(&dma_out, b"GCEMU-STREAMING-DISC-DMA-OK!0123");
+
+        // Hot multi-disc swap via `Machine::swap_disc_stream`.
+        let swapped =
+            rvz_m.swap_disc_stream(Arc::new(SliceReadAt(iso_disc2))).expect("swap_disc_stream");
+        assert_eq!(swapped.id, "GSTR02");
+        assert_eq!(swapped.format, DiscFormat::Iso);
+
+        // 3. Boot the compressed RVZ via `Machine::load_path` backed by
+        //    `forge_disc::opened::provide_sources` (exactly how `forge-c` `FilesC` works!).
+        let root = Path::new("/virtual/gc-core-stream-test");
+        let rvz_arc: Arc<dyn ReadAt> = Arc::new(SliceReadAt(rvz_disc1));
+        let rvz_cb = Arc::clone(&rvz_arc);
+        let opener: forge_disc::opened::SourceOpener = Arc::new(move |p| {
+            if p.file_name().and_then(|n| n.to_str()) == Some("streamed.rvz") {
+                Ok(rvz_cb.clone())
+            } else {
+                Err(std::io::ErrorKind::NotFound.into())
+            }
+        });
+        forge_disc::opened::provide_sources(root, opener.clone());
+
+        let mut path_m = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        path_m.set_cpu_mode(CpuMode::Interpreter);
+        let summary =
+            path_m.load_path(&root.join("streamed.rvz")).expect("load_path via provide_sources");
+        assert_eq!(summary.entry_pc, 0x8000_3100);
+        assert_eq!(path_m.identity.as_ref().unwrap().id, "GSTR01");
+        let _ = path_m.step_frame(&pads);
+        assert!(path_m.cpu.gpr[3] > 0);
+
+        forge_disc::opened::withdraw_sources(root, &opener);
     }
 }

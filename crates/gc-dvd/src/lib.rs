@@ -5,10 +5,11 @@
 //! Interface (`0x0C00_6000`) register and CAV timing state machine.
 #![forbid(unsafe_code)]
 
-use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
-use gc_types::{DiscDrive, DiscError};
+pub use forge_disc::opened::ReadAt;
+use gc_types::{DiscDrive, DiscError, Region};
 
 pub mod containers;
 pub mod di;
@@ -30,9 +31,10 @@ pub use lfg::{LaggedFibonacciGenerator, rvz_unpack};
 pub use metadata::{
     APPLOADER_HEADER_SIZE, APPLOADER_OFFSET, ApploaderHeader, BI2_OFFSET, BI2_SIZE,
     BOOT_HEADER_OFFSET, BOOT_HEADER_SIZE, Bi2Header, BootHeader, DiscFormat, DiscIdentity, Fst,
-    FstEntry, GC_DISC_MAGIC, GC_DISC_SIZE, identify_bytes, identify_path,
+    FstEntry, GC_DISC_MAGIC, GC_DISC_SIZE, identify_bytes, identify_path, identify_stream,
 };
 pub use rvz::{RVZ_MAGIC, RvzCompression, RvzHeaderInfo, RvzReader, WIA_MAGIC};
+use source::{DataSource, MAX_EXEC_STREAM_BYTES, ReadAtSource};
 
 /// Opened GameCube media: either an optical disc container implementing
 /// [`DiscDrive`] or a standalone DOL/ELF executable.
@@ -54,39 +56,88 @@ pub enum DiscImage {
 impl DiscImage {
     /// Opens a GameCube disc image or executable from `path` using magic detection.
     ///
+    /// Routes through [`forge_disc::opened::open_at`], transparently supporting
+    /// local files, Android Storage Access Framework descriptors, and remote /
+    /// `forge-c` streaming sources with a bounded 4 MiB LRU block cache and
+    /// adaptive sequential read-ahead.
+    ///
     /// # Errors
     /// Returns [`DiscError`] on I/O failures, corrupt headers, or unsupported formats.
     pub fn open(path: &Path) -> Result<Self, DiscError> {
-        let mut head = [0u8; 32];
-        {
-            use std::io::Read;
-            let mut f = fs::File::open(path).map_err(|e| DiscError::Io(e.to_string()))?;
-            let n = f.read(&mut head).map_err(|e| DiscError::Io(e.to_string()))?;
-            if n < 4 {
-                return Err(DiscError::UnsupportedFormat("file too small".into()));
-            }
+        let source = ReadAtSource::open_path(path)?;
+        Self::open_read_at_source(source)
+    }
+
+    /// Opens a GameCube disc image or executable from any random-access
+    /// streaming [`ReadAt`] source without buffering the entire disc in memory.
+    ///
+    /// # Errors
+    /// Returns [`DiscError`] on I/O failures, corrupt headers, or unsupported formats.
+    pub fn open_stream(source: Arc<dyn ReadAt>) -> Result<Self, DiscError> {
+        Self::open_read_at_source(ReadAtSource::from_read_at(source))
+    }
+
+    fn open_read_at_source(mut source: ReadAtSource) -> Result<Self, DiscError> {
+        let len = source.len();
+        if len < 4 {
+            return Err(DiscError::UnsupportedFormat("file too small".into()));
         }
+        let probe_len = usize::try_from(len.min(32)).unwrap_or(32);
+        let mut head = [0u8; 32];
+        source.read_exact_at(0, &mut head[..probe_len])?;
 
         if head[0..4] == RVZ_MAGIC || head[0..4] == WIA_MAGIC {
-            return Ok(Self::Rvz(RvzReader::open(path)?));
+            return Ok(Self::Rvz(RvzReader::from_source(Box::new(source))?));
         }
         if head[0..4] == CISO_MAGIC {
-            return Ok(Self::Ciso(CisoReader::open(path)?));
+            return Ok(Self::Ciso(CisoReader::from_source(Box::new(source))?));
         }
         if u32::from_le_bytes([head[0], head[1], head[2], head[3]]) == GCZ_MAGIC {
-            return Ok(Self::Gcz(GczReader::open(path)?));
+            return Ok(Self::Gcz(GczReader::from_source(Box::new(source))?));
         }
         if head[0..4] == ELF_MAGIC {
-            let bytes = fs::read(path).map_err(|e| DiscError::Io(e.to_string()))?;
+            let bytes = source.read_all_bounded(MAX_EXEC_STREAM_BYTES)?;
             return Ok(Self::Elf(ElfImage::parse(&bytes)?));
         }
-        let gc_magic = u32::from_be_bytes([head[0x1C], head[0x1D], head[0x1E], head[0x1F]]);
-        if gc_magic == GC_DISC_MAGIC {
-            return Ok(Self::Iso(IsoReader::open(path)?));
+        if probe_len >= 0x20
+            && u32::from_be_bytes([head[0x1C], head[0x1D], head[0x1E], head[0x1F]]) == GC_DISC_MAGIC
+        {
+            return Ok(Self::Iso(IsoReader::from_source(Box::new(source))?));
         }
 
-        let bytes = fs::read(path).map_err(|e| DiscError::Io(e.to_string()))?;
+        let bytes = source.read_all_bounded(MAX_EXEC_STREAM_BYTES)?;
         Ok(Self::Dol(DolImage::parse(&bytes)?))
+    }
+
+    /// Identifies this already-opened disc image or executable without re-opening
+    /// the backing file or stream.
+    ///
+    /// # Errors
+    /// Returns [`DiscError`] if reading `boot.bin` fails.
+    pub fn identify(&mut self, fallback_title: Option<&str>) -> Result<DiscIdentity, DiscError> {
+        let fmt = self.format();
+        match self {
+            Self::Rvz(r) => metadata::identify_drive(r, fmt),
+            Self::Iso(r) => metadata::identify_drive(r, fmt),
+            Self::Ciso(r) => metadata::identify_drive(r, fmt),
+            Self::Gcz(r) => metadata::identify_drive(r, fmt),
+            Self::Dol(dol) => Ok(DiscIdentity {
+                id: dol.sha1_hex.clone(),
+                disc_number: 0,
+                revision: 0,
+                region: Region::NtscU,
+                title: fallback_title.unwrap_or("Homebrew DOL").to_string(),
+                format: DiscFormat::Dol,
+            }),
+            Self::Elf(elf) => Ok(DiscIdentity {
+                id: elf.sha1_hex.clone(),
+                disc_number: 0,
+                revision: 0,
+                region: Region::NtscU,
+                title: fallback_title.unwrap_or("Homebrew ELF").to_string(),
+                format: DiscFormat::Elf,
+            }),
+        }
     }
 
     /// Opens a GameCube disc image or executable from an owned byte buffer.
@@ -1094,5 +1145,415 @@ mod tests {
         let dol = DolImage::parse(&dol_bytes).expect("parse main DOL");
         assert!(!dol.sections.is_empty());
         assert!(dol.entry_point >= 0x8000_3100);
+    }
+
+    struct CountingReadAt {
+        data: Vec<u8>,
+        reads: std::sync::atomic::AtomicUsize,
+        bytes_read: std::sync::atomic::AtomicU64,
+    }
+
+    impl CountingReadAt {
+        fn new(data: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                data,
+                reads: std::sync::atomic::AtomicUsize::new(0),
+                bytes_read: std::sync::atomic::AtomicU64::new(0),
+            })
+        }
+
+        fn read_calls(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ReadAt for CountingReadAt {
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+            let start = usize::try_from(offset).map_err(std::io::Error::other)?;
+            let end = start.checked_add(bytes.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            let slice = self.data.get(start..end).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            bytes.copy_from_slice(slice);
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.bytes_read.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Deterministic virtual 6 MiB source (larger than the 4 MiB cache cap) that
+    /// synthesizes bytes on demand without allocating the full image in RAM.
+    struct VirtualPatternReadAt {
+        len: u64,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl VirtualPatternReadAt {
+        fn byte_at(offset: u64) -> u8 {
+            ((offset.wrapping_mul(131) ^ (offset >> 7)).wrapping_add(0x5A)) as u8
+        }
+
+        fn read_calls(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ReadAt for VirtualPatternReadAt {
+        fn size(&self) -> u64 {
+            self.len
+        }
+
+        fn read_at(&self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+            let end =
+                offset.checked_add(bytes.len() as u64).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+            if end > self.len {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = Self::byte_at(offset + i as u64);
+            }
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn streaming_cache_lru_readahead_and_bounded_memory() {
+        let len = 6 * 1024 * 1024u64; // 6 MiB (> 4 MiB cache ceiling)
+        let backend =
+            Arc::new(VirtualPatternReadAt { len, reads: std::sync::atomic::AtomicUsize::new(0) });
+        let mut src = ReadAtSource::from_read_at(backend.clone());
+
+        // 1. Multiple small unaligned reads inside block 0 coalesce to 1 backend RPC.
+        let mut small = [0u8; 256];
+        for off in [0u64, 32, 0x440, 0x2440, 0x8000, 0xFE00] {
+            src.read_exact_at(off, &mut small).expect("cached read");
+            for (i, &b) in small.iter().enumerate() {
+                assert_eq!(b, VirtualPatternReadAt::byte_at(off + i as u64));
+            }
+        }
+        assert_eq!(backend.read_calls(), 1, "same 64 KiB block must serve all hits from cache");
+        assert_eq!(src.cached_blocks(), 1);
+
+        // 2. Sequential 4 KiB reads across 2 MiB (512 reads, 32 blocks) must trigger
+        //    adaptive 64 -> 128 -> 256 KiB read-ahead coalescing (< 12 RPCs vs 512 uncached).
+        let mut page = [0u8; 4096];
+        for i in 0..512u64 {
+            let off = i * 4096;
+            src.read_exact_at(off, &mut page).expect("sequential stream read");
+            assert_eq!(page[0], VirtualPatternReadAt::byte_at(off));
+            assert_eq!(page[4095], VirtualPatternReadAt::byte_at(off + 4095));
+        }
+        let seq_calls = backend.read_calls();
+        assert!(
+            seq_calls <= 12,
+            "sequential 2 MiB stream should coalesce into <= 12 RPCs, saw {seq_calls}"
+        );
+
+        // 3. Scanning the remaining 4 MiB must keep cache strictly bounded to <= 64 blocks (4 MiB).
+        for block in 32..96u64 {
+            let off = block * (source::STREAM_BLOCK_SIZE as u64);
+            src.read_exact_at(off, &mut small).expect("full-disc scan");
+            assert!(
+                src.cached_blocks() <= source::STREAM_MAX_CACHED_BLOCKS,
+                "cache exceeded bounded limit"
+            );
+        }
+        assert_eq!(src.cached_blocks(), source::STREAM_MAX_CACHED_BLOCKS);
+
+        // 4. Monolithic large reads (> 256 KiB) bypass the cache in 1 single RPC without
+        //    evicting the hot MRU block (`block 95`).
+        let calls_before = backend.read_calls();
+        let mut big = vec![0u8; 384 * 1024];
+        src.read_exact_at(128 * 1024, &mut big).expect("large bypass read");
+        assert_eq!(backend.read_calls(), calls_before + 1);
+        assert_eq!(big[0], VirtualPatternReadAt::byte_at(128 * 1024));
+        assert_eq!(
+            big[big.len() - 1],
+            VirtualPatternReadAt::byte_at(128 * 1024 + big.len() as u64 - 1)
+        );
+
+        // Hot block 95 must still be cached (0 additional RPCs).
+        let calls_after_big = backend.read_calls();
+        src.read_exact_at(95 * (source::STREAM_BLOCK_SIZE as u64), &mut small)
+            .expect("hot block retained");
+        assert_eq!(backend.read_calls(), calls_after_big);
+    }
+
+    #[test]
+    fn provide_sources_streams_iso_ciso_gcz_rvz_dol_and_elf_without_disk_files() {
+        let iso = build_synthetic_iso();
+        let rvz = build_synthetic_rvz(&iso);
+        let dol = build_synthetic_dol();
+        let elf = build_synthetic_elf();
+
+        // Build CISO from synthetic ISO (block_size = 0x8000, 4 mapped blocks).
+        let mut ciso = vec![0u8; 0x8000];
+        ciso[0..4].copy_from_slice(&CISO_MAGIC);
+        ciso[4..8].copy_from_slice(&0x8000u32.to_le_bytes());
+        for i in 0..4usize {
+            ciso[8 + i] = 1;
+        }
+        ciso.extend_from_slice(&iso);
+
+        // Build GCZ from synthetic ISO (block_size = 0x8000, 4 zlib blocks).
+        let block_size = 0x8000u32;
+        let num_blocks = 4u32;
+        let mut ptrs = Vec::new();
+        let mut hashes = Vec::new();
+        let mut data_blob = Vec::new();
+        for b in 0..num_blocks as usize {
+            ptrs.push(data_blob.len() as u64);
+            let slice = &iso[b * 0x8000..(b + 1) * 0x8000];
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+            enc.write_all(slice).unwrap();
+            let comp = enc.finish().unwrap();
+            hashes.push(0u32);
+            data_blob.extend_from_slice(&comp);
+        }
+        let mut gcz = Vec::new();
+        gcz.extend_from_slice(&GCZ_MAGIC.to_le_bytes());
+        gcz.extend_from_slice(&0u32.to_le_bytes());
+        gcz.extend_from_slice(&(data_blob.len() as u64).to_le_bytes());
+        gcz.extend_from_slice(&(iso.len() as u64).to_le_bytes());
+        gcz.extend_from_slice(&block_size.to_le_bytes());
+        gcz.extend_from_slice(&num_blocks.to_le_bytes());
+        for p in &ptrs {
+            gcz.extend_from_slice(&p.to_le_bytes());
+        }
+        for h in &hashes {
+            gcz.extend_from_slice(&h.to_le_bytes());
+        }
+        gcz.extend_from_slice(&data_blob);
+
+        let root = Path::new("/virtual/gcemu-stream-test-all");
+        let open_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let open_count_cb = Arc::clone(&open_count);
+        let iso_s = CountingReadAt::new(iso.clone());
+        let rvz_s = CountingReadAt::new(rvz);
+        let ciso_s = CountingReadAt::new(ciso);
+        let gcz_s = CountingReadAt::new(gcz);
+        let dol_s = CountingReadAt::new(dol);
+        let elf_s = CountingReadAt::new(elf);
+
+        let iso_cb = Arc::clone(&iso_s);
+        let rvz_cb = Arc::clone(&rvz_s);
+        let ciso_cb = Arc::clone(&ciso_s);
+        let gcz_cb = Arc::clone(&gcz_s);
+        let dol_cb = Arc::clone(&dol_s);
+        let elf_cb = Arc::clone(&elf_s);
+
+        let opener: forge_disc::opened::SourceOpener = Arc::new(move |path| {
+            open_count_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match path.file_name().and_then(|n| n.to_str()) {
+                Some("game.iso") => Ok(iso_cb.clone()),
+                Some("game.rvz") => Ok(rvz_cb.clone()),
+                Some("game.ciso") => Ok(ciso_cb.clone()),
+                Some("game.gcz") => Ok(gcz_cb.clone()),
+                Some("brew.dol") => Ok(dol_cb.clone()),
+                Some("brew.elf") => Ok(elf_cb.clone()),
+                _ => Err(std::io::ErrorKind::NotFound.into()),
+            }
+        });
+        forge_disc::opened::provide_sources(root, opener.clone());
+
+        for (name, expected_fmt) in [
+            ("game.iso", DiscFormat::Iso),
+            ("game.rvz", DiscFormat::Rvz),
+            ("game.ciso", DiscFormat::Ciso),
+            ("game.gcz", DiscFormat::Gcz),
+        ] {
+            let p = root.join(name);
+            let opens_before = open_count.load(std::sync::atomic::Ordering::SeqCst);
+            let mut img = DiscImage::open(&p).expect("open streamed disc");
+            assert_eq!(
+                open_count.load(std::sync::atomic::Ordering::SeqCst),
+                opens_before + 1,
+                "{name} must open virtual source exactly once"
+            );
+            let id = img.identify(None).expect("identify open streamed disc");
+            assert_eq!(id.id, "GTST01");
+            assert_eq!(id.format, expected_fmt);
+            assert_eq!(id.region, Region::NtscU);
+            let drive = img.as_drive_mut().expect("disc drive");
+            let boot = BootHeader::read_from(drive).expect("boot.bin");
+            let fst = Fst::read_from(drive, &boot).expect("FST");
+            assert_eq!(fst.read_file(drive, "data/hello.txt").unwrap(), b"GC-FST-TEST!");
+            // Also verify `identify_path` works directly over `provide_sources`.
+            let id2 = identify_path(&p).expect("identify_path over provide_sources");
+            assert_eq!(id2, id);
+        }
+
+        // Verify standalone DOL & ELF over `provide_sources`.
+        let dol_id = identify_path(&root.join("brew.dol")).expect("identify streamed DOL");
+        assert_eq!(dol_id.format, DiscFormat::Dol);
+        assert_eq!(dol_id.id.len(), 40);
+        assert_eq!(dol_id.title, "brew");
+        let elf_id = identify_path(&root.join("brew.elf")).expect("identify streamed ELF");
+        assert_eq!(elf_id.format, DiscFormat::Elf);
+        assert_eq!(elf_id.id.len(), 40);
+        assert_eq!(elf_id.title, "brew");
+
+        assert!(iso_s.read_calls() > 0 && rvz_s.read_calls() > 0);
+        assert!(ciso_s.read_calls() > 0 && gcz_s.read_calls() > 0);
+        assert!(dol_s.read_calls() > 0 && elf_s.read_calls() > 0);
+        forge_disc::opened::withdraw_sources(root, &opener);
+    }
+
+    #[test]
+    fn http_range_stream_iso_and_compressed_rvz() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let iso = build_synthetic_iso();
+        let rvz = build_synthetic_rvz(&iso);
+
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("failed to bind localhost test listener: {e}"),
+        };
+        let addr = listener.local_addr().expect("local addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let stop_srv = Arc::clone(&stop);
+        let req_srv = Arc::clone(&req_count);
+        let iso_srv = iso.clone();
+        let rvz_srv = rvz.clone();
+
+        let server = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).is_err() {
+                            continue;
+                        }
+                        let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                        let mut range_hdr: Option<(usize, usize)> = None;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                break;
+                            }
+                            if let Some(rest) = line.strip_prefix("Range: bytes=")
+                                && let Some((a, b)) = rest.trim().split_once('-')
+                                && let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>())
+                            {
+                                range_hdr = Some((s, e));
+                            }
+                        }
+                        let blob = match path {
+                            "/disc.iso" => &iso_srv,
+                            "/disc.rvz" => &rvz_srv,
+                            _ => {
+                                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n");
+                                continue;
+                            }
+                        };
+                        req_srv.fetch_add(1, Ordering::SeqCst);
+                        if let Some((start, end)) = range_hdr {
+                            let end = end.min(blob.len().saturating_sub(1));
+                            let slice = &blob[start..=end];
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(slice);
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                blob.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(blob);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        struct HttpRangeReadAt {
+            addr: std::net::SocketAddr,
+            path: &'static str,
+            len: u64,
+        }
+
+        impl ReadAt for HttpRangeReadAt {
+            fn size(&self) -> u64 {
+                self.len
+            }
+
+            fn read_at(&self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                let end = offset + bytes.len() as u64 - 1;
+                let mut stream = TcpStream::connect(self.addr)?;
+                let req = format!(
+                    "GET {} HTTP/1.1\r\nHost: localhost\r\nRange: bytes={}-{}\r\nConnection: close\r\n\r\n",
+                    self.path, offset, end
+                );
+                stream.write_all(req.as_bytes())?;
+                let mut reader = BufReader::new(stream);
+                let mut status = String::new();
+                reader.read_line(&mut status)?;
+                if !status.contains("206") {
+                    return Err(std::io::Error::other(format!("unexpected HTTP status: {status}")));
+                }
+                loop {
+                    let mut hdr = String::new();
+                    reader.read_line(&mut hdr)?;
+                    if hdr == "\r\n" || hdr.is_empty() {
+                        break;
+                    }
+                }
+                reader.read_exact(bytes)
+            }
+        }
+
+        // 1. Stream raw ISO over HTTP Range requests.
+        let iso_http: Arc<dyn ReadAt> =
+            Arc::new(HttpRangeReadAt { addr, path: "/disc.iso", len: iso.len() as u64 });
+        let mut iso_img = DiscImage::open_stream(iso_http).expect("open HTTP ISO");
+        assert_eq!(iso_img.identify(None).unwrap().id, "GTST01");
+        let mut full_iso = vec![0u8; iso.len()];
+        iso_img.as_drive_mut().unwrap().read_bytes(0, &mut full_iso).expect("read HTTP ISO");
+        assert_eq!(full_iso, iso);
+
+        // 2. Stream Zstd-compressed RVZ (including LFG junk chunk) over HTTP Range requests.
+        let rvz_http: Arc<dyn ReadAt> =
+            Arc::new(HttpRangeReadAt { addr, path: "/disc.rvz", len: rvz.len() as u64 });
+        let mut rvz_img = DiscImage::open_stream(Arc::clone(&rvz_http)).expect("open HTTP RVZ");
+        let rvz_id = rvz_img.identify(None).expect("identify HTTP RVZ");
+        assert_eq!(rvz_id.format, DiscFormat::Rvz);
+        assert_eq!(rvz_id.id, "GTST01");
+        let drive = rvz_img.as_drive_mut().unwrap();
+        let boot = BootHeader::read_from(drive).unwrap();
+        let fst = Fst::read_from(drive, &boot).unwrap();
+        assert_eq!(fst.read_file(drive, "data/hello.txt").unwrap(), b"GC-FST-TEST!");
+        // Read the LFG-packed final chunk (0x18000..0x20000) and confirm literal prefix + deterministic LFG bytes!
+        let mut tail = vec![0u8; 0x8000];
+        drive.read_bytes(0x18000, &mut tail).expect("read LFG-packed RVZ chunk over HTTP");
+        assert_eq!(&tail[..64], &iso[0x18000..0x18040]);
+
+        let id_direct = identify_stream(rvz_http).expect("identify_stream over HTTP");
+        assert_eq!(id_direct, rvz_id);
+
+        assert!(req_count.load(Ordering::SeqCst) > 0);
+        stop.store(true, Ordering::Relaxed);
+        let _ = server.join();
     }
 }
