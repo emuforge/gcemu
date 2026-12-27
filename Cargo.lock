@@ -863,6 +863,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gc-dsp-jit"
+version = "0.1.0"
+dependencies = [
+ "forge-jit-memory",
+ "gc-dsp",
+ "gc-types",
+]
+
+[[package]]
 name = "gc-dvd"
 version = "0.1.0"
 dependencies = [

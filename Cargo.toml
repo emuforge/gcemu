@@ -30,6 +30,7 @@ gc-cpu = { path = "crates/gc-cpu" }
 gc-jit = { path = "crates/gc-jit" }
 gc-bus = { path = "crates/gc-bus" }
 gc-dsp = { path = "crates/gc-dsp" }
+gc-dsp-jit = { path = "crates/gc-dsp-jit" }
 gc-gx = { path = "crates/gc-gx" }
 gc-gx-vk = { path = "crates/gc-gx-vk" }
 gc-dvd = { path = "crates/gc-dvd" }
