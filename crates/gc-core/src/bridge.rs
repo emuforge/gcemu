@@ -7,7 +7,7 @@ use gc_bus::{
     MemoryInterface, PiAction, ProcessorInterface, SerialInterface, VideoInterface,
 };
 use gc_dsp::Dsp;
-use gc_dvd::{DiscImage, DvdInterface};
+use gc_dvd::{DiCatchUpResult, DiscImage, DvdInterface};
 use gc_gx::cp::{ctrl_bits as cp_ctrl, reg as cp_reg};
 use gc_gx::{BpState, CpState, DrawPacket, EfbCopyRequest, GxEventSink, PeState, XfState};
 use gc_ipl::ExiIplDevice;
@@ -153,6 +153,11 @@ impl ExiDevice for IplExiAdapter<'_> {
     }
 }
 
+/// Minimum Gekko cycle delay before asserting `PE_TOKEN` / `PE_FINISH` onto PI
+/// (matching Dolphin `PixelEngine.cpp` single-core minimum delay so `GXSetDrawDone`
+/// / `GXSetDrawSync` can arm software wait flags after the WGP flush).
+pub const PE_IRQ_DELAY_CYCLES: Cycle = 500;
+
 /// Concrete zero-allocation [`Bus`] bridge wiring `Gekko` to `BusState`,
 /// `DvdInterface` + `DiscImage`, `Dsp`, `ActiveGx` (plus an optional external
 /// [`GxEventSink`]), and `ExiIplDevice`.
@@ -174,6 +179,12 @@ pub struct CoreBus<'a, 's> {
     /// Physical MEM1 `(addr, len)` ranges dirtied by DMA writes during this slice
     /// so `GekkoJit` can invalidate any overlapping compiled code blocks.
     pub dma_dirty: &'a mut Vec<(u32, u32)>,
+    /// Earliest Gekko cycle at which a latched `PE_TOKEN` IRQ may assert onto PI.
+    pub pe_token_ready_at: &'a mut Cycle,
+    /// Earliest Gekko cycle at which a latched `PE_FINISH` IRQ may assert onto PI.
+    pub pe_finish_ready_at: &'a mut Cycle,
+    /// Set to `true` when `PI_FIFO_RESET` (`GXAbortFrame`) requests `Gekko::wgp_reset`.
+    pub wgp_reset_requested: bool,
     /// True once VI completes a video field during the current step.
     pub field_ready: bool,
     /// Parity of the most recently completed VI field (`true` = even/bottom).
@@ -267,9 +278,9 @@ impl CoreBus<'_, '_> {
         }
     }
 
-    /// Synchronizes all peripheral interrupt lines onto `PI_INTERRUPT_CAUSE`.
+    /// Synchronizes all peripheral interrupt lines onto `PI_INTERRUPT_CAUSE` at `now`.
     #[inline]
-    pub fn sync_irqs(&mut self) {
+    pub fn sync_irqs(&mut self, now: Cycle) {
         self.bus.pi.set_irq(PiIrq::VI, self.bus.vi.irq_pending());
         self.bus.pi.set_irq(PiIrq::SI, self.bus.si.irq_pending());
         self.bus.pi.set_irq(PiIrq::EXI, self.bus.exi.irq_pending(None));
@@ -277,10 +288,22 @@ impl CoreBus<'_, '_> {
         self.bus.pi.set_irq(PiIrq::DI, self.di.irq_pending());
         self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
         self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
-        let gx_mask = self.gx.irq_mask();
-        self.bus.pi.set_irq(PiIrq::CP, (gx_mask & PiIrq::CP) != 0);
-        self.bus.pi.set_irq(PiIrq::PE_TOKEN, (gx_mask & PiIrq::PE_TOKEN) != 0);
-        self.bus.pi.set_irq(PiIrq::PE_FINISH, (gx_mask & PiIrq::PE_FINISH) != 0);
+        self.sync_gx_irqs(now);
+    }
+
+    /// Earliest upcoming deferred PE IRQ cycle strictly after `now`, or `NEVER`.
+    #[inline]
+    #[must_use]
+    fn pe_next_event(&self, now: Cycle) -> Cycle {
+        let pe = &self.gx.gx_state().pe;
+        let mut evt = NEVER;
+        if pe.token_irq && *self.pe_token_ready_at > now {
+            evt = evt.min(*self.pe_token_ready_at);
+        }
+        if pe.finish_irq && *self.pe_finish_ready_at > now {
+            evt = evt.min(*self.pe_finish_ready_at);
+        }
+        evt
     }
 
     /// Refreshes the unified scheduler deadline from all attached subsystems.
@@ -300,11 +323,10 @@ impl CoreBus<'_, '_> {
             .scheduler
             .schedule_at(EventKind::ExiMemcardBDma, self.bus.exi.memcards[1].dma_done_at);
         self.bus.scheduler.schedule_at(EventKind::AiStream, NEVER);
-        let ext = self.di.next_event().min(self.dsp.next_event());
-        self.bus.scheduler.schedule_at(EventKind::External, ext);
+        self.refresh_external_deadline(self.bus.cycle);
     }
 
-    /// Earliest upcoming hardware event across VI, EXI, DI, and DSP.
+    /// Earliest upcoming hardware event across VI, EXI, DI, DSP, and deferred PE IRQs.
     #[inline]
     #[must_use]
     pub fn next_event(&self) -> Cycle {
@@ -312,39 +334,74 @@ impl CoreBus<'_, '_> {
     }
 
     /// Drains pending GP FIFO commands from MEM1 into either the attached
-    /// external [`GxEventSink`] or the built-in 1x [`SoftwareGx`] renderer.
-    fn drain_gp_fifo(&mut self) {
+    /// external [`GxEventSink`] or the active GX renderer, scheduling newly
+    /// latched `PE_TOKEN`/`PE_FINISH` interrupts after [`PE_IRQ_DELAY_CYCLES`].
+    fn drain_gp_fifo(&mut self, now: Cycle) {
         if (self.gx.gx_state().cp.ctrl & cp_ctrl::GP_READ_ENABLE) == 0
             || self.gx.gx_state().cp.fifo_rw_distance < 32
         {
+            self.sync_gx_irqs(now);
             return;
         }
+        let had_token_irq = self.gx.gx_state().pe.token_irq;
+        let had_finish_irq = self.gx.gx_state().pe.finish_irq;
         if let Some(sink) = &mut self.gx_sink {
             let mut wrapper = SinkRef(&mut **sink);
             self.gx.frontend_mut().process_gp_fifo_to(&mut self.bus.mem.mem1, &mut wrapper);
         } else {
             self.gx.process_gp_fifo(&mut self.bus.mem.mem1);
         }
-        self.sync_gx_irqs();
+        self.note_new_pe_irqs(had_token_irq, had_finish_irq, now);
     }
 
     /// Feeds raw FIFO bytes directly into the GX frontend and active sink.
-    fn submit_direct_fifo(&mut self, bytes: &[u8]) {
+    fn submit_direct_fifo(&mut self, bytes: &[u8], now: Cycle) {
+        let had_token_irq = self.gx.gx_state().pe.token_irq;
+        let had_finish_irq = self.gx.gx_state().pe.finish_irq;
         if let Some(sink) = &mut self.gx_sink {
             let mut wrapper = SinkRef(&mut **sink);
             self.gx.frontend_mut().submit_fifo_to(bytes, &mut self.bus.mem.mem1, &mut wrapper);
         } else {
             self.gx.submit_fifo_with_mem(bytes, &mut self.bus.mem.mem1);
         }
-        self.sync_gx_irqs();
+        self.note_new_pe_irqs(had_token_irq, had_finish_irq, now);
     }
 
     #[inline]
-    fn sync_gx_irqs(&mut self) {
+    fn note_new_pe_irqs(&mut self, had_token_irq: bool, had_finish_irq: bool, now: Cycle) {
+        let pe = &self.gx.gx_state().pe;
+        if !had_token_irq && pe.token_irq {
+            *self.pe_token_ready_at = now.saturating_add(PE_IRQ_DELAY_CYCLES);
+        }
+        if !had_finish_irq && pe.finish_irq {
+            *self.pe_finish_ready_at = now.saturating_add(PE_IRQ_DELAY_CYCLES);
+        }
+        self.sync_gx_irqs(now);
+        self.refresh_external_deadline(now);
+    }
+
+    #[inline]
+    fn sync_gx_irqs(&mut self, now: Cycle) {
         let gx_mask = self.gx.irq_mask();
+        let token_ready = (gx_mask & PiIrq::PE_TOKEN) != 0 && now >= *self.pe_token_ready_at;
+        let finish_ready = (gx_mask & PiIrq::PE_FINISH) != 0 && now >= *self.pe_finish_ready_at;
         self.bus.pi.set_irq(PiIrq::CP, (gx_mask & PiIrq::CP) != 0);
-        self.bus.pi.set_irq(PiIrq::PE_TOKEN, (gx_mask & PiIrq::PE_TOKEN) != 0);
-        self.bus.pi.set_irq(PiIrq::PE_FINISH, (gx_mask & PiIrq::PE_FINISH) != 0);
+        self.bus.pi.set_irq(PiIrq::PE_TOKEN, token_ready);
+        self.bus.pi.set_irq(PiIrq::PE_FINISH, finish_ready);
+    }
+
+    /// Applies completed DI DMA SMC ranges and DTK ADPCM blocks from a DI catch-up.
+    #[inline]
+    fn apply_di_catch_up(&mut self, res: DiCatchUpResult) {
+        if let Some(range) = res.completed_dma {
+            self.dma_dirty.push(range);
+        }
+        if res.dtk_filter_reset {
+            self.dsp.dtk_adpcm.reset();
+        }
+        for block in &res.dtk_blocks {
+            self.dsp.push_dtk_adpcm_block(block);
+        }
     }
 
     /// Advances all Flipper peripherals lazily up to Gekko cycle `to`.
@@ -388,14 +445,16 @@ impl CoreBus<'_, '_> {
                     );
                 }
                 EventKind::External => {
-                    self.di.catch_up(at);
+                    self.di.set_dtk_sample_rate(self.dsp.ai.ais_sample_rate());
+                    let drive = self.disc.as_mut().and_then(DiscImage::as_drive_mut);
+                    let di_res = self.di.catch_up_with_dma(at, &mut self.bus.mem, drive);
+                    self.apply_di_catch_up(di_res);
                     self.dsp.catch_up(at, &mut self.bus.mem);
-                    let ext = self.di.next_event().min(self.dsp.next_event());
-                    self.bus.scheduler.schedule_at(EventKind::External, ext);
+                    self.refresh_external_deadline(at);
                 }
                 EventKind::AiStream | EventKind::SiTransfer => {}
             }
-            self.sync_irqs();
+            self.sync_irqs(at);
         }
         self.bus.scheduler.advance_now(to);
         self.bus.cycle = to;
@@ -415,7 +474,7 @@ impl CoreBus<'_, '_> {
     fn read_mmio16(&mut self, phys: u32, now: Cycle) -> u16 {
         match phys & 0xFFFF_FC00 {
             CP_BASE => self.gx.read_cp_mmio16((phys - CP_BASE) as u16),
-            PE_BASE => self.gx.read_pe_mmio16((phys - PE_BASE) as u16),
+            PE_BASE => self.gx.read_pe_mmio16_mut((phys - PE_BASE) as u16),
             VI_BASE => self.bus.vi.read16(phys - VI_BASE, now),
             PI_BASE => self.bus.pi.read16(phys - PI_BASE),
             MI_BASE => self.bus.mi.read16(phys - MI_BASE),
@@ -429,7 +488,7 @@ impl CoreBus<'_, '_> {
                 }
                 let val = self.dsp.read_mmio16((phys - DSP_BASE) as u16, now);
                 self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
-                self.refresh_external_deadline();
+                self.refresh_external_deadline(now);
                 val
             }
             SI_BASE => {
@@ -456,9 +515,13 @@ impl CoreBus<'_, '_> {
             PI_BASE => self.bus.pi.read32(phys - PI_BASE),
             MI_BASE => self.bus.mi.read32(phys - MI_BASE),
             DI_BASE => {
+                self.di.set_dtk_sample_rate(self.dsp.ai.ais_sample_rate());
+                let drive = self.disc.as_mut().and_then(DiscImage::as_drive_mut);
+                let di_res = self.di.catch_up_with_dma(now, &mut self.bus.mem, drive);
+                self.apply_di_catch_up(di_res);
                 let v = self.di.read_reg32(phys - DI_BASE, now);
                 self.bus.pi.set_irq(PiIrq::DI, self.di.irq_pending());
-                self.refresh_external_deadline();
+                self.refresh_external_deadline(now);
                 v
             }
             SI_BASE => {
@@ -475,10 +538,52 @@ impl CoreBus<'_, '_> {
             AI_BASE => {
                 let v = self.dsp.read_ai_mmio32((phys - AI_BASE) as u16, now);
                 self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
-                self.refresh_external_deadline();
+                self.refresh_external_deadline(now);
                 v
             }
             _ => 0,
+        }
+    }
+
+    #[cold]
+    fn write_mmio8(&mut self, phys: u32, value: u8, now: Cycle) {
+        if (GX_FIFO_PHYSICAL_BASE..GX_FIFO_PHYSICAL_BASE + 0x100).contains(&phys) {
+            self.submit_direct_fifo(&[value], now);
+            return;
+        }
+        match phys & 0xFFFF_FC00 {
+            VI_BASE => {
+                let off = phys - VI_BASE;
+                let half_off = off & !1;
+                let cur = self.bus.vi.read16(half_off, now);
+                let next = if (off & 1) == 0 {
+                    (cur & 0x00FF) | (u16::from(value) << 8)
+                } else {
+                    (cur & 0xFF00) | u16::from(value)
+                };
+                self.bus.vi.write16(half_off, next, now);
+                self.bus.pi.set_irq(PiIrq::VI, self.bus.vi.irq_pending());
+                self.bus.scheduler.schedule_at(EventKind::ViHalfLine, self.bus.vi.next_event());
+            }
+            MI_BASE => {
+                let off = phys - MI_BASE;
+                let half_off = off & !1;
+                let cur = self.bus.mi.read16(half_off);
+                let next = if (off & 1) == 0 {
+                    (cur & 0x00FF) | (u16::from(value) << 8)
+                } else {
+                    (cur & 0xFF00) | u16::from(value)
+                };
+                self.bus.mi.write16(half_off, next);
+                self.bus.pi.set_irq(PiIrq::MI, self.bus.mi.irq_pending());
+            }
+            SI_BASE => {
+                let off = phys - SI_BASE;
+                if (gc_bus::si::reg::IO_BUFFER..gc_bus::si::reg::IO_BUFFER + 128).contains(&off) {
+                    self.bus.si.io_buffer[(off - gc_bus::si::reg::IO_BUFFER) as usize] = value;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -491,19 +596,29 @@ impl CoreBus<'_, '_> {
                 if matches!(
                     off & 0x7E,
                     cp_reg::CTRL
+                        | cp_reg::CLEAR
                         | cp_reg::FIFO_RW_DIST_HI
                         | cp_reg::FIFO_WRITE_PTR_HI
+                        | cp_reg::FIFO_BP_LO
                         | cp_reg::FIFO_BP_HI
                         | cp_reg::FIFO_READ_PTR_HI
                 ) {
-                    self.drain_gp_fifo();
+                    self.drain_gp_fifo(now);
                 } else {
-                    self.sync_gx_irqs();
+                    self.sync_gx_irqs(now);
                 }
             }
             PE_BASE => {
                 self.gx.write_pe_mmio16((phys - PE_BASE) as u16, value);
-                self.sync_gx_irqs();
+                let pe = &self.gx.gx_state().pe;
+                if !pe.token_irq {
+                    *self.pe_token_ready_at = 0;
+                }
+                if !pe.finish_irq {
+                    *self.pe_finish_ready_at = 0;
+                }
+                self.sync_gx_irqs(now);
+                self.refresh_external_deadline(now);
             }
             VI_BASE => {
                 self.bus.vi.write16(phys - VI_BASE, value, now);
@@ -531,10 +646,12 @@ impl CoreBus<'_, '_> {
                 }
                 self.bus.pi.set_irq(PiIrq::DSP, self.dsp.irq_pending());
                 self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
-                self.refresh_external_deadline();
+                self.refresh_external_deadline(now);
             }
             SI_BASE => {
-                self.bus.si.write16(phys - SI_BASE, value);
+                self.bus.si.write16_with_pads(phys - SI_BASE, value, &self.bus.pads);
+                self.bus.vi.si_poll_x_lines = self.bus.si.poll_x_lines();
+                self.bus.pi.set_irq(PiIrq::SI, self.bus.si.irq_pending());
             }
             _ => {}
         }
@@ -555,17 +672,15 @@ impl CoreBus<'_, '_> {
             PI_BASE => match self.bus.pi.write32(phys - PI_BASE, value) {
                 PiAction::None => {}
                 PiAction::ResetFifo => {
-                    self.gx.gx_state_mut().cp.reset();
+                    self.gx.gx_state_mut().cp.reset_fifo();
                     self.gx.gx_state_mut().fifo.clear();
-                    self.sync_gx_irqs();
+                    self.wgp_reset_requested = true;
+                    self.sync_gx_irqs(now);
                 }
                 PiAction::ResetDvdDrive => {
                     self.di.reset();
-                    if let Some(drive) = self.disc.as_mut().and_then(DiscImage::as_drive_mut) {
-                        self.di.mount_disc(drive.disc_size());
-                    }
                     self.bus.pi.set_irq(PiIrq::DI, self.di.irq_pending());
-                    self.refresh_external_deadline();
+                    self.refresh_external_deadline(now);
                 }
             },
             MI_BASE => {
@@ -573,25 +688,15 @@ impl CoreBus<'_, '_> {
                 self.bus.pi.set_irq(PiIrq::MI, self.bus.mi.irq_pending());
             }
             DI_BASE => {
+                self.di.set_dtk_sample_rate(self.dsp.ai.ais_sample_rate());
                 let off = phys - DI_BASE;
-                let is_di_dma_start = (off & 0x3C) == gc_dvd::reg::CR
-                    && (value & gc_dvd::cr_bits::TSTART) != 0
-                    && (value & gc_dvd::cr_bits::DMA) != 0
-                    && (value & gc_dvd::cr_bits::RW) == 0;
-                let di_mar = if is_di_dma_start {
-                    self.di.read_reg32(gc_dvd::reg::MAR, now) & 0x01FF_FFFF
-                } else {
-                    0
-                };
-                let di_len =
-                    if is_di_dma_start { self.di.read_reg32(gc_dvd::reg::LENGTH, now) } else { 0 };
                 let drive = self.disc.as_mut().and_then(DiscImage::as_drive_mut);
                 self.di.write_reg32(off, value, now, &mut self.bus.mem, drive);
-                if is_di_dma_start && di_len > 0 {
-                    self.dma_dirty.push((di_mar, di_len));
+                if let Some(range) = self.di.take_completed_dma() {
+                    self.dma_dirty.push(range);
                 }
                 self.bus.pi.set_irq(PiIrq::DI, self.di.irq_pending());
-                self.refresh_external_deadline();
+                self.refresh_external_deadline(now);
             }
             SI_BASE => {
                 self.bus.si.write32(phys - SI_BASE, value, &self.bus.pads);
@@ -636,19 +741,20 @@ impl CoreBus<'_, '_> {
             }
             AI_BASE => {
                 self.dsp.write_ai_mmio32((phys - AI_BASE) as u16, value, now);
+                self.di.set_dtk_sample_rate(self.dsp.ai.ais_sample_rate());
                 self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
-                self.refresh_external_deadline();
+                self.refresh_external_deadline(now);
             }
             GX_FIFO_PHYSICAL_BASE => {
-                self.submit_direct_fifo(&value.to_be_bytes());
+                self.submit_direct_fifo(&value.to_be_bytes(), now);
             }
             _ => {}
         }
     }
 
     #[inline]
-    fn refresh_external_deadline(&mut self) {
-        let ext = self.di.next_event().min(self.dsp.next_event());
+    fn refresh_external_deadline(&mut self, now: Cycle) {
+        let ext = self.di.next_event().min(self.dsp.next_event()).min(self.pe_next_event(now));
         self.bus.scheduler.schedule_at(EventKind::External, ext);
     }
 }
@@ -711,15 +817,21 @@ impl Bus for CoreBus<'_, '_> {
     }
 
     #[inline]
-    fn write8(&mut self, addr: u32, value: u8, _now: Cycle) -> Cost {
+    fn write8(&mut self, addr: u32, value: u8, now: Cycle) -> Cost {
         if let Some(off) = Self::mem1_offset(addr, 1) {
             self.bus.mem.write_mem1_u8(off, value);
             return 0;
         }
-        if let Some(phys) = Self::mmio_addr(addr)
-            && (GX_FIFO_PHYSICAL_BASE..GX_FIFO_PHYSICAL_BASE + 0x100).contains(&phys)
-        {
-            self.submit_direct_fifo(&[value]);
+        if let Some(phys) = Self::mmio_addr(addr) {
+            self.write_mmio8(phys, value, now);
+            return 0;
+        }
+        if let Some(efb) = Self::efb_addr(addr) {
+            let aligned = efb & !3;
+            let shift = (3 - (efb & 3)) * 8;
+            let cur = self.gx.read_efb32(aligned);
+            let next = (cur & !(0xFFu32 << shift)) | (u32::from(value) << shift);
+            self.gx.write_efb32(aligned, next);
         }
         0
     }
@@ -732,7 +844,7 @@ impl Bus for CoreBus<'_, '_> {
         }
         if let Some(phys) = Self::mmio_addr(addr) {
             if (GX_FIFO_PHYSICAL_BASE..GX_FIFO_PHYSICAL_BASE + 0x100).contains(&phys) {
-                self.submit_direct_fifo(&value.to_be_bytes());
+                self.submit_direct_fifo(&value.to_be_bytes(), now);
                 return 0;
             }
             self.write_mmio16(phys, value, now);
@@ -778,15 +890,15 @@ impl Bus for CoreBus<'_, '_> {
     }
 
     #[inline]
-    fn write_gather_pipe(&mut self, burst: &[u8; 32], _now: Cycle) {
+    fn write_gather_pipe(&mut self, burst: &[u8; 32], now: Cycle) {
         if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 {
-            self.submit_direct_fifo(burst);
+            self.submit_direct_fifo(burst, now);
             return;
         }
         let wptr = self.bus.pi.advance_fifo_wptr();
         self.bus.mem.write_mem1(wptr, burst);
         self.gx.gx_state_mut().cp.notify_wgp_burst();
-        self.drain_gp_fifo();
+        self.drain_gp_fifo(now);
     }
 
     #[inline]

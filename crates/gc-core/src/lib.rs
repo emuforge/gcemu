@@ -96,6 +96,10 @@ pub struct Machine {
     apploader_reports: Vec<String>,
     /// Reusable DMA dirty-range staging list for JIT SMC invalidation.
     dma_dirty: Vec<(u32, u32)>,
+    /// Earliest Gekko cycle at which a latched `PE_TOKEN` IRQ may assert onto PI.
+    pe_token_ready_at: Cycle,
+    /// Earliest Gekko cycle at which a latched `PE_FINISH` IRQ may assert onto PI.
+    pe_finish_ready_at: Cycle,
     /// Reusable RGBA8 framebuffer populated on every [`Self::step_frame`].
     framebuffer_rgba: Vec<u8>,
     /// Framebuffer width in pixels from the most recent frame.
@@ -145,6 +149,8 @@ impl Machine {
             boot_summary: None,
             apploader_reports: Vec::new(),
             dma_dirty: Vec::with_capacity(16),
+            pe_token_ready_at: 0,
+            pe_finish_ready_at: 0,
             framebuffer_rgba: Vec::with_capacity(640 * 528 * 4),
             fb_width: 0,
             fb_height: 0,
@@ -152,8 +158,9 @@ impl Machine {
             last_field_even: false,
             frame_count: 0,
         };
+        let now = machine.cpu.cycles;
         machine.with_bridge(|b| {
-            b.sync_irqs();
+            b.sync_irqs(now);
             b.refresh_deadline();
         });
         machine
@@ -171,10 +178,17 @@ impl Machine {
             ipl: &mut self.ipl,
             gx_sink: None,
             dma_dirty: &mut self.dma_dirty,
+            pe_token_ready_at: &mut self.pe_token_ready_at,
+            pe_finish_ready_at: &mut self.pe_finish_ready_at,
+            wgp_reset_requested: false,
             field_ready: false,
             last_field_even: self.last_field_even,
         };
-        f(&mut bridge)
+        let res = f(&mut bridge);
+        if bridge.wgp_reset_requested {
+            self.cpu.wgp_reset();
+        }
+        res
     }
 
     /// Initializes or switches the Flipper GX rendering backend (`Automatic`,
@@ -377,6 +391,19 @@ impl Machine {
         &mut self.bus.exi.memcards[slot.min(1)]
     }
 
+    /// Synchronizes the 12-byte Memory Card flash ID and checksum in IPL SRAM
+    /// for `slot` (`0` = Slot A, `1` = Slot B) from the mounted card header
+    /// (matching Dolphin `EXI_DeviceMemoryCard.cpp:129-133`).
+    fn sync_memcard_flash_id(&mut self, slot: usize) {
+        let idx = slot.min(1);
+        if let Some(data) = self.bus.exi.memcards[idx].data()
+            && data.len() >= 20
+            && let Ok(hdr) = <[u8; 20]>::try_from(&data[..20])
+        {
+            self.ipl.sram.set_card_flash_id(idx, &hdr);
+        }
+    }
+
     /// Inserts a freshly formatted 16 MiB GameCube Memory Card into Slot A (`0`) or Slot B (`1`).
     pub fn insert_formatted_memcard(&mut self, slot: usize) {
         let idx = slot.min(1);
@@ -388,6 +415,7 @@ impl Machine {
             lang,
             u64::from(self.power_on.rtc_gc_secs),
         );
+        self.sync_memcard_flash_id(idx);
     }
 
     /// Loads an existing 16 MiB raw memory card image into Slot A (`0`) or Slot B (`1`).
@@ -395,7 +423,10 @@ impl Machine {
     /// # Errors
     /// Returns an error if `bytes.len() != MEMCARD_16MB_BYTES`.
     pub fn load_memcard_image(&mut self, slot: usize, bytes: Vec<u8>) -> Result<(), String> {
-        self.bus.exi.memcards[slot.min(1)].load_image(bytes)
+        let idx = slot.min(1);
+        self.bus.exi.memcards[idx].load_image(bytes)?;
+        self.sync_memcard_flash_id(idx);
+        Ok(())
     }
 
     /// Ejects the memory card in Slot A (`0`) or Slot B (`1`).
@@ -494,8 +525,9 @@ impl Machine {
         self.disc = Some(image);
         self.identity = Some(identity.clone());
         self.di.swap_disc(disc_size);
+        let now = self.cpu.cycles;
         self.with_bridge(|b| {
-            b.sync_irqs();
+            b.sync_irqs(now);
             b.refresh_deadline();
         });
         Ok(identity)
@@ -548,16 +580,21 @@ impl Machine {
         self.dsp.reset();
         self.gx.reset();
         self.ipl.reset(power_on, self.video);
+        self.sync_memcard_flash_id(0);
+        self.sync_memcard_flash_id(1);
         self.apploader_reports.clear();
         self.dma_dirty.clear();
+        self.pe_token_ready_at = 0;
+        self.pe_finish_ready_at = 0;
         self.framebuffer_rgba.clear();
         self.fb_width = 0;
         self.fb_height = 0;
         self.audio_samples.clear();
         self.last_field_even = false;
         self.frame_count = 0;
+        let now = self.cpu.cycles;
         self.with_bridge(|b| {
-            b.sync_irqs();
+            b.sync_irqs(now);
             b.refresh_deadline();
         });
     }
@@ -579,6 +616,9 @@ impl Machine {
                     ipl: &mut self.ipl,
                     gx_sink: None,
                     dma_dirty: &mut self.dma_dirty,
+                    pe_token_ready_at: &mut self.pe_token_ready_at,
+                    pe_finish_ready_at: &mut self.pe_finish_ready_at,
+                    wgp_reset_requested: false,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -597,6 +637,9 @@ impl Machine {
                     ipl: &mut self.ipl,
                     gx_sink: None,
                     dma_dirty: &mut self.dma_dirty,
+                    pe_token_ready_at: &mut self.pe_token_ready_at,
+                    pe_finish_ready_at: &mut self.pe_finish_ready_at,
+                    wgp_reset_requested: false,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -616,6 +659,9 @@ impl Machine {
                     ipl: &mut self.ipl,
                     gx_sink: None,
                     dma_dirty: &mut self.dma_dirty,
+                    pe_token_ready_at: &mut self.pe_token_ready_at,
+                    pe_finish_ready_at: &mut self.pe_finish_ready_at,
+                    wgp_reset_requested: false,
                     field_ready: false,
                     last_field_even: self.last_field_even,
                 };
@@ -672,6 +718,9 @@ impl Machine {
                 ipl: &mut self.ipl,
                 gx_sink,
                 dma_dirty: &mut self.dma_dirty,
+                pe_token_ready_at: &mut self.pe_token_ready_at,
+                pe_finish_ready_at: &mut self.pe_finish_ready_at,
+                wgp_reset_requested: false,
                 field_ready: false,
                 last_field_even: self.last_field_even,
             };
@@ -684,6 +733,10 @@ impl Machine {
                     let _ = self.jit.run_slice(&mut self.cpu, &mut bridge, slice_end);
                 } else {
                     let _ = self.cpu.run_slice(&mut bridge, slice_end);
+                }
+                if bridge.wgp_reset_requested {
+                    bridge.wgp_reset_requested = false;
+                    self.cpu.wgp_reset();
                 }
                 bridge.catch_up(self.cpu.cycles);
 
@@ -845,9 +898,12 @@ impl Stateful for Machine {
             if io.loading() {
                 self.jit.clear();
                 self.dma_dirty.clear();
+                self.pe_token_ready_at = 0;
+                self.pe_finish_ready_at = 0;
                 self.audio_samples.clear();
+                let now = self.cpu.cycles;
                 self.with_bridge(|b| {
-                    b.sync_irqs();
+                    b.sync_irqs(now);
                     b.refresh_deadline();
                 });
             }
@@ -992,6 +1048,9 @@ mod tests {
                 ipl: &mut machine.ipl,
                 gx_sink: Some(&mut sink),
                 dma_dirty: &mut machine.dma_dirty,
+                pe_token_ready_at: &mut machine.pe_token_ready_at,
+                pe_finish_ready_at: &mut machine.pe_finish_ready_at,
+                wgp_reset_requested: false,
                 field_ready: false,
                 last_field_even: false,
             };
@@ -1050,5 +1109,94 @@ mod tests {
         machine.unload();
         assert!(machine.identity.is_none());
         assert!(machine.disc.is_none());
+    }
+
+    #[test]
+    fn memcard_mount_syncs_sram_flash_id_and_survives_reset() {
+        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        let default_sram = machine.ipl.sram.raw;
+        machine.insert_formatted_memcard(0);
+        let after_mount = machine.ipl.sram.raw;
+        assert_ne!(after_mount, default_sram, "mounting Slot A must sync SRAM flash_id");
+
+        // Resetting hardware rebuilds IPL SRAM and must re-sync the mounted Slot A flash_id.
+        let _ = machine.reset(PowerOn::default()).expect("reset");
+        assert_eq!(machine.ipl.sram.raw, after_mount);
+    }
+
+    #[test]
+    fn pi_fifo_reset_preserves_cp_vcd_resets_wgp_and_pe_irqs_are_deferred() {
+        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        let _ = machine.load_bytes(build_mini_dol()).expect("DOL boot");
+
+        // Seed CP VCD/array state and partial WGP buffer, then write PI_FIFO_RESET.
+        machine.gx.gx_state_mut().cp.vcd_lo = 0x0000_0200;
+        machine.gx.gx_state_mut().cp.array_bases[0] = 0x0012_3400;
+        machine.cpu.write8(
+            &mut CoreBus {
+                bus: &mut machine.bus,
+                di: &mut machine.di,
+                disc: &mut machine.disc,
+                dsp: &mut machine.dsp,
+                gx: &mut machine.gx,
+                ipl: &mut machine.ipl,
+                gx_sink: None,
+                dma_dirty: &mut machine.dma_dirty,
+                pe_token_ready_at: &mut machine.pe_token_ready_at,
+                pe_finish_ready_at: &mut machine.pe_finish_ready_at,
+                wgp_reset_requested: false,
+                field_ready: false,
+                last_field_even: false,
+            },
+            0xCC00_8000,
+            0x00,
+        );
+        assert_eq!(machine.cpu.wgp_buffered_bytes(), 1);
+
+        machine.with_bridge(|b| {
+            b.write32(0xCC00_3018, 1, 100);
+        });
+        assert_eq!(machine.gx.gx_state().cp.vcd_lo, 0x0000_0200);
+        assert_eq!(machine.gx.gx_state().cp.array_bases[0], 0x0012_3400);
+        assert_eq!(machine.gx.gx_state().cp.ctrl, gc_gx::cp::ctrl_bits::GP_LINK_ENABLE);
+        assert_eq!(machine.cpu.wgp_buffered_bytes(), 0);
+
+        // Enable PE_FINISH IRQ and submit BP SETDRAWDONE (0x45) via WGP at cycle 1_000.
+        machine.with_bridge(|b| {
+            b.write32(0xCC00_3004, gc_types::PiIrq::PE_FINISH, 1_000);
+            b.write16(0xCC00_100A, gc_gx::pe::pe_ctrl_bits::FINISH_ENABLE, 1_000);
+            let mut burst = [0u8; 32];
+            burst[0] = gc_gx::opcode::LOAD_BP_REG;
+            burst[1] = 0x45; // BPMEM_SETDRAWDONE (low byte 0x02 triggers PE_FINISH)
+            burst[4] = 0x02;
+            b.write_gather_pipe(&burst, 1_000);
+            // Must NOT assert synchronously at 0-cycle delay!
+            assert!(!b.external_irq_pending());
+            assert!(b.next_event() <= 1_000 + bridge::PE_IRQ_DELAY_CYCLES);
+            // Advancing past PE_IRQ_DELAY_CYCLES delivers PE_FINISH cleanly.
+            b.catch_up(1_000 + bridge::PE_IRQ_DELAY_CYCLES);
+            assert!(b.external_irq_pending());
+        });
+    }
+
+    #[test]
+    fn pe_bbox_read_clears_bbox_active_and_write8_updates_efb_and_vi() {
+        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        machine.gx.gx_state_mut().pe.bbox_active = true;
+        machine.gx.gx_state_mut().pe.bbox = [10, 200, 20, 300];
+
+        machine.with_bridge(|b| {
+            assert_eq!(b.read16(0xCC00_1010, 0).0, 10);
+            assert!(!b.gx.gx_state().pe.bbox_active);
+
+            // 8-bit EFB write updates the targeted byte of pixel (0, 0).
+            b.write32(0xC800_0000, 0x0011_2233, 0);
+            b.write8(0xC800_0001, 0xAA, 0);
+            assert_eq!(b.read32(0xC800_0000, 0).0 & 0x00FF_FFFF, 0x00AA_2233);
+
+            // 8-bit SI_IO_BUFFER write updates byte cleanly.
+            b.write8(0xCC00_6481, 0x7E, 0);
+            assert_eq!(b.bus.si.io_buffer[1], 0x7E);
+        });
     }
 }

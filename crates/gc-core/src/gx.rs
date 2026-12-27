@@ -149,10 +149,17 @@ impl ActiveGx {
         self.gx_state_mut().cp.write_mmio16(offset, value);
     }
 
-    /// Reads a 16-bit PE MMIO register (`0x0C00_1000`).
+    /// Reads a 16-bit PE MMIO register (`0x0C00_1000`, side-effect-free).
     #[must_use]
     pub fn read_pe_mmio16(&self, offset: u16) -> u16 {
         self.gx_state().pe.read_mmio16(offset)
+    }
+
+    /// Reads a 16-bit PE MMIO register (`0x0C00_1000`), clearing `bbox_active`
+    /// on `PE_BBOX_*` reads to match Flipper hardware.
+    #[must_use]
+    pub fn read_pe_mmio16_mut(&mut self, offset: u16) -> u16 {
+        self.gx_state_mut().pe.read_mmio16_mut(offset)
     }
 
     /// Writes a 16-bit PE MMIO register (`0x0C00_1000`).

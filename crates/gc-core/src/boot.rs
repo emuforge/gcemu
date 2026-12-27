@@ -277,17 +277,14 @@ pub fn boot_disc_image(
         return Err(BootError::Apploader("apploader close returned null entry point".to_owned()));
     }
 
-    // Hand control cleanly to the game's main executable entry point at cycle 0.
+    // Hand control cleanly to the game's main executable entry point while preserving
+    // Apploader-initialized CPU/timebase/PI state (matching Dolphin `Boot_BS2Emu.cpp`).
     cpu.pc = session.game_entry;
     cpu.npc = session.game_entry;
     cpu.spr[spr::LR] = 0;
-    cpu.cycles = 0;
-    cpu.set_timebase(0);
-    cpu.set_decrementer(u32::MAX);
-    bridge.bus.cycle = 0;
-    bridge.bus.pi.mask = 0;
-    bridge.bus.pi.cause = gc_types::PiIrq::RST_BUTTON;
-    bridge.sync_irqs();
+    bridge.catch_up(cpu.cycles);
+    bridge.field_ready = false;
+    bridge.sync_irqs(cpu.cycles);
     bridge.refresh_deadline();
 
     summary.entry_pc = session.game_entry;
@@ -342,7 +339,7 @@ pub fn boot_standalone_dol(
     init_bs2_xf_defaults(bridge.gx);
     bridge.bus.pi.mask = 0;
     bridge.bus.pi.cause = gc_types::PiIrq::RST_BUTTON;
-    bridge.sync_irqs();
+    bridge.sync_irqs(cpu.cycles);
     bridge.refresh_deadline();
 
     Ok(BootSummary {
@@ -392,7 +389,7 @@ pub fn boot_standalone_elf(
     init_bs2_xf_defaults(bridge.gx);
     bridge.bus.pi.mask = 0;
     bridge.bus.pi.cause = gc_types::PiIrq::RST_BUTTON;
-    bridge.sync_irqs();
+    bridge.sync_irqs(cpu.cycles);
     bridge.refresh_deadline();
 
     Ok(BootSummary {
