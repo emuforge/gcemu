@@ -21,7 +21,9 @@ pub mod timing;
 
 pub use containers::{CISO_MAGIC, CisoReader, GCZ_MAGIC, GczReader, IsoReader};
 pub use di::{
-    DiCommand, DiInterrupt, DriveError, DriveState, DvdInterface, cr_bits, cvr_bits, reg, sr_bits,
+    DTK_BLOCK_CYCLES_32KHZ, DTK_BLOCK_CYCLES_48KHZ, DTK_BLOCK_SIZE, DTK_SAMPLES_PER_BLOCK,
+    DiCatchUpResult, DiCommand, DiInterrupt, DriveError, DriveState, DvdInterface, cr_bits,
+    cvr_bits, reg, sr_bits,
 };
 pub use exec::{DOL_HEADER_SIZE, DolImage, DolSection, ELF_MAGIC, ElfImage, ElfSegment};
 pub use lfg::{LaggedFibonacciGenerator, rvz_unpack};
@@ -574,8 +576,12 @@ mod tests {
         let done_at = di.next_event();
         assert!(done_at > 10 && done_at != gc_types::NEVER);
         assert!(lazy_matches_stepped(&di, 10, done_at + 10));
+        // Deferred DMA: MEM1 must not be written before completion.
+        assert_eq!(&mem.mem1[0x100..0x104], &[0, 0, 0, 0]);
 
-        di.catch_up(done_at);
+        let inq_res = di.catch_up_with_dma(done_at, &mut mem, Some(&mut drive));
+        assert_eq!(inq_res.completed_dma, Some((0x100, 0x20)));
+        assert_eq!(di.take_completed_dma(), Some((0x100, 0x20)));
         assert!(di.irq_pending());
         assert_eq!(di.read_reg32(reg::CR, done_at) & cr_bits::TSTART, 0);
         assert_eq!(di.read_reg32(reg::LENGTH, done_at), 0);
@@ -602,7 +608,9 @@ mod tests {
         let read_done = di.next_event();
         // Authentic console seek+read should take multiple milliseconds (> 1_000_000 cycles).
         assert!(read_done - t1 > 1_000_000);
-        di.catch_up(read_done);
+        assert_eq!(&mem.mem1[0x2000..0x200C], &[0u8; 12]);
+        let read_res = di.catch_up_with_dma(read_done, &mut mem, Some(&mut drive));
+        assert_eq!(read_res.completed_dma, Some((0x2000, 0x20)));
         assert!(di.irq_pending());
         assert_eq!(&mem.mem1[0x2000..0x200C], b"GC-FST-TEST!");
 
@@ -729,7 +737,8 @@ mod tests {
         di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, t1, &mut mem, Some(&mut drive));
         let t2 = di.next_event();
         assert_eq!(t2 - t1, 486); // Fast speed = 1 us
-        di.catch_up(t2);
+        let id_res = di.catch_up_with_dma(t2, &mut mem, Some(&mut drive));
+        assert_eq!(id_res.completed_dma, Some((0x0000, 0x20)));
         assert_eq!(di.drive_state(), DriveState::ReadyNoReadsMade);
         assert_eq!(&mem.mem1[0..6], b"GTST01");
 
@@ -781,6 +790,164 @@ mod tests {
         assert_eq!(di.read_reg32(reg::CR, t11 + 1) & cr_bits::TSTART, 0);
         assert_ne!(di.read_reg32(reg::SR, t11 + 1) & sr_bits::BRKINT, 0);
         assert!(di.irq_pending());
+    }
+
+    #[test]
+    fn di_reset_enters_disc_id_not_read_when_disc_mounted() {
+        let iso = build_synthetic_iso();
+        let mut drive = IsoReader::from_bytes(iso).unwrap();
+        let mut mem = TestMemory::new(0x10000);
+        let mut di = DvdInterface::new(DiscSpeed::Fast);
+        di.mount_disc(drive.disc_size());
+        assert_eq!(di.drive_state(), DriveState::Ready);
+
+        // Resetting the drive while a disc is inserted requires ReadDiscID before normal reads.
+        di.reset();
+        assert_eq!(di.drive_state(), DriveState::DiscIdNotRead);
+
+        di.write_reg32(reg::CMDBUF0, 0xA800_0000, 0, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF1, 0, 0, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF2, 0x20, 0, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::LENGTH, 0x20, 0, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, 0, &mut mem, Some(&mut drive));
+        let t = di.next_event();
+        let res = di.catch_up_with_dma(t, &mut mem, Some(&mut drive));
+        assert_eq!(res.completed_dma, None);
+        assert_eq!(di.error_code(), DriveError::NoDiscId);
+        assert_ne!(di.read_reg32(reg::SR, t) & sr_bits::DEINT, 0);
+    }
+
+    #[test]
+    fn di_deferred_dma_break_preserves_mem1_and_completion_zeroes_dilength() {
+        let iso = build_synthetic_iso();
+        let mut drive = IsoReader::from_bytes(iso).unwrap();
+        let mut mem = TestMemory::new(0x10000);
+        mem.mem1[0x3000..0x3040].fill(0xAA);
+
+        let mut di = DvdInterface::new(DiscSpeed::Fast);
+        di.mount_disc(drive.disc_size());
+        di.write_reg32(
+            reg::SR,
+            sr_bits::TCINTMASK | sr_bits::BRKINTMASK,
+            0,
+            &mut mem,
+            Some(&mut drive),
+        );
+
+        // Start a DMA read where cmdbuf[2] (0x20) < DI_LENGTH (0x40), then abort via BREAK.
+        di.write_reg32(reg::CMDBUF0, 0xA800_0000, 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF1, 0x10000 >> 2, 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF2, 0x20, 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::MAR, 0x0000_3000, 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::LENGTH, 0x40, 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, 10, &mut mem, Some(&mut drive));
+
+        // MEM1 must still hold the untouched sentinel before completion.
+        assert!(mem.mem1[0x3000..0x3040].iter().all(|&b| b == 0xAA));
+        assert_eq!(di.take_completed_dma(), None);
+
+        // Abort mid-transfer with DI_SR.BREAK: MEM1 must remain untouched.
+        di.write_reg32(
+            reg::SR,
+            sr_bits::BREAK | sr_bits::TCINTMASK | sr_bits::BRKINTMASK,
+            20,
+            &mut mem,
+            Some(&mut drive),
+        );
+        assert!(mem.mem1[0x3000..0x3040].iter().all(|&b| b == 0xAA));
+        assert_eq!(di.take_completed_dma(), None);
+        assert_ne!(di.read_reg32(reg::SR, 20) & sr_bits::BRKINT, 0);
+        assert_eq!(di.read_reg32(reg::LENGTH, 20), 0x40);
+
+        // Re-issue the same transfer and let it complete.
+        di.write_reg32(
+            reg::SR,
+            sr_bits::BRKINT | sr_bits::TCINTMASK | sr_bits::BRKINTMASK,
+            30,
+            &mut mem,
+            Some(&mut drive),
+        );
+        di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, 30, &mut mem, Some(&mut drive));
+        let done_at = di.next_event();
+        assert!(mem.mem1[0x3000..0x3040].iter().all(|&b| b == 0xAA));
+
+        let res = di.catch_up_with_dma(done_at, &mut mem, Some(&mut drive));
+        assert_eq!(res.completed_dma, Some((0x3000, 0x20)));
+        assert_eq!(di.take_completed_dma(), Some((0x3000, 0x20)));
+        assert_eq!(di.take_completed_dma(), None);
+        assert_eq!(&mem.mem1[0x3000..0x300C], b"GC-FST-TEST!");
+        assert!(mem.mem1[0x3020..0x3040].iter().all(|&b| b == 0xAA));
+        // Completion zeroes DI_LENGTH and advances DI_MAR by DI_LENGTH (matching Dolphin).
+        assert_eq!(di.read_reg32(reg::LENGTH, done_at), 0);
+        assert_eq!(di.read_reg32(reg::MAR, done_at), 0x3040);
+    }
+
+    #[test]
+    fn di_dtk_audio_stream_advances_reads_blocks_loops_and_stops() {
+        let iso = build_synthetic_iso();
+        let mut drive = IsoReader::from_bytes(iso).unwrap();
+        let mut mem = TestMemory::new(0x10000);
+        let mut di = DvdInterface::new(DiscSpeed::Fast);
+        di.swap_disc(drive.disc_size());
+
+        // ReadDiscID -> ReadyNoReadsMade -> AudioBufferConfig(enable=true).
+        di.write_reg32(reg::CMDBUF0, 0xA800_0040, 0, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::LENGTH, 0x20, 0, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, 0, &mut mem, Some(&mut drive));
+        let t1 = di.next_event();
+        let _ = di.catch_up_with_dma(t1, &mut mem, Some(&mut drive));
+
+        di.write_reg32(reg::CMDBUF0, 0xE401_000A, t1 + 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART, t1 + 10, &mut mem, Some(&mut drive));
+        let t2 = di.next_event();
+        let _ = di.catch_up_with_dma(t2, &mut mem, Some(&mut drive));
+
+        // Start a 64-byte (2 ADPCM block) DTK stream at disc offset 0x10000.
+        let t_start = t2 + 10;
+        di.write_reg32(reg::CMDBUF0, 0xE100_0000, t_start, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF1, 0x0001_0000 >> 2, t_start, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF2, 0x40, t_start, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART, t_start, &mut mem, Some(&mut drive));
+        let t_cmd_done = di.next_event();
+        let _ = di.catch_up_with_dma(t_cmd_done, &mut mem, Some(&mut drive));
+        assert!(di.is_dtk_streaming());
+        assert_eq!(di.dtk_audio_pos(), 0x10000);
+
+        // Verify lazy == stepped across 3 DTK block intervals.
+        assert!(lazy_matches_stepped(&di, t_cmd_done, t_start + 3 * DTK_BLOCK_CYCLES_48KHZ + 50));
+
+        // Advance across 2 DTK blocks (full track) and confirm block contents + position.
+        let t_two = t_start + 2 * DTK_BLOCK_CYCLES_48KHZ;
+        let res2 = di.catch_up_with_dma(t_two, &mut mem, Some(&mut drive));
+        assert!(res2.dtk_filter_reset);
+        assert_eq!(res2.dtk_blocks.len(), 2);
+        assert_eq!(&res2.dtk_blocks[0][0..12], b"GC-FST-TEST!");
+        assert_eq!(di.dtk_audio_pos(), 0x10040);
+
+        // Third block wraps to start and resets ADPCM filter.
+        let t_three = t_start + 3 * DTK_BLOCK_CYCLES_48KHZ;
+        let res3 = di.catch_up_with_dma(t_three, &mut mem, Some(&mut drive));
+        assert!(res3.dtk_filter_reset);
+        assert_eq!(res3.dtk_blocks.len(), 1);
+        assert_eq!(&res3.dtk_blocks[0][0..12], b"GC-FST-TEST!");
+        assert_eq!(di.dtk_audio_pos(), 0x10020);
+
+        // Queue stop-at-track-end (offset=0, length=0), advance past the remaining block and end.
+        let t_stop_cmd = t_three + 10;
+        di.write_reg32(reg::CMDBUF0, 0xE100_0000, t_stop_cmd, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF1, 0, t_stop_cmd, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF2, 0, t_stop_cmd, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART, t_stop_cmd, &mut mem, Some(&mut drive));
+        let t_end = t_start + 5 * DTK_BLOCK_CYCLES_48KHZ;
+        let _ = di.catch_up_with_dma(t_end, &mut mem, Some(&mut drive));
+        assert!(!di.is_dtk_streaming());
+
+        // RequestAudioStatus sub 0x00 now reports 0 (stopped).
+        di.write_reg32(reg::CMDBUF0, 0xE200_0000, t_end + 10, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART, t_end + 10, &mut mem, Some(&mut drive));
+        let t_stat = di.next_event();
+        let _ = di.catch_up_with_dma(t_stat, &mut mem, Some(&mut drive));
+        assert_eq!(di.read_reg32(reg::IMMBUF, t_stat), 0);
     }
 
     #[test]

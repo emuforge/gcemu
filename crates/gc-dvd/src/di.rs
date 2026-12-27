@@ -4,7 +4,7 @@
 //! Ported from Dolphin `Core/HW/DVD/DVDInterface.{h,cpp}` (GameCube only,
 //! excluding Wii IOS/DVD-R commands and Triforce AMMediaboard).
 
-use forge_state::{StateIo, Stateful, state_enum, state_struct};
+use forge_state::{StateIo, Stateful, state_enum};
 use gc_types::{Cycle, DiscDrive, DiscSpeed, DmaMemory, GEKKO_HZ, NEVER, Timed};
 
 use crate::metadata::GC_DISC_SIZE;
@@ -88,6 +88,26 @@ const BUFFER_TRANSFER_RATE: u64 = 32 * 1024 * 1024;
 const GC_DIMAR_MASK: u32 = !0xFC00_001F;
 /// GameCube `DI_LENGTH` write mask (32-byte aligned).
 const GC_DILENGTH_MASK: u32 = !0x0000_001F;
+
+/// Size in bytes of one GameCube DVD DTK ADPCM block.
+pub const DTK_BLOCK_SIZE: usize = 32;
+/// Stereo PCM sample frames decoded per 32-byte DTK ADPCM block.
+pub const DTK_SAMPLES_PER_BLOCK: u64 = 28;
+/// Exact 486 MHz Gekko cycles per DTK ADPCM block at 48 kHz (`486_000_000 * 28 / 48_000`).
+pub const DTK_BLOCK_CYCLES_48KHZ: Cycle = (GEKKO_HZ / 48_000) * DTK_SAMPLES_PER_BLOCK;
+/// Exact 486 MHz Gekko cycles per DTK ADPCM block at 32 kHz (`486_000_000 * 28 / 32_000`).
+pub const DTK_BLOCK_CYCLES_32KHZ: Cycle = (GEKKO_HZ / 32_000) * DTK_SAMPLES_PER_BLOCK;
+
+/// Side effects produced when catching up [`DvdInterface`] with DMA and disc access.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiCatchUpResult {
+    /// Exact `(mem1_phys_addr, byte_len)` range written to MEM1 on async DMA completion.
+    pub completed_dma: Option<(u32, u32)>,
+    /// Raw 32-byte DTK ADPCM blocks ready to feed to `Dsp::push_dtk_adpcm_block`.
+    pub dtk_blocks: Vec<[u8; DTK_BLOCK_SIZE]>,
+    /// True if a DTK track started or looped, signaling ADPCM filter reset.
+    pub dtk_filter_reset: bool,
+}
 
 /// GameCube Drive Interface command opcodes (`DI_CMDBUF0 >> 24`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -266,6 +286,13 @@ pub struct DvdInterface {
     pending_interrupt: DiInterrupt,
     pending_transfer_len: u32,
 
+    // Deferred DMA staging buffer (committed to MEM1 on completion, discarded on BREAK)
+    pending_dma_addr: u32,
+    pending_dma_data: Vec<u8>,
+    ready_dma_addr: u32,
+    ready_dma_data: Vec<u8>,
+    last_completed_dma: Option<(u32, u32)>,
+
     // 1 MiB read-ahead streaming buffer model (Console speed mode)
     read_buf_start_time: Cycle,
     read_buf_end_time: Cycle,
@@ -282,6 +309,9 @@ pub struct DvdInterface {
     dtk_current_len: u32,
     dtk_next_start: u64,
     dtk_next_len: u32,
+    dtk_next_block_at: Cycle,
+    dtk_block_cycles: Cycle,
+    dtk_reset_filter_pending: bool,
 }
 
 impl Default for DvdInterface {
@@ -313,6 +343,11 @@ impl DvdInterface {
             pending_complete_at: NEVER,
             pending_interrupt: DiInterrupt::TcInt,
             pending_transfer_len: 0,
+            pending_dma_addr: 0,
+            pending_dma_data: Vec::new(),
+            ready_dma_addr: 0,
+            ready_dma_data: Vec::new(),
+            last_completed_dma: None,
             read_buf_start_time: 0,
             read_buf_end_time: 0,
             read_buf_start_offset: 0,
@@ -326,10 +361,17 @@ impl DvdInterface {
             dtk_current_len: 0,
             dtk_next_start: 0,
             dtk_next_len: 0,
+            dtk_next_block_at: NEVER,
+            dtk_block_cycles: DTK_BLOCK_CYCLES_48KHZ,
+            dtk_reset_filter_pending: false,
         }
     }
 
     /// Resets DI registers and drive state (preserving whether a disc is mounted).
+    ///
+    /// Matches Dolphin `DVDInterface::ResetDrive(spinup=true)`: when a disc is
+    /// inserted, the drive enters [`DriveState::DiscIdNotRead`] until `ReadDiscID`
+    /// (`0xA8` subcommand `0x40`) completes.
     pub fn reset(&mut self) {
         self.at = 0;
         self.disr = 0;
@@ -340,13 +382,21 @@ impl DvdInterface {
         self.dicr = 0;
         self.diimmbuf = 0;
         self.dicfg = 0;
-        self.drive_state =
-            if self.disc_inserted { DriveState::Ready } else { DriveState::NoMediumPresent };
+        self.drive_state = if self.disc_inserted {
+            DriveState::DiscIdNotRead
+        } else {
+            DriveState::NoMediumPresent
+        };
         self.error_code = DriveError::None;
         self.pending_active = false;
         self.pending_complete_at = NEVER;
         self.pending_interrupt = DiInterrupt::TcInt;
         self.pending_transfer_len = 0;
+        self.pending_dma_addr = 0;
+        self.pending_dma_data.clear();
+        self.ready_dma_addr = 0;
+        self.ready_dma_data.clear();
+        self.last_completed_dma = None;
         self.read_buf_start_time = 0;
         self.read_buf_end_time = 0;
         self.read_buf_start_offset = 0;
@@ -360,6 +410,8 @@ impl DvdInterface {
         self.dtk_current_len = 0;
         self.dtk_next_start = 0;
         self.dtk_next_len = 0;
+        self.dtk_next_block_at = NEVER;
+        self.dtk_reset_filter_pending = false;
     }
 
     /// Notifies DI that a disc of logical length `disc_size` is inserted and
@@ -394,6 +446,8 @@ impl DvdInterface {
         self.dicvr |= cvr_bits::CVR | cvr_bits::CVRINT;
         self.drive_state = DriveState::CoverOpened;
         self.dtk_streaming = false;
+        self.dtk_stop_at_end = false;
+        self.dtk_next_block_at = NEVER;
         self.clear_read_buffer();
     }
 
@@ -401,6 +455,73 @@ impl DvdInterface {
     pub fn set_audio_buffer_config(&mut self, enable: bool, buffer_len: u8) {
         self.dtk_enabled = enable;
         self.dtk_buffer_len = buffer_len & 0x0F;
+    }
+
+    /// Configures the active AI streaming sample rate (`32_000` or `48_000` Hz)
+    /// used to schedule DTK ADPCM block callbacks.
+    pub const fn set_dtk_sample_rate(&mut self, sample_rate_hz: u32) {
+        self.dtk_block_cycles =
+            if sample_rate_hz == 32_000 { DTK_BLOCK_CYCLES_32KHZ } else { DTK_BLOCK_CYCLES_48KHZ };
+    }
+
+    /// Returns true if DTK audio streaming is currently active.
+    #[must_use]
+    pub const fn is_dtk_streaming(&self) -> bool {
+        self.dtk_streaming
+    }
+
+    /// Returns the current byte offset of the DTK audio stream cursor on disc.
+    #[must_use]
+    pub const fn dtk_audio_pos(&self) -> u64 {
+        self.dtk_audio_pos
+    }
+
+    /// Returns true if a DI command transfer is currently in flight.
+    #[must_use]
+    pub const fn has_pending_transfer(&self) -> bool {
+        self.pending_active
+    }
+
+    /// Takes and clears the exact `(mem1_phys_addr, byte_len)` range written to
+    /// MEM1 by the most recently completed DI DMA transfer (for JIT SMC invalidation).
+    pub fn take_completed_dma(&mut self) -> Option<(u32, u32)> {
+        self.last_completed_dma.take()
+    }
+
+    /// Flushes any completed DI DMA payload that finished during a DMA-less
+    /// [`Timed::catch_up`] call into `dma` and returns the written `(mar, len)` range.
+    pub fn flush_completed_dma(&mut self, dma: &mut dyn DmaMemory) -> Option<(u32, u32)> {
+        if self.ready_dma_data.is_empty() {
+            return None;
+        }
+        let addr = self.ready_dma_addr;
+        let len = self.ready_dma_data.len() as u32;
+        dma.write_mem1(addr, &self.ready_dma_data);
+        self.ready_dma_data.clear();
+        self.ready_dma_addr = 0;
+        self.last_completed_dma = Some((addr, len));
+        Some((addr, len))
+    }
+
+    /// Advances DI timing up to `to`, committing completed DMA transfers directly
+    /// into `dma` at their exact completion cycle and stepping scheduled DTK
+    /// audio blocks from `drive`.
+    pub fn catch_up_with_dma(
+        &mut self,
+        to: Cycle,
+        dma: &mut dyn DmaMemory,
+        mut drive: Option<&mut dyn DiscDrive>,
+    ) -> DiCatchUpResult {
+        let mut result = DiCatchUpResult::default();
+        if let Some(range) = self.flush_completed_dma(dma) {
+            result.completed_dma = Some(range);
+        }
+        if to <= self.at {
+            return result;
+        }
+        let mut dma_opt = Some(dma);
+        self.catch_up_inner(to, &mut dma_opt, &mut drive, &mut result);
+        result
     }
 
     /// Returns true if any enabled DI interrupt source is currently asserted
@@ -453,9 +574,14 @@ impl DvdInterface {
         value: u32,
         now: Cycle,
         dma: &mut dyn DmaMemory,
-        drive: Option<&mut dyn DiscDrive>,
+        mut drive: Option<&mut dyn DiscDrive>,
     ) {
-        self.catch_up(now);
+        let mut result = DiCatchUpResult::default();
+        let _ = self.flush_completed_dma(dma);
+        if now > self.at {
+            let mut dma_opt = Some(dma);
+            self.catch_up_inner(now, &mut dma_opt, &mut drive, &mut result);
+        }
         match offset & 0x3C {
             reg::SR => {
                 // Masks and BREAK are directly written; DEINT/TCINT/BRKINT are W1C.
@@ -465,9 +591,12 @@ impl DvdInterface {
                 self.disr = (self.disr & !mask_bits & !clear_bits) | (value & mask_bits);
 
                 if (value & sr_bits::BREAK) != 0 {
-                    // Abort active command and assert BRKINT.
+                    // Abort active command, discard any staged DMA payload, and assert BRKINT.
                     self.pending_active = false;
                     self.pending_complete_at = NEVER;
+                    self.pending_transfer_len = 0;
+                    self.pending_dma_addr = 0;
+                    self.pending_dma_data.clear();
                     self.dicr &= !cr_bits::TSTART;
                     self.disr &= !sr_bits::BREAK;
                     self.disr |= sr_bits::BRKINT;
@@ -486,7 +615,7 @@ impl DvdInterface {
             reg::CR => {
                 self.dicr = value & 0x7;
                 if (self.dicr & cr_bits::TSTART) != 0 {
-                    self.execute_command(now, dma, drive);
+                    self.execute_command(now, drive);
                 }
             }
             reg::IMMBUF => self.diimmbuf = value,
@@ -526,12 +655,7 @@ impl DvdInterface {
         }
     }
 
-    fn execute_command(
-        &mut self,
-        now: Cycle,
-        dma: &mut dyn DmaMemory,
-        drive: Option<&mut dyn DiscDrive>,
-    ) {
+    fn execute_command(&mut self, now: Cycle, drive: Option<&mut dyn DiscDrive>) {
         let opcode_byte = (self.cmdbuf[0] >> 24) as u8;
         let cmd = DiCommand::from_u8(opcode_byte);
 
@@ -539,6 +663,10 @@ impl DvdInterface {
         if cmd != Some(DiCommand::RequestError) {
             self.error_code = DriveError::None;
         }
+
+        // Clear any leftover staged DMA payload from a previous command.
+        self.pending_dma_addr = 0;
+        self.pending_dma_data.clear();
 
         let mut interrupt = DiInterrupt::TcInt;
         let transfer_len;
@@ -553,7 +681,8 @@ impl DvdInterface {
                 resp[8..12].copy_from_slice(&0x4100_0000u32.to_be_bytes()); // version
                 let write_len = (self.dilength as usize).min(resp.len());
                 if write_len > 0 {
-                    dma.write_mem1(self.dimar, &resp[..write_len]);
+                    self.pending_dma_addr = self.dimar;
+                    self.pending_dma_data.extend_from_slice(&resp[..write_len]);
                 }
                 transfer_len = write_len as u32;
             }
@@ -566,7 +695,7 @@ impl DvdInterface {
                         if self.drive_state == DriveState::ReadyNoReadsMade {
                             self.drive_state = DriveState::Ready;
                         }
-                        let (ir, lat) = self.perform_read(now, dvd_offset, req_len, dma, drive);
+                        let (ir, lat) = self.stage_read(now, dvd_offset, req_len, drive);
                         interrupt = ir;
                         latency = lat;
                         transfer_len = if interrupt == DiInterrupt::TcInt { req_len } else { 0 };
@@ -579,7 +708,7 @@ impl DvdInterface {
                             self.drive_state = DriveState::Ready;
                         }
                         let req_len = 0x20u32.min(self.dilength);
-                        let (ir, lat) = self.perform_read(now, 0, req_len, dma, drive);
+                        let (ir, lat) = self.stage_read(now, 0, req_len, drive);
                         interrupt = ir;
                         latency = lat;
                         transfer_len = if interrupt == DiInterrupt::TcInt { req_len } else { 0 };
@@ -642,12 +771,16 @@ impl DvdInterface {
                                     self.dtk_current_len = length;
                                     self.dtk_audio_pos = offset;
                                     self.dtk_streaming = true;
+                                    self.dtk_reset_filter_pending = true;
+                                    self.dtk_next_block_at =
+                                        now.saturating_add(self.dtk_block_cycles);
                                 }
                             }
                         }
                         0x01 => {
                             self.dtk_stop_at_end = false;
                             self.dtk_streaming = false;
+                            self.dtk_next_block_at = NEVER;
                         }
                         _ => {
                             self.error_code = DriveError::InvalidAudioCommand;
@@ -689,6 +822,8 @@ impl DvdInterface {
                     self.drive_state = DriveState::MotorStopped;
                 }
                 self.dtk_streaming = false;
+                self.dtk_stop_at_end = false;
+                self.dtk_next_block_at = NEVER;
                 if eject && !kill {
                     self.eject_disc();
                 }
@@ -722,12 +857,11 @@ impl DvdInterface {
         self.pending_transfer_len = transfer_len;
     }
 
-    fn perform_read(
+    fn stage_read(
         &mut self,
         now: Cycle,
         dvd_offset: u64,
         length: u32,
-        dma: &mut dyn DmaMemory,
         drive: Option<&mut dyn DiscDrive>,
     ) -> (DiInterrupt, Cycle) {
         if !self.check_read_preconditions() {
@@ -749,7 +883,8 @@ impl DvdInterface {
                 self.error_code = DriveError::ReadError;
                 return (DiInterrupt::DeInt, self.min_cmd_latency());
             }
-            dma.write_mem1(self.dimar, &buf);
+            self.pending_dma_addr = self.dimar;
+            self.pending_dma_data = buf;
         }
 
         let latency = self.compute_read_latency(now, dvd_offset, length);
@@ -840,14 +975,70 @@ impl DvdInterface {
         }
     }
 
-    fn complete_pending(&mut self) {
+    fn catch_up_inner(
+        &mut self,
+        to: Cycle,
+        dma: &mut Option<&mut dyn DmaMemory>,
+        drive: &mut Option<&mut dyn DiscDrive>,
+        result: &mut DiCatchUpResult,
+    ) {
+        while self.at < to {
+            let next = self.next_event().min(to);
+            self.at = next;
+
+            if self.pending_active && self.at >= self.pending_complete_at {
+                self.complete_pending(dma, drive, result);
+            }
+
+            if self.dtk_streaming && self.at >= self.dtk_next_block_at {
+                self.step_dtk_block(drive, result);
+            }
+        }
+    }
+
+    fn complete_pending(
+        &mut self,
+        dma: &mut Option<&mut dyn DmaMemory>,
+        drive: &mut Option<&mut dyn DiscDrive>,
+        result: &mut DiCatchUpResult,
+    ) {
         self.pending_active = false;
         self.pending_complete_at = NEVER;
 
         if self.pending_interrupt == DiInterrupt::TcInt {
-            self.dimar = self.dimar.wrapping_add(self.pending_transfer_len) & GC_DIMAR_MASK;
-            self.dilength = self.dilength.saturating_sub(self.pending_transfer_len);
+            // Re-materialize staged bytes if a savestate was loaded mid-transfer.
+            if self.pending_dma_data.is_empty() && self.pending_transfer_len > 0 {
+                self.rebuild_staged_dma(drive);
+            }
+
+            if !self.pending_dma_data.is_empty() {
+                let addr = self.pending_dma_addr;
+                let data = std::mem::take(&mut self.pending_dma_data);
+                let len = data.len() as u32;
+                self.pending_dma_addr = 0;
+                if let Some(mem) = dma.as_deref_mut() {
+                    mem.write_mem1(addr, &data);
+                    self.last_completed_dma = Some((addr, len));
+                    result.completed_dma = Some((addr, len));
+                } else {
+                    self.ready_dma_addr = addr;
+                    self.ready_dma_data = data;
+                }
+            }
+
+            // Match Dolphin `DVDInterface::FinishExecutingCommand`: advance `DI_MAR`
+            // by `DI_LENGTH` and zero `DI_LENGTH` on DMA transfer completion.
+            if (self.dicr & cr_bits::DMA) != 0 || self.pending_transfer_len > 0 {
+                let transfer_size = self.dilength;
+                self.dimar = self.dimar.wrapping_add(transfer_size) & GC_DIMAR_MASK;
+                self.dilength = 0;
+            }
+        } else {
+            self.pending_dma_addr = 0;
+            self.pending_dma_data.clear();
         }
+
+        self.pending_transfer_len = 0;
 
         if (self.dicr & cr_bits::TSTART) != 0 {
             self.dicr &= !cr_bits::TSTART;
@@ -859,57 +1050,156 @@ impl DvdInterface {
             }
         }
     }
+
+    fn rebuild_staged_dma(&mut self, drive: &mut Option<&mut dyn DiscDrive>) {
+        let len = self.pending_transfer_len as usize;
+        if len == 0 {
+            return;
+        }
+        let opcode = (self.cmdbuf[0] >> 24) as u8;
+        match DiCommand::from_u8(opcode) {
+            Some(DiCommand::Inquiry) => {
+                let mut resp = [0u8; 32];
+                resp[0..4].copy_from_slice(&0x0000_0002u32.to_be_bytes());
+                resp[4..8].copy_from_slice(&0x2002_0402u32.to_be_bytes());
+                resp[8..12].copy_from_slice(&0x4100_0000u32.to_be_bytes());
+                let n = len.min(resp.len());
+                self.pending_dma_addr = self.dimar;
+                self.pending_dma_data = resp[..n].to_vec();
+            }
+            Some(DiCommand::Read | DiCommand::ReadAlt) => {
+                let Some(drv) = drive.as_deref_mut() else {
+                    return;
+                };
+                let offset = match (self.cmdbuf[0] & 0xFF) as u8 {
+                    0x00 => u64::from(self.cmdbuf[1]) << 2,
+                    0x40 => 0,
+                    _ => return,
+                };
+                let mut buf = vec![0u8; len];
+                if drv.read_bytes(offset, &mut buf).is_ok() {
+                    self.pending_dma_addr = self.dimar;
+                    self.pending_dma_data = buf;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn step_dtk_block(
+        &mut self,
+        drive: &mut Option<&mut dyn DiscDrive>,
+        result: &mut DiCatchUpResult,
+    ) {
+        let track_end = self.dtk_current_start.saturating_add(u64::from(self.dtk_current_len));
+        if self.dtk_audio_pos >= track_end {
+            self.dtk_audio_pos = self.dtk_next_start;
+            self.dtk_current_start = self.dtk_next_start;
+            self.dtk_current_len = self.dtk_next_len;
+
+            if self.dtk_stop_at_end {
+                self.dtk_stop_at_end = false;
+                self.dtk_streaming = false;
+                self.dtk_next_block_at = NEVER;
+                return;
+            }
+
+            self.dtk_reset_filter_pending = true;
+        }
+
+        if self.dtk_reset_filter_pending {
+            self.dtk_reset_filter_pending = false;
+            result.dtk_filter_reset = true;
+        }
+
+        let block_off = self.dtk_audio_pos;
+        if let Some(drv) = drive.as_deref_mut()
+            && block_off.saturating_add(DTK_BLOCK_SIZE as u64) <= self.disc_end_offset
+        {
+            let mut block = [0u8; DTK_BLOCK_SIZE];
+            if drv.read_bytes(block_off, &mut block).is_ok() {
+                result.dtk_blocks.push(block);
+            }
+        }
+
+        self.dtk_audio_pos = self.dtk_audio_pos.saturating_add(DTK_BLOCK_SIZE as u64);
+        self.dtk_next_block_at = self.dtk_next_block_at.saturating_add(self.dtk_block_cycles);
+    }
 }
 
 impl Timed for DvdInterface {
     fn next_event(&self) -> Cycle {
-        if self.pending_active { self.pending_complete_at } else { NEVER }
+        let mut next = NEVER;
+        if self.pending_active {
+            next = next.min(self.pending_complete_at);
+        }
+        if self.dtk_streaming {
+            next = next.min(self.dtk_next_block_at);
+        }
+        next
     }
 
     fn catch_up(&mut self, to: Cycle) {
         if to <= self.at {
             return;
         }
-        self.at = to;
-        if self.pending_active && self.at >= self.pending_complete_at {
-            self.complete_pending();
-        }
+        let mut result = DiCatchUpResult::default();
+        let mut no_dma = None;
+        let mut no_drive = None;
+        self.catch_up_inner(to, &mut no_dma, &mut no_drive, &mut result);
     }
 }
 
-state_struct!(DvdInterface {
-    speed,
-    at,
-    disr,
-    dicvr,
-    cmdbuf,
-    dimar,
-    dilength,
-    dicr,
-    diimmbuf,
-    dicfg,
-    disc_inserted,
-    disc_end_offset,
-    drive_state,
-    error_code,
-    pending_active,
-    pending_complete_at,
-    pending_interrupt,
-    pending_transfer_len,
-    read_buf_start_time,
-    read_buf_end_time,
-    read_buf_start_offset,
-    read_buf_end_offset,
-    dtk_enabled,
-    dtk_buffer_len,
-    dtk_streaming,
-    dtk_stop_at_end,
-    dtk_audio_pos,
-    dtk_current_start,
-    dtk_current_len,
-    dtk_next_start,
-    dtk_next_len,
-});
+impl Stateful for DvdInterface {
+    fn state(&mut self, io: &mut StateIo) {
+        self.speed.state(io);
+        self.at.state(io);
+        self.disr.state(io);
+        self.dicvr.state(io);
+        self.cmdbuf.state(io);
+        self.dimar.state(io);
+        self.dilength.state(io);
+        self.dicr.state(io);
+        self.diimmbuf.state(io);
+        self.dicfg.state(io);
+        self.disc_inserted.state(io);
+        self.disc_end_offset.state(io);
+        self.drive_state.state(io);
+        self.error_code.state(io);
+        self.pending_active.state(io);
+        self.pending_complete_at.state(io);
+        self.pending_interrupt.state(io);
+        self.pending_transfer_len.state(io);
+        self.read_buf_start_time.state(io);
+        self.read_buf_end_time.state(io);
+        self.read_buf_start_offset.state(io);
+        self.read_buf_end_offset.state(io);
+        self.dtk_enabled.state(io);
+        self.dtk_buffer_len.state(io);
+        self.dtk_streaming.state(io);
+        self.dtk_stop_at_end.state(io);
+        self.dtk_audio_pos.state(io);
+        self.dtk_current_start.state(io);
+        self.dtk_current_len.state(io);
+        self.dtk_next_start.state(io);
+        self.dtk_next_len.state(io);
+
+        if io.loading() {
+            self.pending_dma_addr = self.dimar;
+            self.pending_dma_data.clear();
+            self.ready_dma_addr = 0;
+            self.ready_dma_data.clear();
+            self.last_completed_dma = None;
+            self.dtk_block_cycles = DTK_BLOCK_CYCLES_48KHZ;
+            self.dtk_reset_filter_pending = false;
+            self.dtk_next_block_at = if self.dtk_streaming {
+                self.at.saturating_add(self.dtk_block_cycles)
+            } else {
+                NEVER
+            };
+        }
+    }
+}
 
 /// Computes the deterministic `forge_state` shape hash for [`DvdInterface`].
 #[must_use]
