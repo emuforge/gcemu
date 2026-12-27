@@ -1338,4 +1338,67 @@ mod tests {
             assert_eq!(b.bus.si.io_buffer[1], 0x7E);
         });
     }
+
+    #[test]
+    fn write_gather_pipe_bulk_wraps_mem1_fifo_and_drains_once() {
+        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        let _ = machine.load_bytes(build_mini_dol()).expect("DOL boot");
+        let mut sink = gc_gx::RecordingSink::default();
+
+        // Configure a 128-byte MEM1 GP FIFO ring (0x0010_0000..=0x0010_0060) starting at 0x0010_0040
+        // so a 96-byte (3-burst) bulk write wraps cleanly across fifo_end back to fifo_base.
+        let mut prof = FrameProfile::default();
+        {
+            use gc_types::Bus;
+            let mut bridge = CoreBus {
+                bus: &mut machine.bus,
+                di: &mut machine.di,
+                disc: &mut machine.disc,
+                dsp: &mut machine.dsp,
+                gx: &mut machine.gx,
+                ipl: &mut machine.ipl,
+                gx_sink: Some(&mut sink),
+                dma_dirty: &mut machine.dma_dirty,
+                pe_token_ready_at: &mut machine.pe_token_ready_at,
+                pe_finish_ready_at: &mut machine.pe_finish_ready_at,
+                wgp_reset_requested: false,
+                profile: Some(&mut prof),
+                field_ready: false,
+                last_field_even: false,
+            };
+            bridge.bus.pi.fifo_base = 0x0010_0000;
+            bridge.bus.pi.fifo_end = 0x0010_0060;
+            bridge.bus.pi.fifo_wptr = 0x0010_0040;
+            {
+                let cp = &mut bridge.gx.gx_state_mut().cp;
+                cp.fifo_base = 0x0010_0000;
+                cp.fifo_end = 0x0010_0060;
+                cp.fifo_read_ptr = 0x0010_0040;
+                cp.fifo_write_ptr = 0x0010_0040;
+                cp.fifo_rw_distance = 0;
+                cp.ctrl =
+                    gc_gx::cp::ctrl_bits::GP_READ_ENABLE | gc_gx::cp::ctrl_bits::GP_LINK_ENABLE;
+            }
+
+            let mut bulk = [0u8; 96];
+            bulk[0] = gc_gx::opcode::LOAD_CP_REG;
+            bulk[1] = 0x50;
+            bulk[2..6].copy_from_slice(&0x0000_0200u32.to_be_bytes());
+            bulk[6] = gc_gx::opcode::LOAD_CP_REG;
+            bulk[7] = 0x70;
+            bulk[8..12].copy_from_slice(&0x0000_0009u32.to_be_bytes());
+            bulk[12] = 0xB8;
+            bulk[13..15].copy_from_slice(&1u16.to_be_bytes());
+            bulk[15..19].copy_from_slice(&4.0f32.to_be_bytes());
+            bulk[19..23].copy_from_slice(&5.0f32.to_be_bytes());
+            bulk[23..27].copy_from_slice(&6.0f32.to_be_bytes());
+            bridge.write_gather_pipe_bulk(&bulk, 100);
+        }
+
+        assert_eq!(prof.wgp_bursts, 3);
+        assert_eq!(prof.gx_fifo_drains, 1, "bulk WGP should drain GP FIFO once");
+        assert_eq!(machine.bus.pi.fifo_wptr, 0x2010_0020);
+        assert_eq!(sink.draws.len(), 1);
+        assert_eq!(sink.draws[0].vertices[0].position, [4.0, 5.0, 6.0]);
+    }
 }

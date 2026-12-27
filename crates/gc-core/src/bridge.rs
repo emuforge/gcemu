@@ -572,7 +572,6 @@ impl CoreBus<'_, '_> {
             PI_BASE => self.bus.pi.read16(phys - PI_BASE),
             MI_BASE => self.bus.mi.read16(phys - MI_BASE),
             DSP_BASE => {
-                let t0 = self.profile.as_ref().map(|_| Instant::now());
                 let off = (phys - DSP_BASE) as u16;
                 // Step LLE/HLE DSP up to `now` when at least one 81 MHz DSP cycle
                 // (6 Gekko cycles) or a scheduled DSP/AI event has elapsed so tight
@@ -580,7 +579,11 @@ impl CoreBus<'_, '_> {
                 let did_catch_up =
                     now >= self.dsp.at.saturating_add(6) || now >= self.dsp.next_event();
                 if did_catch_up {
+                    let t0 = self.profile.as_ref().map(|_| Instant::now());
                     self.dsp.catch_up(now, &mut self.bus.mem);
+                    if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
+                        prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                    }
                 }
                 let val = self.dsp.read_mmio16(off, now);
                 if did_catch_up || (off & 0x0FFF) == gc_dsp::DSP_MAIL_FROM_DSP_LO {
@@ -588,8 +591,7 @@ impl CoreBus<'_, '_> {
                     self.bus.pi.set_irq(PiIrq::AI, self.dsp.ai_irq_pending());
                     self.refresh_external_deadline(now);
                 }
-                if let (Some(t0), Some(prof)) = (t0, self.profile.as_deref_mut()) {
-                    prof.dsp_ns = prof.dsp_ns.saturating_add(t0.elapsed().as_nanos() as u64);
+                if let Some(prof) = self.profile.as_deref_mut() {
                     prof.dsp_mmio_ops = prof.dsp_mmio_ops.saturating_add(1);
                 }
                 val
@@ -1009,6 +1011,64 @@ impl Bus for CoreBus<'_, '_> {
         let wptr = self.bus.pi.advance_fifo_wptr();
         self.bus.mem.write_mem1(wptr, burst);
         self.gx.gx_state_mut().cp.notify_wgp_burst();
+        self.drain_gp_fifo(now);
+    }
+
+    fn write_gather_pipe_bulk(&mut self, bytes: &[u8], now: Cycle) {
+        let total = bytes.len() & !31;
+        if total == 0 {
+            return;
+        }
+        if let Some(prof) = self.profile.as_deref_mut() {
+            prof.wgp_bursts = prof.wgp_bursts.saturating_add((total / 32) as u64);
+        }
+        if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 {
+            self.submit_direct_fifo(&bytes[..total], now);
+            return;
+        }
+
+        const PI_FIFO_ADDR_MASK: u32 = 0x01FF_FFE0;
+        const PI_FIFO_WRAP_BIT: u32 = 1 << 29;
+        let fifo_base = self.bus.pi.fifo_base & PI_FIFO_ADDR_MASK;
+        let fifo_end = self.bus.pi.fifo_end & PI_FIFO_ADDR_MASK;
+        let ring_cap = if fifo_end >= fifo_base {
+            (fifo_end - fifo_base).saturating_add(32)
+        } else {
+            u32::MAX
+        };
+
+        let mut offset = 0usize;
+        while offset < total {
+            let wptr = self.bus.pi.fifo_wptr & PI_FIFO_ADDR_MASK;
+            let rem = total - offset;
+            let chunk = if wptr <= fifo_end {
+                let avail = (fifo_end - wptr) as usize + 32;
+                rem.min(avail)
+            } else {
+                32
+            };
+
+            // Prevent overwriting unread bytes when a tiny GP FIFO ring is configured.
+            let cur_dist = self.gx.gx_state().cp.fifo_rw_distance;
+            if cur_dist > 0 && cur_dist.saturating_add(chunk as u32) > ring_cap {
+                self.drain_gp_fifo(now);
+            }
+
+            self.bus.mem.write_mem1(wptr, &bytes[offset..offset + chunk]);
+            if wptr <= fifo_end && (wptr as usize) + chunk == (fifo_end as usize) + 32 {
+                self.bus.pi.fifo_wptr = fifo_base | PI_FIFO_WRAP_BIT;
+            } else {
+                self.bus.pi.fifo_wptr = ((wptr.wrapping_add(chunk as u32)) & PI_FIFO_ADDR_MASK)
+                    | (self.bus.pi.fifo_wptr & PI_FIFO_WRAP_BIT);
+            }
+
+            let n_bursts = chunk / 32;
+            let cp = &mut self.gx.gx_state_mut().cp;
+            for _ in 0..n_bursts {
+                cp.notify_wgp_burst();
+            }
+            offset += chunk;
+        }
         self.drain_gp_fifo(now);
     }
 

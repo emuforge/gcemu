@@ -712,7 +712,7 @@ struct Shared {
     card_snapshot_ready: AtomicBool,
     sound_feed: Mutex<Option<SoundFeed>>,
     sound_feed_dirty: AtomicBool,
-    audio_drained_at: AtomicU64,
+    audio_drained_at: Arc<AtomicU64>,
     #[cfg(unix)]
     sharing_enabled: AtomicBool,
     #[cfg(unix)]
@@ -769,18 +769,18 @@ pub struct GcConsole {
 
 impl GcConsole {
     fn start_path(path: &Path, start: &Start) -> Result<Box<dyn Console>, String> {
-        Self::start_inner(Some(path), None, start)
+        Ok(Box::new(Self::start_inner(Some(path), None, start)?))
     }
 
     fn start_bytes(bytes: Vec<u8>, start: &Start) -> Result<Box<dyn Console>, String> {
-        Self::start_inner(None, Some(bytes), start)
+        Ok(Box::new(Self::start_inner(None, Some(bytes), start)?))
     }
 
     fn start_inner(
         path: Option<&Path>,
         bytes: Option<Vec<u8>>,
         start: &Start,
-    ) -> Result<Box<dyn Console>, String> {
+    ) -> Result<Self, String> {
         let gpu_mode = decode_gpu_mode(start.get(SETTING_GPU).copied().unwrap_or(0));
         let render_config = GxRenderConfig {
             render_scale: decode_render_scale(
@@ -924,7 +924,7 @@ impl GcConsole {
             card_snapshot_ready: AtomicBool::new(false),
             sound_feed: Mutex::new(None),
             sound_feed_dirty: AtomicBool::new(false),
-            audio_drained_at: AtomicU64::new(0),
+            audio_drained_at: Arc::new(AtomicU64::new(0)),
             #[cfg(unix)]
             sharing_enabled: AtomicBool::new(false),
             #[cfg(unix)]
@@ -938,7 +938,7 @@ impl GcConsole {
             .spawn(move || worker_loop(worker_shared, frame_duration, samples_per_frame))
             .map_err(|e| format!("cannot start GameCube worker thread: {e}"))?;
 
-        Ok(Box::new(Self {
+        Ok(Self {
             game_id,
             title,
             is_disc,
@@ -961,7 +961,7 @@ impl GcConsole {
             dmabuf_in_flight: VecDeque::with_capacity(4),
             card_snapshots,
             card_generations: [0, 0],
-        }))
+        })
     }
 
     fn sync_cards_from_machine(&mut self) {
@@ -1017,7 +1017,13 @@ impl GcConsole {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+        *self.shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.sync_cards_from_machine();
+        // Drop the active Vulkan backend immediately on shutdown/turn_off so
+        // `vk-pipeline-cache.bin` is persisted and GPU memory is freed before
+        // any restart opens a new `VkDevice`.
+        let mut machine = self.shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+        machine.gx = gc_core::ActiveGx::default();
     }
 }
 
@@ -1105,6 +1111,9 @@ fn advance_frame_deadline(
 }
 
 fn wait_until(shared: &Shared, at: Instant) {
+    if at <= Instant::now() {
+        return;
+    }
     let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
     while let Some(remaining) = at.checked_duration_since(Instant::now()) {
         if !gate.running || gate.shutdown || gate.host_wants_machine {
@@ -1156,10 +1165,12 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
         if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
             cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
             if let Some(ref feed) = cached_feed {
-                let shared_cb = Arc::clone(&shared);
+                // Capture only the standalone `Arc<AtomicU64>` (never `Arc<Shared>`)
+                // so `SoundFeed::on_drained` cannot form a reference cycle with `Shared`.
+                let drained_atom = Arc::clone(&shared.audio_drained_at);
                 let drained_at = move || {
                     let at = started.elapsed().as_micros() as u64;
-                    shared_cb.audio_drained_at.store(at, Ordering::Release);
+                    drained_atom.store(at, Ordering::Release);
                 };
                 drained_at();
                 feed.on_drained(Arc::new(drained_at));
@@ -2081,5 +2092,123 @@ mod tests {
         session.console().turn_off();
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sound_feed_drain_callback_does_not_leak_shared_state() {
+        use forge_app::audio::SoundSink;
+
+        struct StubSink {
+            cb: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        }
+        impl SoundSink for StubSink {
+            fn push(&self, _samples: &[i16]) {}
+            fn queued(&self) -> usize {
+                2048
+            }
+            fn period(&self) -> usize {
+                512
+            }
+            fn capacity(&self) -> usize {
+                8192
+            }
+            fn on_drained(&self, drained: Arc<dyn Fn() + Send + Sync>) {
+                *self.cb.lock().unwrap_or_else(PoisonError::into_inner) = Some(drained);
+            }
+        }
+
+        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        machine.set_cpu_mode(CpuMode::Interpreter);
+        let _ = machine.load_bytes(build_mini_dol()).expect("load dol");
+
+        let shared = Arc::new(Shared {
+            gate: Mutex::new(Gate {
+                running: true,
+                shutdown: false,
+                host_wants_machine: false,
+                worker_in_frame: false,
+                worker_exited: false,
+            }),
+            cvar: Condvar::new(),
+            machine: Mutex::new(machine),
+            live: Mutex::new(LiveInput {
+                inputs: [Input::default(); PLAYERS],
+                plugged: [true, false, false, false],
+                disc_speed: DiscSpeed::Console,
+                rumble_enabled: false,
+                motors: [[0.0, 0.0]; 4],
+                render_config: GxRenderConfig::default(),
+                render_config_dirty: false,
+                overscan_crop: false,
+            }),
+            frame: Mutex::new(SharedFrame {
+                rgba: Vec::new(),
+                width: DEFAULT_WIDTH,
+                height: DEFAULT_HEIGHT_NTSC,
+                ready: false,
+                #[cfg(unix)]
+                new_buffers: Vec::new(),
+                #[cfg(unix)]
+                pending_shared: VecDeque::new(),
+                #[cfg(unix)]
+                released_ids: Vec::new(),
+                #[cfg(unix)]
+                pending_dmabuf: VecDeque::new(),
+                #[cfg(unix)]
+                dmabuf_released_ids: Vec::new(),
+            }),
+            cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
+            card_snapshot_ready: AtomicBool::new(false),
+            sound_feed: Mutex::new(None),
+            sound_feed_dirty: AtomicBool::new(false),
+            audio_drained_at: Arc::new(AtomicU64::new(0)),
+            #[cfg(unix)]
+            sharing_enabled: AtomicBool::new(false),
+            #[cfg(unix)]
+            dmabuf_enabled: AtomicBool::new(false),
+            waker: Waker::none(),
+        });
+        let weak_shared = Arc::downgrade(&shared);
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::spawn(move || {
+            worker_loop(worker_shared, Duration::from_millis(16), 801);
+        });
+
+        let sink = Arc::new(StubSink { cb: Mutex::new(None) });
+        {
+            let mut slot = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner);
+            *slot = Some(SoundFeed::from_sink(Arc::clone(&sink) as Arc<dyn SoundSink>));
+            shared.sound_feed_dirty.store(true, Ordering::Release);
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while sink.cb.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sink.cb.lock().unwrap_or_else(PoisonError::into_inner).is_some(),
+            "worker should register on_drained callback"
+        );
+
+        {
+            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.shutdown = true;
+            gate.running = false;
+            shared.cvar.notify_all();
+        }
+        worker.join().expect("join worker");
+        *shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        drop(shared);
+
+        assert!(
+            weak_shared.upgrade().is_none(),
+            "Shared must drop cleanly with zero Arc<Shared> reference cycle"
+        );
+        // Calling the retained callback after shutdown remains safe and lock-free.
+        if let Some(cb) = sink.cb.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            cb();
+        }
     }
 }

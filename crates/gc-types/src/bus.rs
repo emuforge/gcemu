@@ -39,6 +39,16 @@ pub trait Bus {
     /// directly into the PI/CP GX command FIFO.
     fn write_gather_pipe(&mut self, burst: &[u8; 32], now: Cycle);
 
+    /// Flushes one or more 32-byte bursts (`bytes.len()` is a multiple of 32)
+    /// from the Gekko Write Gather Pipe (`0xCC00_8000`) into the PI/CP GX
+    /// command FIFO in a single batch.
+    #[inline]
+    fn write_gather_pipe_bulk(&mut self, bytes: &[u8], now: Cycle) {
+        for burst in bytes.as_chunks::<32>().0 {
+            self.write_gather_pipe(burst, now);
+        }
+    }
+
     /// Immutable view of 24 MiB MEM1 main RAM.
     fn mem1(&self) -> &[u8];
 

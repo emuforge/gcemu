@@ -291,6 +291,51 @@ fn count_non_black_pixels(rgba: &[u8]) -> usize {
     rgba.as_chunks::<4>().0.iter().filter(|px| px[0] > 4 || px[1] > 4 || px[2] > 4).count()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct FrameTimeStats {
+    min_ms: f64,
+    p50_ms: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+    max_ms: f64,
+    max_frame: u32,
+    over_16_67ms: usize,
+}
+
+fn compute_frame_time_stats(samples: &[(u32, f64)]) -> FrameTimeStats {
+    if samples.is_empty() {
+        return FrameTimeStats::default();
+    }
+    let mut max_ms = f64::NEG_INFINITY;
+    let mut max_frame = 0u32;
+    let mut over_16_67ms = 0usize;
+    let mut sorted: Vec<f64> = Vec::with_capacity(samples.len());
+    for &(frame_idx, ms) in samples {
+        sorted.push(ms);
+        if ms > max_ms {
+            max_ms = ms;
+            max_frame = frame_idx;
+        }
+        if ms > 16.67 {
+            over_16_67ms += 1;
+        }
+    }
+    sorted.sort_by(f64::total_cmp);
+    let pct = |num: usize, den: usize| -> f64 {
+        let idx = ((sorted.len() * num).div_ceil(den)).saturating_sub(1).min(sorted.len() - 1);
+        sorted[idx]
+    };
+    FrameTimeStats {
+        min_ms: sorted[0],
+        p50_ms: pct(50, 100),
+        p95_ms: pct(95, 100),
+        p99_ms: pct(99, 100),
+        max_ms,
+        max_frame,
+        over_16_67ms,
+    }
+}
+
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
@@ -429,6 +474,8 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let mut total_audio_samples = 0usize;
     let mut total_cycles = 0u64;
     let mut total_profile = FrameProfile::default();
+    let mut frame_wall_ms: Vec<(u32, f64)> =
+        if opts.profile { Vec::with_capacity(opts.frames as usize) } else { Vec::new() };
     let jit_before = machine.jit_stats();
     let wait_before = machine.cpu.wait_stats();
     let mut first_non_black_frame: Option<u32> = None;
@@ -446,7 +493,9 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         total_audio_samples += res.audio_samples;
         total_cycles += res.cycles;
         if opts.profile {
-            total_profile.add_assign(machine.last_frame_profile());
+            let f_prof = machine.last_frame_profile();
+            total_profile.add_assign(f_prof);
+            frame_wall_ms.push((frame_idx, f_prof.total_ns as f64 / 1_000_000.0));
         }
         last_width = res.width;
         last_height = res.height;
@@ -535,6 +584,8 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             );
         }
     }
+
+    let frame_stats = compute_frame_time_stats(&frame_wall_ms);
 
     if opts.profile && opts.frames > 0 && !opts.json {
         let nf = f64::from(opts.frames);
@@ -642,6 +693,17 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             other_ms,
         );
         println!(
+            "Frame times ({}f ms): min={:.3} p50={:.3} p95={:.3} p99={:.3} max={:.3} (frame #{}) over_16.67ms={}",
+            opts.frames,
+            frame_stats.min_ms,
+            frame_stats.p50_ms,
+            frame_stats.p95_ms,
+            frame_stats.p99_ms,
+            frame_stats.max_ms,
+            frame_stats.max_frame,
+            frame_stats.over_16_67ms,
+        );
+        println!(
             "Counters (/frame): wgp_bursts={:.1} gx_drains={:.1} dsp_mmio={:.1} jit(new_blks={}, entries/f={:.1}, smc={}, interp/f={:.1}, wait_skips/f={:.1}) vk_tex_cache={}",
             total_profile.wgp_bursts as f64 / nf,
             total_profile.gx_fifo_drains as f64 / nf,
@@ -689,8 +751,22 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         let apploader_reads = boot_summary.as_ref().map_or(0, |s| s.apploader_reads);
         let apploader_bytes = boot_summary.as_ref().map_or(0, |s| s.apploader_bytes);
         let first_nb = first_non_black_frame.map_or_else(|| "null".to_owned(), |f| f.to_string());
+        let frame_ms_json = if opts.profile && !frame_wall_ms.is_empty() {
+            format!(
+                ",\"frame_ms\":{{\"min\":{:.3},\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3},\"max_frame\":{},\"over_16_67ms\":{}}}",
+                frame_stats.min_ms,
+                frame_stats.p50_ms,
+                frame_stats.p95_ms,
+                frame_stats.p99_ms,
+                frame_stats.max_ms,
+                frame_stats.max_frame,
+                frame_stats.over_16_67ms,
+            )
+        } else {
+            String::new()
+        };
         println!(
-            "{{\"command\":\"{:?}\",\"cpu\":\"{}\",\"gpu\":\"{}\",\"game_id\":\"{}\",\"title\":\"{}\",\"entry_pc\":\"0x{:08X}\",\"apploader_reads\":{},\"apploader_bytes\":{},\"frames\":{},\"elapsed_s\":{:.4},\"fps\":{:.2},\"total_cycles\":{},\"final_pc\":\"0x{:08X}\",\"fb_width\":{},\"fb_height\":{},\"final_non_black_pixels\":{},\"max_non_black_pixels\":{},\"first_non_black_frame\":{},\"fb_hash\":\"0x{:016X}\",\"audio_samples\":{},\"sample_rate\":{},\"jit_blocks\":{},\"jit_entries\":{},\"jit_links\":{},\"jit_smc\":{},\"jit_interp_steps\":{},\"osreport_lines\":{},\"state_roundtrip_ok\":{},\"state_bytes\":{},\"check_jit_ok\":{}}}",
+            "{{\"command\":\"{:?}\",\"cpu\":\"{}\",\"gpu\":\"{}\",\"game_id\":\"{}\",\"title\":\"{}\",\"entry_pc\":\"0x{:08X}\",\"apploader_reads\":{},\"apploader_bytes\":{},\"frames\":{},\"elapsed_s\":{:.4},\"fps\":{:.2},\"total_cycles\":{},\"final_pc\":\"0x{:08X}\",\"fb_width\":{},\"fb_height\":{},\"final_non_black_pixels\":{},\"max_non_black_pixels\":{},\"first_non_black_frame\":{},\"fb_hash\":\"0x{:016X}\",\"audio_samples\":{},\"sample_rate\":{},\"jit_blocks\":{},\"jit_entries\":{},\"jit_links\":{},\"jit_smc\":{},\"jit_interp_steps\":{},\"osreport_lines\":{},\"state_roundtrip_ok\":{},\"state_bytes\":{},\"check_jit_ok\":{}{}}}",
             opts.command,
             cpu_label,
             json_escape(&gpu_label),
@@ -721,6 +797,7 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             state_roundtrip_ok,
             state_bytes_len,
             check_jit_ok,
+            frame_ms_json,
         );
     } else {
         println!(
@@ -1179,5 +1256,25 @@ mod tests {
             evaluate_hwtest_lines(&pass_lines, None, None, Some("frame 1: PC mismatch"));
         assert!(!ok);
         assert!(err.is_some_and(|e| e.contains("check-jit")));
+
+        let stats = compute_frame_time_stats(&[
+            (1, 24.5),
+            (2, 10.0),
+            (3, 11.0),
+            (4, 12.0),
+            (5, 18.2),
+            (6, 9.5),
+            (7, 11.5),
+            (8, 12.5),
+            (9, 13.0),
+            (10, 14.0),
+        ]);
+        assert!((stats.min_ms - 9.5).abs() < 1e-6);
+        assert!((stats.p50_ms - 12.0).abs() < 1e-6);
+        assert!((stats.p95_ms - 24.5).abs() < 1e-6);
+        assert!((stats.p99_ms - 24.5).abs() < 1e-6);
+        assert!((stats.max_ms - 24.5).abs() < 1e-6);
+        assert_eq!(stats.max_frame, 1);
+        assert_eq!(stats.over_16_67ms, 2);
     }
 }
