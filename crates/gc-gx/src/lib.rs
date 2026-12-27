@@ -107,10 +107,17 @@ impl SoftwareGx {
         self.frontend.state.cp.write_mmio16(offset, value);
     }
 
-    /// Reads a 16-bit PE MMIO register at offset `offset` from `0x0C00_1000`.
+    /// Reads a 16-bit PE MMIO register at offset `offset` from `0x0C00_1000` (side-effect-free).
     #[must_use]
     pub fn read_pe_mmio16(&self, offset: u16) -> u16 {
         self.frontend.state.pe.read_mmio16(offset)
+    }
+
+    /// Reads a 16-bit PE MMIO register at offset `offset` from `0x0C00_1000`,
+    /// clearing `bbox_active` when reading any `PE_BBOX_*` register.
+    #[must_use]
+    pub fn read_pe_mmio16_mut(&mut self, offset: u16) -> u16 {
+        self.frontend.state.pe.read_mmio16_mut(offset)
     }
 
     /// Writes a 16-bit PE MMIO register at offset `offset` from `0x0C00_1000`.
@@ -1015,5 +1022,168 @@ mod tests {
             gx.gx_state().pe.get_color_rgba(160, 120, PixelFormat::Rgb8Z24),
             [255, 255, 255, 255]
         );
+    }
+
+    #[test]
+    fn cp_reset_fifo_preserves_vertex_state_and_pointers() {
+        let mut gx = SoftwareGx::default();
+        let cp = &mut gx.gx_state_mut().cp;
+
+        // Program FIFO pointers, watermarks, metrics, and active CP control/status bits.
+        cp.write_mmio16(cp::reg::FIFO_BASE_LO, 0x1000);
+        cp.write_mmio16(cp::reg::FIFO_BASE_HI, 0x0001);
+        cp.write_mmio16(cp::reg::FIFO_END_LO, 0x4000);
+        cp.write_mmio16(cp::reg::FIFO_END_HI, 0x0001);
+        cp.write_mmio16(cp::reg::FIFO_READ_PTR_LO, 0x1020);
+        cp.write_mmio16(cp::reg::FIFO_READ_PTR_HI, 0x0001);
+        cp.write_mmio16(cp::reg::FIFO_WRITE_PTR_LO, 0x1080);
+        cp.write_mmio16(cp::reg::FIFO_WRITE_PTR_HI, 0x0001);
+        cp.write_mmio16(cp::reg::FIFO_RW_DIST_LO, 0x0060);
+        cp.write_mmio16(cp::reg::FIFO_BP_LO, 0x1020);
+        cp.write_mmio16(cp::reg::FIFO_BP_HI, 0x0001);
+        cp.write_mmio16(cp::reg::FIFO_HI_WATERMARK_LO, 0x0040);
+        cp.write_mmio16(cp::reg::FIFO_LO_WATERMARK_LO, 0x0080);
+        cp.write_mmio16(cp::reg::PERF_SELECT, 0x0005);
+        cp.write_mmio16(cp::reg::UNK_0A, 0x00AB);
+        cp.write_mmio16(
+            cp::reg::CTRL,
+            cp::ctrl_bits::GP_READ_ENABLE
+                | cp::ctrl_bits::GP_LINK_ENABLE
+                | cp::ctrl_bits::OVERFLOW_INT_ENABLE
+                | cp::ctrl_bits::UNDERFLOW_INT_ENABLE
+                | cp::ctrl_bits::BP_ENABLE
+                | cp::ctrl_bits::BP_INT_ENABLE,
+        );
+
+        // Program VCD, VAT, arrays, and matrix indices via LOAD_CP_REG.
+        cp.load_cp_reg(0x30, 0x0012_3456);
+        cp.load_cp_reg(0x40, 0x0065_4321);
+        cp.load_cp_reg(0x50, 0x0000_2601);
+        cp.load_cp_reg(0x60, 0x0000_0055);
+        cp.load_cp_reg(0x73, 0x1122_3344);
+        cp.load_cp_reg(0x83, 0x5566_7788);
+        cp.load_cp_reg(0x93, 0x99AA_BBCC);
+        cp.load_cp_reg(0xA2, 0x0012_3400);
+        cp.load_cp_reg(0xB2, 0x0000_0018);
+
+        assert_eq!(cp.irq_mask(), PiIrq::CP);
+
+        // PI_FIFO_RESET / GXAbortFrame resets CP FIFO control/metrics/watermarks only.
+        cp.reset_fifo();
+
+        assert_eq!(cp.ctrl, cp::ctrl_bits::GP_LINK_ENABLE);
+        assert_eq!(cp.perf_select, 0);
+        assert_eq!(cp.unk_0a, 0);
+        assert_eq!(cp.fifo_lo_watermark, 0);
+        assert_eq!(cp.fifo_hi_watermark, cp::CP_ADDR_MASK & !31);
+        assert_eq!(cp.irq_mask(), 0);
+        assert_eq!(cp.status & cp::status_bits::OVERFLOW_HI, 0);
+        assert_eq!(cp.status & cp::status_bits::UNDERFLOW_LO, 0);
+        assert_eq!(cp.status & cp::status_bits::BREAKPOINT, 0);
+        assert_ne!(cp.status & cp::status_bits::CMD_IDLE, 0);
+        assert_eq!(cp.status & cp::status_bits::READ_IDLE, 0);
+
+        // FIFO pointers and all vertex/matrix registers must be preserved.
+        assert_eq!(cp.fifo_base, 0x0001_1000);
+        assert_eq!(cp.fifo_end, 0x0001_4000);
+        assert_eq!(cp.fifo_read_ptr, 0x0001_1020);
+        assert_eq!(cp.fifo_write_ptr, 0x0001_1080);
+        assert_eq!(cp.fifo_rw_distance, 0x0060);
+        assert_eq!(cp.fifo_breakpoint, 0x0001_1020);
+        assert_eq!(cp.matrix_index_a, 0x0012_3456);
+        assert_eq!(cp.matrix_index_b, 0x0065_4321);
+        assert_eq!(cp.vcd_lo, 0x0000_2601);
+        assert_eq!(cp.vcd_hi, 0x0000_0055);
+        assert_eq!(cp.vats[3].g0, 0x1122_3344);
+        assert_eq!(cp.vats[3].g1, 0x5566_7788);
+        assert_eq!(cp.vats[3].g2, 0x99AA_BBCC);
+        assert_eq!(cp.array_bases[2], 0x0012_3400);
+        assert_eq!(cp.array_strides[2], 0x18);
+    }
+
+    #[test]
+    fn cp_irq_gating_watermarks_without_link_and_split_idle_bits() {
+        let mut gx = SoftwareGx::default();
+
+        // Setup non-empty FIFO with read_ptr != write_ptr, GP_LINK_ENABLE = 0, GP_READ_ENABLE = 0.
+        gx.write_cp_mmio16(cp::reg::FIFO_READ_PTR_LO, 0x1000);
+        gx.write_cp_mmio16(cp::reg::FIFO_WRITE_PTR_LO, 0x1080);
+        gx.write_cp_mmio16(cp::reg::FIFO_RW_DIST_LO, 0x0080);
+        gx.write_cp_mmio16(cp::reg::FIFO_HI_WATERMARK_LO, 0x0040);
+        gx.write_cp_mmio16(cp::reg::FIFO_LO_WATERMARK_LO, 0x0020);
+        gx.write_cp_mmio16(cp::reg::FIFO_BP_LO, 0x1000);
+        gx.write_cp_mmio16(
+            cp::reg::CTRL,
+            cp::ctrl_bits::OVERFLOW_INT_ENABLE
+                | cp::ctrl_bits::UNDERFLOW_INT_ENABLE
+                | cp::ctrl_bits::BP_ENABLE
+                | cp::ctrl_bits::BP_INT_ENABLE,
+        );
+
+        // Status bits track overflow & breakpoint even with GP_LINK_ENABLE == 0,
+        // while READ_IDLE == 0 (rw_dist > 0 && read != write) and CMD_IDLE == 1 (GP_READ_ENABLE == 0 / bp).
+        let st = gx.read_cp_mmio16(cp::reg::STATUS);
+        assert_ne!(st & cp::status_bits::OVERFLOW_HI, 0);
+        assert_eq!(st & cp::status_bits::UNDERFLOW_LO, 0);
+        assert_ne!(st & cp::status_bits::BREAKPOINT, 0);
+        assert_eq!(st & cp::status_bits::READ_IDLE, 0);
+        assert_ne!(st & cp::status_bits::CMD_IDLE, 0);
+
+        // PiIrq::CP must be suppressed whenever GP_READ_ENABLE == 0.
+        assert_eq!(gx.irq_mask(), 0);
+
+        // Enabling GP_READ_ENABLE immediately asserts PiIrq::CP; CMD_IDLE stays 1 due to breakpoint.
+        gx.write_cp_mmio16(
+            cp::reg::CTRL,
+            cp::ctrl_bits::GP_READ_ENABLE
+                | cp::ctrl_bits::OVERFLOW_INT_ENABLE
+                | cp::ctrl_bits::BP_ENABLE
+                | cp::ctrl_bits::BP_INT_ENABLE,
+        );
+        assert_eq!(gx.irq_mask(), PiIrq::CP);
+        let st = gx.read_cp_mmio16(cp::reg::STATUS);
+        assert_eq!(st & cp::status_bits::READ_IDLE, 0);
+        assert_ne!(st & cp::status_bits::CMD_IDLE, 0);
+
+        // Moving breakpoint away clears BREAKPOINT and drops CMD_IDLE to 0 while READ_IDLE stays 0.
+        gx.write_cp_mmio16(cp::reg::FIFO_BP_LO, 0x1040);
+        let st = gx.read_cp_mmio16(cp::reg::STATUS);
+        assert_eq!(st & cp::status_bits::BREAKPOINT, 0);
+        assert_eq!(st & cp::status_bits::READ_IDLE, 0);
+        assert_eq!(st & cp::status_bits::CMD_IDLE, 0);
+
+        // Raising hi watermark above rw_distance clears OVERFLOW_HI (live boolean recompute).
+        gx.write_cp_mmio16(cp::reg::FIFO_HI_WATERMARK_LO, 0x0100);
+        assert_eq!(gx.read_cp_mmio16(cp::reg::STATUS) & cp::status_bits::OVERFLOW_HI, 0);
+        assert_eq!(gx.irq_mask(), 0);
+
+        // Equalizing read_ptr == write_ptr with non-zero rw_distance sets READ_IDLE while CMD_IDLE stays 0.
+        gx.write_cp_mmio16(cp::reg::FIFO_READ_PTR_LO, 0x1080);
+        let st = gx.read_cp_mmio16(cp::reg::STATUS);
+        assert_ne!(st & cp::status_bits::READ_IDLE, 0);
+        assert_eq!(st & cp::status_bits::CMD_IDLE, 0);
+    }
+
+    #[test]
+    fn pe_bbox_mmio_read_mut_clears_bbox_active() {
+        let mut gx = SoftwareGx::default();
+        for reg in [
+            pe::pe_reg::BBOX_LEFT,
+            pe::pe_reg::BBOX_RIGHT,
+            pe::pe_reg::BBOX_TOP,
+            pe::pe_reg::BBOX_BOTTOM,
+        ] {
+            gx.gx_state_mut().pe.bbox = [10, 200, 20, 180];
+            gx.gx_state_mut().pe.bbox_active = true;
+
+            // Non-BBOX reads must leave bbox_active enabled.
+            let _ = gx.read_pe_mmio16_mut(pe::pe_reg::TOKEN);
+            assert!(gx.gx_state().pe.bbox_active);
+
+            // Reading any PE_BBOX_* register returns its coordinate and disables bbox_active.
+            let val = gx.read_pe_mmio16_mut(reg);
+            assert_ne!(val, 0);
+            assert!(!gx.gx_state().pe.bbox_active);
+        }
     }
 }

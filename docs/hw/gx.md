@@ -19,8 +19,13 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
   `FIFO_BASE`, `FIFO_END`, `FIFO_HI_WATERMARK`, `FIFO_LO_WATERMARK`, `FIFO_RW_DISTANCE`,
   `FIFO_WRITE_POINTER`, `FIFO_READ_POINTER`, `FIFO_BP`, and `CLKS_PER_VTX_OUT` (`4`).
   GameCube physical address masking (`0x03FF_FFFF`) and 32-byte alignment masking (`0xFFE0`) are
-  enforced on writes, and high/low watermark and breakpoint conditions raise `PiIrq::CP` when
-  enabled in `CP_CTRL`.
+  enforced on writes. High/low watermarks and breakpoint status bits are recomputed as live
+  booleans regardless of `GP_LINK_ENABLE`, `READ_IDLE` (`rw_distance == 0 || read_ptr == write_ptr`)
+  and `CMD_IDLE` (`rw_distance == 0 || breakpoint || !GP_READ_ENABLE`) are tracked independently,
+  and `PiIrq::CP` is gated on `GP_READ_ENABLE` in `CP_CTRL`. `CpState::reset_fifo` implements
+  `PI_FIFO_RESET` (`GXAbortFrame`) by resetting `CP_CTRL` to `GP_LINK_ENABLE`, metrics, and
+  watermarks (`lo = 0`, `hi = 0x03FF_FFE0`) while preserving `VCD`, `VAT 0..7`, array bases/strides,
+  matrix indices, and FIFO pointer registers.
 - **GP FIFO opcodes (`fifo.rs`):** Streaming byte reassembly across arbitrary 32-byte Write Gather
   Pipe bursts (`FifoBuffer`) plus MEM1 ring-buffer draining (`process_gp_fifo_to`):
   - `NOP` (`0x00`), `LOAD_CP_REG` (`0x08`), `LOAD_XF_REG` (`0x10`)
@@ -76,7 +81,8 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
   `ZLINEAR`/`ZNEAR`/`ZMID`/`ZFAR` 16-bit depth compression), and `Z24`.
 - **Blending and Z-Compare:** Early-Z and late-Z depth compare, alpha blending (`SrcFactor`,
   `DstFactor`, subtract), all 16 bitwise `LogicOp`s, constant destination alpha, bounding-box
-  tracking in 2x2 pixel quads, and EFB CPU peek/poke (`0x0800_0000` / `0xC800_0000`, honoring
+  tracking in 2x2 pixel quads (with `PE_BBOX_*` MMIO reads via `read_mmio16_mut` clearing
+  `bbox_active` as on hardware), and EFB CPU peek/poke (`0x0800_0000` / `0xC800_0000`, honoring
   `PE_ALPHAREAD`).
 - **EFB Copies (`texture.rs`):**
   - **EFB-to-XFB:** 7-tap vertical copy filter, gamma correction (`1.0`/`1.7`/`2.2`), BT.601 RGB to

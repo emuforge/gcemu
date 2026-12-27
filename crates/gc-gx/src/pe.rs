@@ -182,7 +182,7 @@ impl PeState {
         self.efb_depth.fill(0xFF);
     }
 
-    /// Reads a 16-bit PE MMIO register at `offset` from `0x0C00_1000`.
+    /// Reads a 16-bit PE MMIO register at `offset` from `0x0C00_1000` (side-effect-free).
     #[must_use]
     pub fn read_mmio16(&self, offset: u16) -> u16 {
         match offset & 0x3E {
@@ -208,6 +208,19 @@ impl PeState {
             }
             _ => 0,
         }
+    }
+
+    /// Reads a 16-bit PE MMIO register at `offset` from `0x0C00_1000`, clearing
+    /// `bbox_active` when any `PE_BBOX_*` register is read (matching hardware).
+    #[must_use]
+    pub fn read_mmio16_mut(&mut self, offset: u16) -> u16 {
+        if matches!(
+            offset & 0x3E,
+            pe_reg::BBOX_LEFT | pe_reg::BBOX_RIGHT | pe_reg::BBOX_TOP | pe_reg::BBOX_BOTTOM
+        ) {
+            self.bbox_active = false;
+        }
+        self.read_mmio16(offset)
     }
 
     /// Writes a 16-bit PE MMIO register at `offset` from `0x0C00_1000`.

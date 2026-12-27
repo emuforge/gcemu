@@ -518,6 +518,18 @@ impl CpState {
         *self = Self::default();
     }
 
+    /// Resets CP FIFO control, metrics, and watermark registers on `PI_FIFO_RESET`
+    /// (`GXAbortFrame`) while preserving `VCD`, `VAT 0..7`, array bases/strides,
+    /// matrix indices, and FIFO pointer registers.
+    pub fn reset_fifo(&mut self) {
+        self.ctrl = ctrl_bits::GP_LINK_ENABLE;
+        self.perf_select = 0;
+        self.unk_0a = 0;
+        self.fifo_lo_watermark = 0;
+        self.fifo_hi_watermark = CP_ADDR_MASK & !31;
+        self.refresh_watermarks();
+    }
+
     /// Reads a 16-bit CP MMIO register at `offset` from `0x0C00_0000`.
     #[must_use]
     pub fn read_mmio16(&self, offset: u16) -> u16 {
@@ -574,18 +586,23 @@ impl CpState {
             reg::FIFO_END_HI => write_hi(&mut self.fifo_end, value & WMASK_HI_GC),
             reg::FIFO_HI_WATERMARK_LO => {
                 write_lo(&mut self.fifo_hi_watermark, value & WMASK_LO_ALIGN32);
+                self.refresh_watermarks();
             }
             reg::FIFO_HI_WATERMARK_HI => {
                 write_hi(&mut self.fifo_hi_watermark, value & WMASK_HI_GC);
+                self.refresh_watermarks();
             }
             reg::FIFO_LO_WATERMARK_LO => {
                 write_lo(&mut self.fifo_lo_watermark, value & WMASK_LO_ALIGN32);
+                self.refresh_watermarks();
             }
             reg::FIFO_LO_WATERMARK_HI => {
                 write_hi(&mut self.fifo_lo_watermark, value & WMASK_HI_GC);
+                self.refresh_watermarks();
             }
             reg::FIFO_RW_DIST_LO => {
                 write_lo(&mut self.fifo_rw_distance, value & WMASK_LO_ALIGN32);
+                self.refresh_watermarks();
             }
             reg::FIFO_RW_DIST_HI => {
                 write_hi(&mut self.fifo_rw_distance, value & WMASK_HI_GC);
@@ -593,42 +610,70 @@ impl CpState {
             }
             reg::FIFO_WRITE_PTR_LO => {
                 write_lo(&mut self.fifo_write_ptr, value & WMASK_LO_ALIGN32);
+                self.refresh_watermarks();
             }
             reg::FIFO_WRITE_PTR_HI => {
                 write_hi(&mut self.fifo_write_ptr, value & WMASK_HI_GC);
+                self.refresh_watermarks();
             }
             reg::FIFO_READ_PTR_LO => {
                 write_lo(&mut self.fifo_read_ptr, value & WMASK_LO_ALIGN32);
+                self.refresh_watermarks();
             }
             reg::FIFO_READ_PTR_HI => {
                 write_hi(&mut self.fifo_read_ptr, value & WMASK_HI_GC);
+                self.refresh_watermarks();
             }
-            reg::FIFO_BP_LO => write_lo(&mut self.fifo_breakpoint, value & WMASK_LO_ALIGN32),
-            reg::FIFO_BP_HI => write_hi(&mut self.fifo_breakpoint, value & WMASK_HI_GC),
+            reg::FIFO_BP_LO => {
+                write_lo(&mut self.fifo_breakpoint, value & WMASK_LO_ALIGN32);
+                self.refresh_watermarks();
+            }
+            reg::FIFO_BP_HI => {
+                write_hi(&mut self.fifo_breakpoint, value & WMASK_HI_GC);
+                self.refresh_watermarks();
+            }
             _ => {}
         }
     }
 
-    /// Updates watermark/breakpoint/idle flags based on current FIFO pointers.
+    /// Recomputes watermark, breakpoint, and separate read/command idle status
+    /// bits from current FIFO pointers and control flags.
     pub fn refresh_watermarks(&mut self) {
-        if (self.ctrl & ctrl_bits::GP_LINK_ENABLE) != 0 {
-            if self.fifo_rw_distance > self.fifo_hi_watermark {
-                self.status |= status_bits::OVERFLOW_HI;
-            }
-            if self.fifo_rw_distance < self.fifo_lo_watermark {
-                self.status |= status_bits::UNDERFLOW_LO;
-            }
-        }
-        if (self.ctrl & ctrl_bits::BP_ENABLE) != 0 && self.fifo_read_ptr == self.fifo_breakpoint {
-            self.status |= status_bits::BREAKPOINT;
-        }
-        let idle = self.fifo_rw_distance == 0
-            || (self.ctrl & ctrl_bits::GP_READ_ENABLE) == 0
-            || (self.status & status_bits::BREAKPOINT) != 0;
-        if idle {
-            self.status |= status_bits::READ_IDLE | status_bits::CMD_IDLE;
+        let overflow = self.fifo_rw_distance > self.fifo_hi_watermark;
+        let underflow = self.fifo_rw_distance < self.fifo_lo_watermark;
+        let breakpoint =
+            (self.ctrl & ctrl_bits::BP_ENABLE) != 0 && self.fifo_read_ptr == self.fifo_breakpoint;
+
+        if overflow {
+            self.status |= status_bits::OVERFLOW_HI;
         } else {
-            self.status &= !(status_bits::READ_IDLE | status_bits::CMD_IDLE);
+            self.status &= !status_bits::OVERFLOW_HI;
+        }
+        if underflow {
+            self.status |= status_bits::UNDERFLOW_LO;
+        } else {
+            self.status &= !status_bits::UNDERFLOW_LO;
+        }
+        if breakpoint {
+            self.status |= status_bits::BREAKPOINT;
+        } else {
+            self.status &= !status_bits::BREAKPOINT;
+        }
+
+        let read_idle = self.fifo_rw_distance == 0 || self.fifo_read_ptr == self.fifo_write_ptr;
+        let cmd_idle = self.fifo_rw_distance == 0
+            || breakpoint
+            || (self.ctrl & ctrl_bits::GP_READ_ENABLE) == 0;
+
+        if read_idle {
+            self.status |= status_bits::READ_IDLE;
+        } else {
+            self.status &= !status_bits::READ_IDLE;
+        }
+        if cmd_idle {
+            self.status |= status_bits::CMD_IDLE;
+        } else {
+            self.status &= !status_bits::CMD_IDLE;
         }
     }
 
@@ -646,9 +691,13 @@ impl CpState {
         self.refresh_watermarks();
     }
 
-    /// Returns `PiIrq::CP` if any enabled CP interrupt condition is asserted.
+    /// Returns `PiIrq::CP` if `GP_READ_ENABLE` is set and any enabled CP
+    /// interrupt condition is asserted.
     #[must_use]
     pub const fn irq_mask(&self) -> u32 {
+        if (self.ctrl & ctrl_bits::GP_READ_ENABLE) == 0 {
+            return 0;
+        }
         let hi_irq = (self.status & status_bits::OVERFLOW_HI) != 0
             && (self.ctrl & ctrl_bits::OVERFLOW_INT_ENABLE) != 0;
         let lo_irq = (self.status & status_bits::UNDERFLOW_LO) != 0
