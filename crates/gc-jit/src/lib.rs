@@ -32,7 +32,7 @@ use std::fmt;
 use forge_jit_memory::{FastmemGuard, FaultInfo};
 use gc_cpu::Gekko;
 use gc_cpu::mmu::{AccessKind, Translation};
-use gc_cpu::regs::{Fpr, fpscr_bits, hid2_bits, hid4_bits, msr_bits, spr};
+use gc_cpu::regs::{Fpr, exc_bits, fpscr_bits, hid2_bits, hid4_bits, msr_bits, spr};
 use gc_types::map::MEM1_SIZE;
 use gc_types::{Bus, Cycle};
 
@@ -373,6 +373,8 @@ struct ModeFlags {
     fp_ni: bool,
     ps_enabled: bool,
     psq_enabled: bool,
+    gqr0_is_zero: bool,
+    xer_so_zero: bool,
 }
 
 /// Native `x86_64` / `AArch64` Gekko dynamic recompiler.
@@ -908,6 +910,8 @@ impl GekkoJit {
         let hid2 = cpu.spr[spr::HID2];
         let ps_enabled = fp_enabled && (hid2 & hid2_bits::PSE) != 0;
         let psq_enabled = ps_enabled && (hid2 & hid2_bits::LSQE) != 0;
+        let gqr0_is_zero = cpu.spr[spr::GQR0] == 0;
+        let xer_so_zero = (cpu.xer & gc_cpu::regs::xer_bits::SO) == 0;
         let mode = fast_mem1_mode
             | (u32::from(supervisor) << 2)
             | (u32::from(big_endian) << 3)
@@ -916,7 +920,9 @@ impl GekkoJit {
             | (u32::from(ps_enabled) << 6)
             | (u32::from(psq_enabled) << 7)
             | (u32::from(use_fastmem) << 8)
-            | (u32::from(fp_ni) << 9);
+            | (u32::from(fp_ni) << 9)
+            | (u32::from(gqr0_is_zero) << 10)
+            | (u32::from(xer_so_zero) << 11);
         (
             mode,
             ModeFlags {
@@ -930,6 +936,8 @@ impl GekkoJit {
                 fp_ni,
                 ps_enabled,
                 psq_enabled,
+                gqr0_is_zero,
+                xer_so_zero,
             },
         )
     }
@@ -955,6 +963,8 @@ impl GekkoJit {
                 fp_ni: flags.fp_ni,
                 ps_enabled: flags.ps_enabled,
                 psq_enabled: flags.psq_enabled,
+                gqr0_is_zero: flags.gqr0_is_zero,
+                xer_so_zero: flags.xer_so_zero,
                 has_fma: self.has_fma,
                 has_movbe: self.has_movbe,
             };
@@ -1211,20 +1221,104 @@ impl GekkoJit {
         let mem1_len_clamped = mem1.len().min(MEM1_SIZE) as u32;
         self.ctx.mem1_len = mem1_len_clamped;
 
+        // Asynchronous PowerPC exceptions are masked when `MSR.EE == 0`: only
+        // synchronous exceptions (or async exceptions while `EE == 1`) require stepping
+        // via the interpreter, avoiding falling back to interp for entire critical sections!
+        const ASYNC_EXCS: u32 = exc_bits::EXTERNAL_INT | exc_bits::DECREMENTER | exc_bits::PERF_MON;
+        const MODE_MSR_MASK: u32 = msr_bits::PR
+            | msr_bits::LE
+            | msr_bits::DR
+            | msr_bits::FP
+            | msr_bits::FE0
+            | msr_bits::FE1;
+        const MODE_FPSCR_MASK: u32 = fpscr_bits::RN_MASK | fpscr_bits::NI;
+
+        // Keep unpacked `cr_fields`, `xer`, `lr`, `ctr`, `fpscr`, and mode cache live
+        // in `self.ctx` across consecutive native exits (`UNCOMPILED`, `WGP_FLUSH`, `LIMIT`),
+        // syncing back to `cpu` only when `cpu.step(bus)` runs or when the slice ends.
+        let mut ctx_live = false;
+        let mut cached_mode: Option<(u32, ModeFlags, u32, u32)> = None;
+
         while cpu.cycles < deadline {
             let limit = deadline.min(cpu.next_event());
             let ext_irq = bus.external_irq_pending();
-            let irq_ready = (cpu.msr & msr_bits::EE) != 0 && ext_irq;
+            let sync_exc = (cpu.exceptions & !ASYNC_EXCS) != 0;
+            let async_exc = (cpu.exceptions & ASYNC_EXCS) != 0 || ext_irq;
+            let irq_ready = (cpu.msr & msr_bits::EE) != 0 && async_exc;
 
-            if cpu.exceptions != 0 || irq_ready || cpu.cycles >= limit {
+            if sync_exc || irq_ready || cpu.cycles >= limit {
+                if ctx_live {
+                    Self::sync_ctx_to_cpu(&self.ctx, cpu);
+                    ctx_live = false;
+                }
                 let _ = cpu.step(bus);
                 self.stats.interp_steps += 1;
+                cached_mode = None;
                 #[cfg(target_arch = "x86_64")]
                 self.sync_tb_anchor(cpu);
                 continue;
             }
 
-            let (mode, flags) = self.compute_mode(cpu, bus, fastmem_available);
+            let cur_msr_mode = cpu.msr & MODE_MSR_MASK;
+            let cur_fpscr_mode =
+                if ctx_live { self.ctx.fpscr } else { cpu.fpscr } & MODE_FPSCR_MASK;
+            let (mode, flags) = if let Some((m, f, c_msr, c_fpscr)) = cached_mode
+                && cur_msr_mode == c_msr
+                && cur_fpscr_mode == c_fpscr
+            {
+                (m, f)
+            } else {
+                if ctx_live {
+                    cpu.fpscr = self.ctx.fpscr;
+                }
+                let (m, f) = self.compute_mode(cpu, bus, fastmem_available);
+                cached_mode = Some((m, f, cur_msr_mode, cur_fpscr_mode));
+
+                // Configure mode-invariant `self.ctx` fields once per mode change!
+                let wpe = (cpu.spr[spr::HID2] & hid2_bits::WPE) != 0;
+                let wpar_std = (cpu.spr[spr::WPAR] & 0xFFFF_F000) == 0x0C00_8000;
+                self.ctx.wgp_fast_ea = if wpe && wpar_std {
+                    if f.fast_mem1_mode == 1 {
+                        0x0C00_8000
+                    } else if f.fast_mem1_mode == 2 && self.dbat_wgp_ok {
+                        0xCC00_8000
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                #[cfg(target_arch = "x86_64")]
+                {
+                    self.ctx.fastmem_ptr =
+                        if f.use_fastmem { arena_base.unwrap_or(mem1_ptr) } else { mem1_ptr };
+                    self.ctx.tb_anchor_cycle = self.tb_anchor_cycle;
+                    self.ctx.tb_anchor_val = self.tb_anchor_val;
+                    self.ctx.mmio_fast_ok = if f.fast_mem1_mode == 2 && self.dbat_wgp_ok {
+                        2
+                    } else if f.fast_mem1_mode == 1 {
+                        1
+                    } else {
+                        0
+                    };
+                    let lce = (cpu.spr[spr::HID2] & hid2_bits::LCE) != 0;
+                    self.ctx.locked_l1_ptr = if lce
+                        && (f.fast_mem1_mode == 1 || (f.fast_mem1_mode == 2 && self.dbat_l1_ok))
+                    {
+                        cpu.locked_l1.as_mut_ptr()
+                    } else {
+                        core::ptr::null_mut()
+                    };
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = arena_base;
+                    self.ctx.fastmem_ptr = mem1_ptr;
+                }
+                self.ctx.fast_mem1_mode = f.fast_mem1_mode;
+                self.ctx.mode = m;
+                (m, f)
+            };
 
             // O(1) direct-mapped dispatch lookup avoids SipHash HashMap::get on 99.9% of entries!
             let slot = ((cpu.pc >> 2) & DISPATCH_MASK) as usize;
@@ -1241,8 +1335,13 @@ impl GekkoJit {
                     match self.compile_and_install(cpu, bus, mode, flags) {
                         Some((ptr, _)) => ptr,
                         None => {
+                            if ctx_live {
+                                Self::sync_ctx_to_cpu(&self.ctx, cpu);
+                                ctx_live = false;
+                            }
                             let _ = cpu.step(bus);
                             self.stats.interp_steps += 1;
+                            cached_mode = None;
                             #[cfg(target_arch = "x86_64")]
                             self.sync_tb_anchor(cpu);
                             continue;
@@ -1251,84 +1350,26 @@ impl GekkoJit {
                 }
             };
 
-            // Configure inline Write Gather Pipe 32-byte staging if HID2.WPE == 1 and WPAR == 0x0C00_8000.
-            let wpe = (cpu.spr[spr::HID2] & hid2_bits::WPE) != 0;
-            let wpar_std = (cpu.spr[spr::WPAR] & 0xFFFF_F000) == 0x0C00_8000;
-            let wgp_fast_ea = if wpe && wpar_std {
-                if flags.fast_mem1_mode == 1 {
-                    0x0C00_8000
-                } else if flags.fast_mem1_mode == 2 && self.dbat_wgp_ok {
-                    0xCC00_8000
-                } else {
-                    1
-                }
-            } else {
-                1
-            };
-
-            // Pin R13 to 4 GiB arena base when hardware fastmem is active for this mode,
-            // else canonical `mem1_ptr` for software-fastmem blocks.
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.ctx.fastmem_ptr =
-                    if flags.use_fastmem { arena_base.unwrap_or(mem1_ptr) } else { mem1_ptr };
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = arena_base;
-                self.ctx.fastmem_ptr = mem1_ptr;
+            if !ctx_live {
+                Self::sync_cpu_to_ctx(cpu, &mut self.ctx);
+                ctx_live = true;
             }
 
-            // Sync dynamic scalar fields into pinned JitContext before native entry.
-            self.ctx.fast_mem1_mode = flags.fast_mem1_mode;
-            self.ctx.cr = cpu.cr;
             #[cfg(target_arch = "x86_64")]
             {
-                let cr = cpu.cr;
-                for (i, field) in self.ctx.cr_fields.iter_mut().enumerate() {
-                    *field = ((cr >> (28 - i * 4)) & 0xF) as u8;
-                }
-                self.ctx.xer_so = (cpu.xer >> 31) as u8;
-                self.ctx.lr = cpu.spr[spr::LR];
-                self.ctx.ctr = cpu.spr[spr::CTR];
                 self.fault_ctx.pending_len = 0;
+                self.ctx.bus_ptr = (&raw mut *bus).cast::<()>();
             }
-            self.ctx.xer = cpu.xer;
-            self.ctx.fpscr = cpu.fpscr;
-            self.ctx.msr = cpu.msr;
-            self.ctx.irq_pending = u32::from(ext_irq || cpu.exceptions != 0);
+            self.ctx.irq_pending = u32::from(async_exc || sync_exc);
             self.ctx.wait_skips = 0;
-            self.ctx.mode = mode;
             self.ctx.pc = cpu.pc;
             self.ctx.exit_reason = exit_reason::LIMIT;
             self.ctx.smc_phys = 0;
             self.ctx.cycles = cpu.cycles;
             self.ctx.limit = limit;
-            self.ctx.wgp_fast_ea = wgp_fast_ea;
             self.ctx.wgp_len = 0;
             self.ctx.wgp_limit =
                 (WGP_STAGING_CAP as u32).saturating_sub(cpu.wgp_buffered_bytes() as u32).max(1);
-            #[cfg(target_arch = "x86_64")]
-            {
-                self.ctx.tb_anchor_cycle = self.tb_anchor_cycle;
-                self.ctx.tb_anchor_val = self.tb_anchor_val;
-                self.ctx.mmio_fast_ok = if flags.fast_mem1_mode == 2 && self.dbat_wgp_ok {
-                    2
-                } else if flags.fast_mem1_mode == 1 {
-                    1
-                } else {
-                    0
-                };
-                let lce = (cpu.spr[spr::HID2] & hid2_bits::LCE) != 0;
-                self.ctx.locked_l1_ptr = if lce
-                    && (flags.fast_mem1_mode == 1 || (flags.fast_mem1_mode == 2 && self.dbat_l1_ok))
-                {
-                    cpu.locked_l1.as_mut_ptr()
-                } else {
-                    core::ptr::null_mut()
-                };
-                self.ctx.bus_ptr = (&raw mut *bus).cast::<()>();
-            }
 
             self.stats.entries += 1;
 
@@ -1348,23 +1389,6 @@ impl GekkoJit {
                 self.handle_post_exit_fastmem_backpatch();
             }
 
-            // Copy updated state back to `Gekko`.
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut cr = 0u32;
-                for (i, &field) in self.ctx.cr_fields.iter().enumerate() {
-                    cr |= u32::from(field & 0xF) << (28 - i * 4);
-                }
-                cpu.cr = cr;
-                cpu.spr[spr::LR] = self.ctx.lr;
-                cpu.spr[spr::CTR] = self.ctx.ctr;
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                cpu.cr = self.ctx.cr;
-            }
-            cpu.xer = self.ctx.xer;
-            cpu.fpscr = self.ctx.fpscr;
             cpu.msr = self.ctx.msr;
             cpu.pc = self.ctx.pc;
             cpu.npc = self.ctx.pc;
@@ -1407,8 +1431,11 @@ impl GekkoJit {
                 exit_reason::LIMIT | exit_reason::UNCOMPILED | exit_reason::WGP_FLUSH => {}
                 exit_reason::INTERP_STEP => {
                     if cpu.cycles < deadline {
+                        Self::sync_ctx_to_cpu(&self.ctx, cpu);
+                        ctx_live = false;
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
+                        cached_mode = None;
                         #[cfg(target_arch = "x86_64")]
                         self.sync_tb_anchor(cpu);
                     }
@@ -1422,8 +1449,11 @@ impl GekkoJit {
                         self.sync_fastmem_unprotects(bus);
                     }
                     if cpu.cycles < deadline {
+                        Self::sync_ctx_to_cpu(&self.ctx, cpu);
+                        ctx_live = false;
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
+                        cached_mode = None;
                         #[cfg(target_arch = "x86_64")]
                         self.sync_tb_anchor(cpu);
                     }
@@ -1432,7 +1462,50 @@ impl GekkoJit {
             }
         }
 
+        if ctx_live {
+            Self::sync_ctx_to_cpu(&self.ctx, cpu);
+        }
+
         cpu.cycles.saturating_sub(start_cycles)
+    }
+
+    #[inline]
+    fn sync_cpu_to_ctx(cpu: &Gekko, ctx: &mut JitContext) {
+        ctx.cr = cpu.cr;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let cr = cpu.cr;
+            for (i, field) in ctx.cr_fields.iter_mut().enumerate() {
+                *field = ((cr >> (28 - i * 4)) & 0xF) as u8;
+            }
+            ctx.xer_so = (cpu.xer >> 31) as u8;
+            ctx.lr = cpu.spr[spr::LR];
+            ctx.ctr = cpu.spr[spr::CTR];
+        }
+        ctx.xer = cpu.xer;
+        ctx.fpscr = cpu.fpscr;
+        ctx.msr = cpu.msr;
+    }
+
+    #[inline]
+    fn sync_ctx_to_cpu(ctx: &JitContext, cpu: &mut Gekko) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut cr = 0u32;
+            for (i, &field) in ctx.cr_fields.iter().enumerate() {
+                cr |= u32::from(field & 0xF) << (28 - i * 4);
+            }
+            cpu.cr = cr;
+            cpu.spr[spr::LR] = ctx.lr;
+            cpu.spr[spr::CTR] = ctx.ctr;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            cpu.cr = ctx.cr;
+        }
+        cpu.xer = ctx.xer;
+        cpu.fpscr = ctx.fpscr;
+        cpu.msr = ctx.msr;
     }
 
     fn compile_and_install<B: Bus>(

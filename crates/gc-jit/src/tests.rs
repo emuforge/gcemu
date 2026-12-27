@@ -1751,3 +1751,310 @@ fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
     assert_eq!(cpu.gpr[29], 1, "external IRQ triggered by MMIO read must run handler and rfi");
     assert_eq!(bus.di_reg, 0x1234_5678);
 }
+
+#[test]
+fn round3_masked_async_exc_inline_sc_mtmsr_force25bit_and_fast_stores_match_interpreter() {
+    #[cfg(target_arch = "x86_64")]
+    use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
+    const MEM1_SIZE: usize = 24 * 1024 * 1024;
+
+    struct R3Bus {
+        #[cfg(target_arch = "x86_64")]
+        fastmem: Option<(FastmemRegion, FastmemControl)>,
+        mem1_fallback: Vec<u8>,
+        wgp_bursts: Vec<[u8; 32]>,
+    }
+    impl R3Bus {
+        fn new() -> Self {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let aliases = [
+                    ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: 0x8000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: 0xC000_0000, region_index: 0 },
+                ];
+                if let Ok(arena) = FastmemArena::new(&[MEM1_SIZE], &aliases) {
+                    let (ctrl, mut regions) = arena.into_parts();
+                    if ctrl.page_size() == 4096
+                        && let Some(region) = regions.pop()
+                    {
+                        return Self {
+                            fastmem: Some((region, ctrl)),
+                            mem1_fallback: Vec::new(),
+                            wgp_bursts: Vec::new(),
+                        };
+                    }
+                }
+            }
+            Self {
+                #[cfg(target_arch = "x86_64")]
+                fastmem: None,
+                mem1_fallback: vec![0u8; MEM1_SIZE],
+                wgp_bursts: Vec::new(),
+            }
+        }
+        fn write_code(&mut self, phys: u32, words: &[u32]) {
+            let mem = self.mem1_mut();
+            for (i, &w) in words.iter().enumerate() {
+                let off = (phys as usize) + i * 4;
+                mem[off..off + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+    impl Clone for R3Bus {
+        fn clone(&self) -> Self {
+            let mut copy = Self::new();
+            copy.mem1_mut().copy_from_slice(self.mem1());
+            copy.wgp_bursts = self.wgp_bursts.clone();
+            copy
+        }
+    }
+    impl Bus for R3Bus {
+        fn read8(&mut self, addr: u32, _: Cycle) -> (u8, Cost) {
+            (self.mem1().get(addr as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, addr: u32, _: Cycle) -> (u16, Cost) {
+            let m = self.mem1();
+            let a = addr as usize;
+            let v = if a + 2 <= m.len() { u16::from_be_bytes([m[a], m[a + 1]]) } else { 0 };
+            (v, 0)
+        }
+        fn read32(&mut self, addr: u32, _: Cycle) -> (u32, Cost) {
+            let m = self.mem1();
+            let a = addr as usize;
+            let v = if a + 4 <= m.len() {
+                u32::from_be_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read64(&mut self, addr: u32, now: Cycle) -> (u64, Cost) {
+            let (hi, c0) = self.read32(addr, now);
+            let (lo, c1) = self.read32(addr.wrapping_add(4), now);
+            ((u64::from(hi) << 32) | u64::from(lo), c0 + c1)
+        }
+        fn write8(&mut self, addr: u32, val: u8, _: Cycle) -> Cost {
+            if let Some(slot) = self.mem1_mut().get_mut(addr as usize) {
+                *slot = val;
+            }
+            0
+        }
+        fn write16(&mut self, addr: u32, val: u16, _: Cycle) -> Cost {
+            let m = self.mem1_mut();
+            let a = addr as usize;
+            if a + 2 <= m.len() {
+                m[a..a + 2].copy_from_slice(&val.to_be_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, addr: u32, val: u32, _: Cycle) -> Cost {
+            let m = self.mem1_mut();
+            let a = addr as usize;
+            if a + 4 <= m.len() {
+                m[a..a + 4].copy_from_slice(&val.to_be_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, addr: u32, value: u64, now: Cycle) -> Cost {
+            self.write32(addr, (value >> 32) as u32, now)
+                + self.write32(addr.wrapping_add(4), value as u32, now)
+        }
+        fn external_irq_pending(&self) -> bool {
+            false
+        }
+        fn write_gather_pipe(&mut self, burst: &[u8; 32], _: Cycle) {
+            self.wgp_bursts.push(*burst);
+        }
+        fn mem1(&self) -> &[u8] {
+            #[cfg(target_arch = "x86_64")]
+            if let Some((region, _)) = &self.fastmem {
+                return region;
+            }
+            &self.mem1_fallback
+        }
+        fn mem1_mut(&mut self) -> &mut [u8] {
+            #[cfg(target_arch = "x86_64")]
+            if let Some((region, _)) = &mut self.fastmem {
+                return region;
+            }
+            &mut self.mem1_fallback
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+            self.fastmem.as_ref().map(|(_, ctrl)| ctrl.arena_base())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn fastmem_page_size(&self) -> usize {
+            self.fastmem.as_ref().map_or(0, |(_, ctrl)| ctrl.page_size())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+            if let Some((_, ctrl)) = &self.fastmem {
+                let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
+                let _ = ctrl.protect_region_aliases(0, phys_page_4k * 4096, 4096, prot);
+            }
+        }
+    }
+
+    let mut jit = GekkoJit::new();
+    let mut bus = R3Bus::new();
+    let mut cpu = cpu_at(0x8000_1000);
+    // Start with `EE = 0` AND a latched `DECREMENTER` exception so we verify that
+    // masked async exceptions execute 100% natively (0 interp steps!) until `mtmsr(EE=1)`!
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    cpu.exceptions = gc_cpu::regs::exc_bits::DECREMENTER;
+    cpu.fpscr = gc_cpu::regs::fpscr_bits::NI;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE | hid2_bits::WPE;
+    cpu.spr[spr::WPAR] = 0x0C00_8000;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT2U] = 0x8100_00FE;
+    cpu.spr[spr::DBAT2L] = 0x0100_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.spr[spr::DBAT3U] = 0xC100_00FE;
+    cpu.spr[spr::DBAT3L] = 0x0100_002A;
+    cpu.spr[spr::HID4] = gc_cpu::regs::hid4_bits::SBE;
+    cpu.spr[spr::DBAT4U] = 0xCC00_001E;
+    cpu.spr[spr::DBAT4L] = 0x0C00_002A;
+    cpu.rebuild_bats();
+
+    // Seed MEM1 with non-single `f64` values (including exact `force_25bit` rounding
+    // boundary `0x0800_0000` and tiny values that produce `f32` subnormals under `NI=1`!).
+    let m = bus.mem1_mut();
+    // 0x4000: f64 with bit 27 set (`force_25bit` rounds up!)
+    let d_round_up = f64::from_bits(0x3FF8_0000_0800_0001);
+    let d_round_dn = f64::from_bits(0x4004_0000_07FF_FFFF);
+    let d_tiny_a = 1.0e-22_f64; // tiny * tiny -> f32 subnormal -> FTZ under NI=1!
+    let d_tiny_b = 1.0e-22_f64;
+    let d_zero = 0.0_f64;
+    // Exact 29-bit FMA halfway ties (testing 2Sum with error == 0 and error != 0!).
+    let d_tie_a = f64::from_bits(0xBF65_D1DC_C000_0000);
+    let d_tie_c = f64::from_bits(0xC024_0000_0000_0000); // -10.0 -> tie with error == 0
+    let d_tie_eps_pos = f64::from_bits(0x3CA0_0000_0000_0000); // +2^-53 -> error > 0 tie break!
+    let d_tie_eps_neg = f64::from_bits(0xBCA0_0000_0000_0000); // -2^-53 -> error < 0 tie break!
+    let d_one = 1.0_f64;
+    let d_half_tie = f64::from_bits(0x3FF0_0000_1000_0000); // 1.0 + 2^-24 (exact 29-bit tie!)
+    m[0x4000..0x4008].copy_from_slice(&d_round_up.to_bits().to_be_bytes());
+    m[0x4008..0x4010].copy_from_slice(&d_round_dn.to_bits().to_be_bytes());
+    m[0x4010..0x4018].copy_from_slice(&d_tiny_a.to_bits().to_be_bytes());
+    m[0x4018..0x4020].copy_from_slice(&d_tiny_b.to_bits().to_be_bytes());
+    m[0x4020..0x4028].copy_from_slice(&d_zero.to_bits().to_be_bytes());
+    m[0x4028..0x4030].copy_from_slice(&d_tie_a.to_bits().to_be_bytes());
+    m[0x4030..0x4038].copy_from_slice(&d_tie_c.to_bits().to_be_bytes());
+    m[0x4050..0x4058].copy_from_slice(&d_one.to_bits().to_be_bytes());
+    m[0x4058..0x4060].copy_from_slice(&d_half_tie.to_bits().to_be_bytes());
+    m[0x4060..0x4068].copy_from_slice(&d_tie_eps_pos.to_bits().to_be_bytes());
+    m[0x4068..0x4070].copy_from_slice(&d_tie_eps_neg.to_bits().to_be_bytes());
+    // 0x4040: paired f32s for `psq_l` fast SWAR + `cvtps2pd`
+    m[0x4040..0x4044].copy_from_slice(&1.5_f32.to_bits().to_be_bytes());
+    m[0x4044..0x4048].copy_from_slice(&(-2.25_f32).to_bits().to_be_bytes());
+    m[0x4048..0x404C].copy_from_slice(&(1.0e-40_f32).to_bits().to_be_bytes()); // f32 subnormal!
+    m[0x404C..0x4050].copy_from_slice(&3.5_f32.to_bits().to_be_bytes());
+
+    cpu.gpr[1] = 0x8000_6000; // stack base for Path A prologue stores
+    cpu.gpr[3] = 0x8000_4000; // FP test data base
+    cpu.gpr[4] = 0xCC00_8000; // WGP base
+    cpu.gpr[5] = msr_bits::IR | msr_bits::DR | msr_bits::FP | msr_bits::EE; // EE=1 target MSR
+
+    let a_form = |op: u32, fd: u32, fa: u32, fb: u32, fc: u32, sub: u32, rc: bool| -> u32 {
+        (op << 26) | (fd << 21) | (fa << 16) | (fb << 11) | (fc << 6) | (sub << 1) | u32::from(rc)
+    };
+    let psq_op = |op: u32, fr: u32, ra: u32, w: u32, i: u32, disp: i16| -> u32 {
+        (op << 26)
+            | (fr << 21)
+            | (ra << 16)
+            | (w << 15)
+            | (i << 12)
+            | ((disp as u16) as u32 & 0xFFF)
+    };
+    let sc_inst: u32 = (17 << 26) | 2;
+    let rfi_inst = x_form(19, 0, 0, 0, 50, false);
+    let mtmsr_r5 = x_form(31, 5, 0, 0, 146, false);
+
+    // 0x0C00 syscall vector (runs in real mode, increments r27, returns via `rfi`!)
+    bus.write_code(0x0C00, &[d_form(14, 27, 27, 1), rfi_inst]);
+    // 0x0900 decrementer vector (runs when `mtmsr(EE=1)` unmasks latched DEC, increments r28, `rfi`!)
+    bus.write_code(0x0900, &[d_form(14, 28, 28, 1), rfi_inst]);
+
+    let main_code = [
+        // 1. Path A stack prologue stores (`stwu` marks r1 high, subsequent `stw`/`stfd` use `[r13 + r1 + disp]`!)
+        d_form(37, 1, 1, (-32i16) as u16), // stwu r1, -32(r1)
+        d_form(36, 3, 1, 8),               // stw r3, 8(r1)
+        d_form(36, 4, 1, 12),              // stw r4, 12(r1)
+        // 2. Non-single `lfd` -> inline `force_25bit` on `fmuls`, `fmadds` (incl. NI=1 subnormal FTZ!),
+        //    and paired-singles `ps_mul` / `ps_madd` / `ps_madds0` / `ps_madds1`!
+        d_form(50, 1, 3, 0),                // lfd f1, 0(r3)  (d_round_up)
+        d_form(50, 2, 3, 8),                // lfd f2, 8(r3)  (d_round_dn)
+        d_form(50, 3, 3, 16),               // lfd f3, 16(r3) (d_tiny_a)
+        d_form(50, 4, 3, 24),               // lfd f4, 24(r3) (d_tiny_b)
+        d_form(50, 5, 3, 32),               // lfd f5, 32(r3) (0.0)
+        a_form(59, 6, 1, 0, 2, 25, false), // fmuls f6, f1, f2 (non-single f2 -> inline force_25bit!)
+        a_form(59, 7, 1, 2, 1, 29, false), // fmadds f7, f1, f1, f2 (non-single f1 -> force_25bit!)
+        a_form(59, 8, 3, 5, 4, 29, false), // fmadds f8, f3, f4, f5 (subnormal prod -> FTZ under NI=1!)
+        psq_op(56, 9, 3, 0, 0, 0x40),      // psq_l f9, 0x40(r3), 0, 0 (SWAR + cvtps2pd)
+        psq_op(56, 10, 3, 0, 0, 0x48),     // psq_l f10, 0x48(r3), 0, 0 (contains f32 subnormal!)
+        a_form(4, 11, 9, 0, 1, 25, false), // ps_mul f11, f9, f1 (non-single f1 -> inline force_25bit!)
+        a_form(4, 12, 9, 10, 2, 29, false), // ps_madd f12, f9, f2, f10
+        a_form(4, 13, 9, 10, 1, 14, false), // ps_madds0 f13, f9, f1, f10
+        a_form(4, 14, 9, 10, 2, 15, false), // ps_madds1 f14, f9, f2, f10
+        // 2b. Exact 29-bit halfway-tie FMA cases (inline 2Sum stubs: error == 0, > 0, < 0, scalar & PS!)
+        d_form(50, 15, 3, 0x28),               // lfd f15, 0x28(r3) (d_tie_a)
+        d_form(50, 16, 3, 0x30),               // lfd f16, 0x30(r3) (d_tie_c = -10.0)
+        d_form(50, 17, 3, 0x50),               // lfd f17, 0x50(r3) (1.0)
+        d_form(50, 18, 3, 0x58),               // lfd f18, 0x58(r3) (1.0 + 2^-24)
+        d_form(50, 19, 3, 0x60),               // lfd f19, 0x60(r3) (+2^-53)
+        d_form(50, 20, 3, 0x68),               // lfd f20, 0x68(r3) (-2^-53)
+        a_form(59, 21, 15, 5, 16, 29, false),  // fmadds f21, f15, f16, 0.0 (exact tie, error=0!)
+        a_form(59, 22, 18, 19, 17, 29, false), // fmadds f22, f18, 1.0, +2^-53 (error > 0 tie!)
+        a_form(59, 23, 18, 20, 17, 29, false), // fmadds f23, f18, 1.0, -2^-53 (error < 0 tie!)
+        a_form(59, 24, 18, 19, 17, 28, false), // fmsubs f24, f18, 1.0, +2^-53 (SUB tie!)
+        x_form(4, 26, 17, 17, 528, false),     // ps_merge00 f26, f17, f17 ({1.0, 1.0})
+        x_form(4, 27, 19, 20, 528, false),     // ps_merge00 f27, f19, f20 ({+eps, -eps})
+        x_form(4, 28, 18, 18, 528, false),     // ps_merge00 f28, f18, f18 ({tie, tie})
+        a_form(4, 29, 28, 27, 26, 29, false), // ps_madd f29, f28, f26, f27 (both lanes tie, +eps/-eps!)
+        a_form(4, 30, 28, 27, 26, 28, false), // ps_msub f30, f28, f26, f27 (SUB both lanes tie!)
+        // 3. Path A `stfd` / `stfs` + zero-reconversion WGP `stfs` & `psq_st` (incl. f32 subnormal!)
+        d_form(54, 6, 1, 16),       // stfd f6, 16(r1)
+        d_form(54, 7, 1, 24),       // stfd f7, 24(r1) (Path A!)
+        d_form(52, 10, 4, 0),       // stfs f10, 0(r4) -> WGP (preserves f32 subnormal!)
+        d_form(52, 6, 4, 0),        // stfs f6, 0(r4)  -> WGP (Path A + preconverted Rdx!)
+        d_form(52, 7, 4, 0),        // stfs f7, 0(r4)  -> WGP
+        d_form(52, 8, 4, 0),        // stfs f8, 0(r4)  -> WGP
+        psq_op(60, 10, 4, 0, 0, 0), // psq_st f10, 0(r4), 0, 0 -> WGP (FTZ f32 subnormal -> 0.0!)
+        psq_op(60, 11, 4, 0, 0, 0), // psq_st f11, 0(r4), 0, 0 -> WGP (32 bytes total -> 1 burst!)
+        // 4. Inline `sc` -> 0x0C00 -> `rfi` (0 interp steps!)
+        sc_inst,
+        // 5. `mtmsr r5` enables `EE=1` -> immediately delivers latched `DECREMENTER` (0x0900)!
+        mtmsr_r5,
+        d_form(14, 26, 26, 1), // addi r26, r26, 1 (runs after DEC handler `rfi`!)
+        i_form(0, false, false), // b .
+    ];
+    bus.write_code(0x1000, &main_code);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    jit.run_checked(&mut cpu, &mut bus, 300).expect(
+        "Round 3 masked async exc, inline sc/mtmsr, force_25bit, and fast stores must match",
+    );
+    ref_cpu.run_slice(&mut ref_bus, 300);
+
+    assert_eq!(cpu.gpr[27], 1, "inline sc must invoke 0x0C00 and return via rfi");
+    assert_eq!(cpu.gpr[28], 1, "mtmsr(EE=1) must unmask latched DECREMENTER and invoke 0x0900");
+    assert_eq!(cpu.gpr[26], 1, "execution must resume after DECREMENTER rfi");
+    assert_eq!(
+        bus.wgp_bursts, ref_bus.wgp_bursts,
+        "WGP bursts from stfs/psq_st must match bit-for-bit"
+    );
+    assert_eq!(bus.wgp_bursts.len(), 1, "32 bytes of WGP writes must emit 1 exact burst");
+    // Only the single latched DECREMENTER delivery at `mtmsr(EE=1)` should step in interpreter!
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        jit.stats().interp_steps <= 2,
+        "expected <= 2 interp_steps (latched DEC delivery only), got {}",
+        jit.stats().interp_steps
+    );
+}

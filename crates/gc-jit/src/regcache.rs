@@ -411,6 +411,10 @@ pub struct FprCache {
     /// Bitmask of FPRs statically known to hold 24-bit single-precision values in both
     /// `ps0` and `ps1` (already <= 25-bit mantissa, matching Dolphin's `fprIsSingle`).
     is_single_mask: u32,
+    /// Bitmask of FPRs statically guaranteed free of `f32` subnormals in both lanes
+    /// (e.g. produced by an `FPSCR.NI == 1` arithmetic op), allowing `psq_st` Type 0
+    /// to elide its branchless FTZ sequence.
+    no_subnormal_f32_mask: u32,
 }
 
 impl Default for FprCache {
@@ -428,6 +432,7 @@ impl FprCache {
             host_owner: [None; FPR_POOL.len()],
             host_locked: 0,
             is_single_mask: 0,
+            no_subnormal_f32_mask: 0,
         }
     }
 
@@ -438,13 +443,32 @@ impl FprCache {
         (self.is_single_mask & (1u32 << f)) != 0
     }
 
-    /// Marks whether `f` is statically known to hold single-precision values in both lanes.
+    /// Returns `true` if `f` is statically guaranteed free of `f32` subnormals in both lanes.
+    #[inline]
+    #[must_use]
+    pub const fn is_no_subnormal_f32(&self, f: usize) -> bool {
+        (self.no_subnormal_f32_mask & (1u32 << f)) != 0
+    }
+
+    /// Marks whether `f` is statically known to hold single-precision values in both lanes
+    /// (conservatively clears `no_subnormal_f32` unless [`Self::set_no_subnormal_f32`] is called).
     #[inline]
     pub fn set_is_single(&mut self, f: usize, is_single: bool) {
         if is_single {
             self.is_single_mask |= 1u32 << f;
         } else {
             self.is_single_mask &= !(1u32 << f);
+        }
+        self.no_subnormal_f32_mask &= !(1u32 << f);
+    }
+
+    /// Marks whether `f` is statically guaranteed free of `f32` subnormals in both lanes.
+    #[inline]
+    pub fn set_no_subnormal_f32(&mut self, f: usize, no_subnormal: bool) {
+        if no_subnormal {
+            self.no_subnormal_f32_mask |= 1u32 << f;
+        } else {
+            self.no_subnormal_f32_mask &= !(1u32 << f);
         }
     }
 
@@ -544,6 +568,7 @@ impl FprCache {
         }
         self.host_locked = 0;
         self.is_single_mask = 0;
+        self.no_subnormal_f32_mask = 0;
     }
 
     /// Records all currently dirty FPRs into `snap` without mutating cache state.

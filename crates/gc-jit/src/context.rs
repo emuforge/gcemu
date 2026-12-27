@@ -241,6 +241,7 @@ pub static FRSQRTE_TABLE: [[i32; 2]; 32] = [
 /// 16-byte aligned SSE2 floating-point constant table referenced by compiled
 /// `x86_64` code via [`JitContext::fp_consts_ptr`].
 #[repr(C, align(16))]
+#[derive(Clone, Copy)]
 #[allow(dead_code)]
 pub struct FpConsts {
     /// `[0x7FFF_FFFF_FFFF_FFFF; 2]` (clears sign bits of both `f64` lanes).
@@ -259,6 +260,10 @@ pub struct FpConsts {
     pub mask_29bit: [u64; 2],
     /// `[0x0000_0000_1000_0000; 2]` (exact halfway 29-bit value for FMA single check).
     pub half_29bit: [u64; 2],
+    /// `[0xFFFF_FFFF_F800_0000; 2]` (25-bit mantissa keep mask for `force_25bit`).
+    pub mask_25bit_keep: [u64; 2],
+    /// `[0x0000_0000_0800_0000; 2]` (25-bit mantissa round bit for `force_25bit`).
+    pub mask_25bit_round: [u64; 2],
 }
 
 /// Static 16-byte aligned [`FpConsts`] instance shared across all JIT blocks.
@@ -272,6 +277,8 @@ pub static FP_CONSTS: FpConsts = FpConsts {
     max_norm_f64: [0x7FEF_FFFF_FFFF_FFFF; 2],
     mask_29bit: [0x0000_0000_1FFF_FFFF; 2],
     half_29bit: [0x0000_0000_1000_0000; 2],
+    mask_25bit_keep: [0xFFFF_FFFF_F800_0000; 2],
+    mask_25bit_round: [0x0000_0000_0800_0000; 2],
 };
 
 /// Target capacity (in bytes) of the inline Write Gather Pipe staging buffer
@@ -305,8 +312,10 @@ impl DispatchEntry {
 /// Runtime execution context pinned in `RBP` (`x86_64`) or `X19` (`AArch64`).
 ///
 /// All hot fields sit within the first 128 bytes so `x86_64` uses compact
-/// 1-byte signed displacements (`disp8`).
-#[repr(C)]
+/// 1-byte signed displacements (`disp8`), and `fp_consts` is 16-byte aligned
+/// directly inside `JitContext` so SSE2/AVX ops access `[rbp + disp]` with zero
+/// pointer reload.
+#[repr(C, align(16))]
 pub struct JitContext {
     /// Pointer to `Gekko::gpr[0]` (32 x `u32`).
     pub gpr_ptr: *mut u32,
@@ -415,9 +424,16 @@ pub struct JitContext {
     pub mmio_read_fn: *const (),
     /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMIO write helper.
     pub mmio_write_fn: *const (),
+    /// Embedded 16-byte aligned SSE2/AVX FP constant table directly addressable off `RBP`.
+    pub fp_consts: FpConsts,
     /// Inline 4 KiB (+32B headroom) Write Gather Pipe staging buffer (drained into `Bus`).
     pub wgp_buf: [u8; WGP_STAGING_BUF_LEN],
 }
+
+const _: () = {
+    assert!(core::mem::align_of::<JitContext>() >= 16);
+    assert!(core::mem::offset_of!(JitContext, fp_consts).is_multiple_of(16));
+};
 
 impl Default for JitContext {
     fn default() -> Self {
@@ -473,6 +489,7 @@ impl Default for JitContext {
             locked_l1_ptr: core::ptr::null_mut(),
             mmio_read_fn: core::ptr::null(),
             mmio_write_fn: core::ptr::null(),
+            fp_consts: FP_CONSTS,
             wgp_buf: [0; WGP_STAGING_BUF_LEN],
         }
     }

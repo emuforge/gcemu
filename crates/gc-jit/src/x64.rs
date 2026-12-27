@@ -794,6 +794,12 @@ impl Asm {
         self.modrm_rr(src.lo(), dst.lo());
     }
 
+    pub fn xor64_rr(&mut self, dst: Reg, src: Reg) {
+        self.rex(1, src.hi(), 0, dst.hi());
+        self.push(0x31);
+        self.modrm_rr(src.lo(), dst.lo());
+    }
+
     pub fn and64_rr(&mut self, dst: Reg, src: Reg) {
         self.rex(1, src.hi(), 0, dst.hi());
         self.push(0x21);
@@ -954,6 +960,13 @@ impl Asm {
         self.modrm_mem(0, base, disp);
     }
 
+    /// `dec dword ptr [base + disp]` (sets ZF=1 iff result is 0; preserves CF)
+    pub fn dec32_m(&mut self, base: Reg, disp: i32) {
+        self.rex(0, 0, 0, base.hi());
+        self.push(0xFF);
+        self.modrm_mem(1, base, disp);
+    }
+
     pub fn neg32(&mut self, r: Reg) {
         self.rex(0, 0, 0, r.hi());
         self.push(0xF7);
@@ -1094,6 +1107,16 @@ impl Asm {
         self.rex(1, 0, 0, dst.hi());
         self.push(0xC1);
         self.modrm_rr(4, dst.lo());
+        self.push(imm);
+    }
+
+    pub fn ror64_ri(&mut self, dst: Reg, imm: u8) {
+        if imm == 0 {
+            return;
+        }
+        self.rex(1, 0, 0, dst.hi());
+        self.push(0xC1);
+        self.modrm_rr(1, dst.lo());
         self.push(imm);
     }
 
@@ -1310,6 +1333,110 @@ impl Asm {
         self.modrm_rr(dst.lo(), src.lo());
     }
 
+    /// Helper: emits 3-byte VEX-128 (`0F`, `L=0, W=0`) reg-reg instruction.
+    fn vex128_rr(&mut self, pp: u8, op: u8, dst: Xmm, src1: Option<Xmm>, src2: Xmm) {
+        let vvvv = src1.map_or(0xF, |s| (!(s as u8)) & 0xF);
+        self.push(0xC4);
+        self.push(((!dst.hi() & 1) << 7) | (1 << 6) | ((!src2.hi() & 1) << 5) | 1);
+        self.push((vvvv << 3) | (pp & 3));
+        self.push(op);
+        self.modrm_rr(dst.lo(), src2.lo());
+    }
+
+    /// Helper: emits 3-byte VEX-128 (`0F`, `L=0, W=0`) reg-mem instruction `[base + disp]`.
+    fn vex128_rm(&mut self, pp: u8, op: u8, dst: Xmm, src1: Option<Xmm>, base: Reg, disp: i32) {
+        let vvvv = src1.map_or(0xF, |s| (!(s as u8)) & 0xF);
+        self.push(0xC4);
+        self.push(((!dst.hi() & 1) << 7) | (1 << 6) | ((!base.hi() & 1) << 5) | 1);
+        self.push((vvvv << 3) | (pp & 3));
+        self.push(op);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// VEX-128: `vandpd dst, src1, [base + disp]`
+    pub fn vandpd_xm(&mut self, dst: Xmm, src1: Xmm, base: Reg, disp: i32) {
+        self.vex128_rm(1, 0x54, dst, Some(src1), base, disp);
+    }
+    /// VEX-128: `vandpd dst, src1, src2`
+    pub fn vandpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x54, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vandnpd dst, src1, src2` (`dst = (~src1) & src2`)
+    pub fn vandnpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x55, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vorpd dst, src1, [base + disp]`
+    pub fn vorpd_xm(&mut self, dst: Xmm, src1: Xmm, base: Reg, disp: i32) {
+        self.vex128_rm(1, 0x56, dst, Some(src1), base, disp);
+    }
+    /// VEX-128: `vorpd dst, src1, src2`
+    pub fn vorpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x56, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vxorpd dst, src1, [base + disp]`
+    pub fn vxorpd_xm(&mut self, dst: Xmm, src1: Xmm, base: Reg, disp: i32) {
+        self.vex128_rm(1, 0x57, dst, Some(src1), base, disp);
+    }
+    /// VEX-128: `vcmppd dst, src1, [base + disp], imm8`
+    pub fn vcmppd_xm(&mut self, dst: Xmm, src1: Xmm, base: Reg, disp: i32, imm: u8) {
+        self.vex128_rm(1, 0xC2, dst, Some(src1), base, disp);
+        self.push(imm);
+    }
+    /// VEX-128: `vcmpsd dst, src1, [base + disp], imm8`
+    pub fn vcmpsd_xm(&mut self, dst: Xmm, src1: Xmm, base: Reg, disp: i32, imm: u8) {
+        self.vex128_rm(3, 0xC2, dst, Some(src1), base, disp);
+        self.push(imm);
+    }
+    /// VEX-128: `vpcmpeqd dst, src1, [base + disp]`
+    pub fn vpcmpeqd_xm(&mut self, dst: Xmm, src1: Xmm, base: Reg, disp: i32) {
+        self.vex128_rm(1, 0x76, dst, Some(src1), base, disp);
+    }
+    /// VEX-128: `vaddpd dst, src1, src2`
+    pub fn vaddpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x58, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vsubpd dst, src1, src2`
+    pub fn vsubpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x5C, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vmulpd dst, src1, src2`
+    pub fn vmulpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x59, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vaddsd dst, src1, src2`
+    pub fn vaddsd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(3, 0x58, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vsubsd dst, src1, src2`
+    pub fn vsubsd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(3, 0x5C, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vmulsd dst, src1, src2`
+    pub fn vmulsd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(3, 0x59, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vunpcklpd dst, src1, src2`
+    pub fn vunpcklpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x14, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vunpckhpd dst, src1, src2`
+    pub fn vunpckhpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.vex128_rr(1, 0x15, dst, Some(src1), src2);
+    }
+    /// VEX-128: `vshufpd dst, src1, src2, imm8`
+    pub fn vshufpd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm, imm: u8) {
+        self.vex128_rr(1, 0xC6, dst, Some(src1), src2);
+        self.push(imm);
+    }
+    /// VEX-128: `vcvtpd2ps dst, src`
+    pub fn vcvtpd2ps(&mut self, dst: Xmm, src: Xmm) {
+        self.vex128_rr(1, 0x5A, dst, None, src);
+    }
+    /// VEX-128: `vcvtps2pd dst, src`
+    pub fn vcvtps2pd(&mut self, dst: Xmm, src: Xmm) {
+        self.vex128_rr(0, 0x5A, dst, None, src);
+    }
+
     /// VEX-128 FMA3: `vfmadd213pd dst, src1, src2` (`dst = dst * src1 + src2`).
     pub fn vfmadd213pd(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
         self.push(0xC4);
@@ -1352,6 +1479,15 @@ impl Asm {
         self.rex(0, dst.hi(), 0, src.hi());
         self.push(0x0F);
         self.push(0x57);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `andnpd dst, src` (`dst = (~dst) & src`, bitwise 128-bit).
+    pub fn andnpd(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x55);
         self.modrm_rr(dst.lo(), src.lo());
     }
 
@@ -1496,6 +1632,25 @@ impl Asm {
         self.push(0x0F);
         self.push(0x54);
         self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `paddq xmm_dst, xmm_src` (packed 2 x 64-bit integer addition).
+    pub fn paddq(&mut self, dst: Xmm, src: Xmm) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0xD4);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
+    /// `cmppd xmm_dst, xmm_src, imm8`
+    pub fn cmppd_rr(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0xC2);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.push(imm);
     }
 
     /// `cvtpd2ps dst, src` (round 2x f64 -> 2x f32).

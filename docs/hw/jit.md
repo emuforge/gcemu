@@ -38,10 +38,12 @@ aliasing 24 MiB MEM1 at `0x0000_0000`, `0x8000_0000`, and `0xC000_0000` with 4 K
 arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtime-detected
 `MOVBE` (falling back to `mov` + `bswap`):
 
-- **Zero-Check Single-Instruction Loads:** Once a base GPR is proven to point into a high MEM1
-  BAT region (or loaded from a high constant), subsequent D-form loads (`lwz`, `lbz`, `lhz`,
-  `lha`, `lfs`, `lfd`) emit a single `[r13 + r_a + simm]` instruction with zero bounds checks
-  and zero `lea`.
+- **Zero-Check Single-Instruction Loads & Stores:** Once a base GPR is proven to point into a
+  high MEM1/MMIO/WGP/Locked-L1 region (or loaded from a high constant), subsequent D-form loads
+  (`lwz`, `lbz`, `lhz`, `lha`, `lfs`, `lfd`) and stores (`stw`, `sth`, `stb`, `stfs`, `stfd`,
+  `stfiwx`) emit a single `[r13 + r_a + simm]` instruction with zero bounds checks and zero `lea`.
+  Backpatched `stfs`/`stfd`/`stfiwx`/`psq_st` WGP stubs write their already-converted `rdx`/`rcx`
+  payload directly into `ctx.wgp_buf` with zero reconversion.
 - **Per-Partition O(1) Fault Table, Backpatching, & Direct MMIO / Locked-L1 Trampolines:** Each
   ring partition maintains a strictly monotonically sorted `Vec<FastmemFaultEntry>` (zero sorting
   ever required). On `SIGSEGV` (MMIO, Write Gather Pipe `0xCC00_8000`, EFB, Locked L1
@@ -80,7 +82,19 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
   `Gekko::gpr` in `r12`, `fastmem_ptr` in `r13`, and Dolphin-style `downcount` (`limit - cycles`)
   in `r14` (turning every block exit into a single `sub r14, cycles; jle limit_lbl` and freeing
   `r15` as an 8th allocatable GPR!). Caches `LR`, `CTR`, unpacked `cr_fields[0..8]`, and
-  `xer_so` directly inside `JitContext`'s `disp8` header to eliminate `spr_ptr` pointer chases.
+  `xer_so` directly inside `JitContext`'s `disp8` header, and embeds the 16-byte-aligned
+  `FpConsts` table directly inside `JitContext` so SSE2/VEX-128 FP/PS ops reference
+  `[rbp + disp]` with zero pointer reload.
+- **Hoisted Entry/Exit Sync, Mode Specialization, & Masked Asynchronous Exceptions:**
+  `run_slice_native` keeps unpacked `cr_fields`, `xer`, `lr`, `ctr`, `fpscr`, and mode-invariant
+  pointers (`fastmem_ptr`, `wgp_fast_ea`, `mmio_fast_ok`, `locked_l1_ptr`, `tb_anchor_*`) live in
+  `JitContext` across consecutive native exits (`LIMIT`, `UNCOMPILED`, `WGP_FLUSH`), syncing back
+  to `Gekko` only on interpreter steps or slice return. The compilation `mode` tag specializes
+  both `GQR0 == 0` (eliding `spr_ptr`/`GQR0` checks and enabling single-instruction `[r13 + r_a + simm]`
+  Type 0 `psq_l`/`psq_st`, while moving quantized types `4..=7` out-of-line for L1i locality) and
+  `XER.SO == 0` (eliding `xer_so` loads on every `cmp` / `Rc=1` CR update). Latched asynchronous
+  exceptions (`DECREMENTER`, `EXTERNAL_INT`, `PERF_MON`) remain masked while `MSR.EE == 0`,
+  keeping critical sections in native JIT code until `mtmsr` or `rfi` re-enables `MSR.EE`.
 - **Basic-Block Liveness & Dolphin `RegCache` (`analyze.rs`, `regcache.rs`):**
   - Single-pass O(N) forward+backward basic-block analysis computes per-instruction GPR/FPR
     next-use distances (Belady furthest-next-use eviction), dead CR field masks, and deferred
@@ -91,7 +105,9 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
     EFLAGS-preserving `flush_all` + cold out-of-line `RegFlushSnapshot` flushes.
   - **`FprCache`:** Allocates 12 host XMM registers (`xmm4..=xmm15`) holding full 128-bit
     `{ps0, ps1}` pairs with single-precision `fpr_is_single` tracking (eliding redundant 25-bit
-    `frC` mantissa checks inside basic blocks) and batched single-pointer flushes.
+    `frC` mantissa checks inside basic blocks), subnormal-free `no_subnormal_f32` tracking
+    (enabling 4-instruction `psq_st` Type 0 stores after `NI == 1` arithmetic), and batched
+    single-pointer flushes.
 - **Compare-Branch Fusion, Dead-CR, & Deferred `FPRF`:**
   - Fuses `cmp`/`cmpl`/`cmpi`/`cmpli`/`andi.`/`andis.` as well as `or.` (incl. `mr.`), `and.`,
     `xor.`, `rlwinm.`, `add.`, and `subf.` with an immediately following conditional branch
@@ -108,29 +124,36 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
     `mullw[.]`, `mulhw[.]`, `mulhwu[.]`, `divw[.]`, `divwu[.]`, logical ops, `cntlzw[.]`,
     `extsb[.]`, `extsh[.]`, `slw[.]`, `srw[.]`, `sraw[.]`, `srawi[.]`, `cmp`, `cmpl`, `cmpi`,
     `cmpli`) and rotates/masks (`rlwimi[.]`, `rlwinm[.]`, `rlwnm[.]`).
-  - Condition Register, MSR, Timebase, Interrupt Return, cache, and fast SPRs (`crand`..`crxor`,
-    `mcrf`, `mfcr`, `mtcrf`, `mfmsr`, inline `mtmsr` fast path for `MSR.EE`/`MSR.RI`, inline
-    `rfi` restoring `MSR` from `SRR1` and jumping directly to `SRR0 & !3` or exiting cleanly with
-    `LIMIT` on mode/IRQ change, inline `mftb`/`mfspr` for `TBL(268)`/`TBU(269)` via exact 64-bit
-    unsigned division by 12 (`mulhi(x, 0xAAAA_AAAA_AAAA_AAAB) >> 3`), `mfspr` for `LR`/`CTR`/`XER`,
-    user perf aliases, and all static supervisor SPRs including `IBAT*`/`DBAT*`/`HID*`/`GQR*`/
-    `WPAR`/`IABR`, `mtspr` for `LR`/`CTR`/`XER`/`HID0` (self-clearing `ICFI`/`DCFI`)/`SRR*`/
-    `SPRG*`/`GQR*`/`DAR`/`DSISR`, cache no-ops, `sync`/`eieio` flushing any staged WGP bytes, and
-    inline `dcbz` 32-byte MEM1 zeroing).
+  - Condition Register, MSR, System Call, Timebase, Interrupt Return, cache, and fast SPRs
+    (`crand`..`crxor`, `mcrf`, `mfcr`, `mtcrf`, `mfmsr`, inline `mtmsr` fast path for
+    `MSR.EE`/`MSR.RI` plus native `LIMIT` exit on mode/IRQ changes when `FE0|FE1 == 0`, inline
+    `sc` saving `SRR0`/`SRR1` and branching to `0x0C00`/`0xFFF0_0C00`, inline `rfi` restoring
+    `MSR` from `SRR1` and jumping directly to `SRR0 & !3` or exiting cleanly with `LIMIT` on
+    mode/IRQ change, inline `mftb`/`mfspr` for `TBL(268)`/`TBU(269)` via exact 64-bit unsigned
+    division by 12 (`mulhi(x, 0xAAAA_AAAA_AAAA_AAAB) >> 3`), `mfspr` for `LR`/`CTR`/`XER`, user
+    perf aliases, and all static supervisor SPRs including `IBAT*`/`DBAT*`/`HID*`/`GQR*`/`WPAR`/
+    `IABR`, `mtspr` for `LR`/`CTR`/`XER`/`HID0` (self-clearing `ICFI`/`DCFI`)/`SRR*`/`SPRG*`/
+    `GQR*`/`DAR`/`DSISR`/`DMAU`/`MMCR*`/`PMC*`/`SIA`, cache no-ops, `sync`/`eieio` flushing any
+    staged WGP bytes, and inline `dcbz` 32-byte MEM1 zeroing).
   - Inline big-endian MEM1 loads/stores (`lbz*`, `lhz*`, `lha*`, `lwz*`, `stb*`, `sth*`, `stw*`,
-    `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*`, `stfd*`,
-    `stfiwx`, and quantized `psq_l*`/`psq_lx*`/`psq_st*`/`psq_stx*` across all valid GQR types
-    `f32`/`u8`/`u16`/`i8`/`i16`) with **bulk 4 KiB (128-burst) inline Write Gather Pipe
-    (`0xCC00_8000`) staging** drained via `Bus::write_gather_pipe_bulk` (preserving exact partial
-    head/tail alignment and flushing immediately on `sync`/`eieio`).
-  - Vectorized SSE2 + runtime-detected VEX-128 FMA3 scalar FPU (`fadd[s]`, `fsub[s]`, `fmul[s]`,
-    `fdiv[s]`, `fmadd[s]`, `fmsub[s]`, `fnmadd[s]`, `fnmsub[s]`, exact 32-entry table
-    `fres`/`frsqrte`, `frsp`, `fctiwz`, `fcmpu`, `fcmpo` preserving `FPSCR.C`, `fsel`, `fmr`,
-    `fabs`, `fnabs`, `fneg`) and Paired Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_div`,
+    `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*` with 2-inst
+    `cvtsd2ss + movd` single fast path, `stfd*`, `stfiwx`, and quantized
+    `psq_l*`/`psq_lx*`/`psq_st*`/`psq_stx*` across all valid GQR types `f32`/`u8`/`u16`/`i8`/
+    `i16`, using SWAR Inf/NaN + `cvtps2pd` and branchless SSE2 FTZ + `cvtpd2ps` on Type 0) with
+    **bulk 4 KiB (128-burst) inline Write Gather Pipe (`0xCC00_8000`) staging** drained via
+    `Bus::write_gather_pipe_bulk` (preserving exact partial head/tail alignment and flushing
+    immediately on `sync`/`eieio`).
+  - Vectorized SSE2 + runtime-detected VEX-128 AVX/FMA3 scalar FPU (`fadd[s]`, `fsub[s]`,
+    `fmul[s]`, `fdiv[s]`, `fmadd[s]`, `fmsub[s]`, `fnmadd[s]`, `fnmsub[s]`, exact 32-entry table
+    `fres`/`frsqrte`, `frsp`, `fctiwz`, `fcmpu`, `fcmpo` preserving `FPSCR.C`, branchless `fsel`,
+    `fmr`, `fabs`, `fnabs`, `fneg`) and Paired Singles (`ps_add`, `ps_sub`, `ps_mul`, `ps_div`,
     `ps_sum0/1`, `ps_muls0/1`, `ps_madd`, `ps_msub`, `ps_nmadd`, `ps_nmsub`, `ps_madds0/1`,
-    `ps_res`/`ps_rsqrte`, `ps_cmpu0/1`, `ps_cmpo0/1` preserving `FPSCR.C`, `ps_sel`, `ps_mr`,
-    `ps_neg`, `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) using 16-byte aligned `FP_CONSTS`
-    vector guards and branchless SSE2 flush-to-zero when `FPSCR.NI == 1`.
+    `ps_res`/`ps_rsqrte`, `ps_cmpu0/1`, `ps_cmpo0/1` preserving `FPSCR.C`, branchless `ps_sel`,
+    `ps_mr`, `ps_neg`, `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) using embedded 16-byte-aligned
+    `JitContext::fp_consts`, vectorized SSE2/VEX-128 `force_25bit` mantissa rounding (`andpd` +
+    `paddq`) for non-single `frC` operands, out-of-line Ole Moller 2Sum tie-breaker stubs for
+    exact 29-bit FMA halfway ties (zero interpreter fallback), and branchless flush-to-zero when
+    `FPSCR.NI == 1` (including pre-rounding `fmadds` subnormal FTZ).
   - **2-Way Static Block Chaining, Dolphin `BLR` Hardware RSB Optimization, Inline Direct-Mapped
     Indirect Dispatch, & O(1) Idle Wait-Loop Fast-Forwarding:**
     `b`, `bc`, and page-boundary/block-end exits emit 5-byte patchable `jmp rel32` slots patched
