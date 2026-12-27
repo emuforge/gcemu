@@ -20,6 +20,8 @@ the compatibility database, never here.
 
 - **[Architecture](architecture.md)**: crate DAG, 486 MHz single-clock time base, lazy catch-up
   scheduler, Vulkan render-thread design, and JIT plan.
+- **[Performance](performance.md)**: verified `gc-jit`, `gc-dsp` LLE, and `gc-gx-vk` optimization
+  passes and headless benchmark measurements.
 - **[Savestates](savestates.md)**: versioned `forge-state` sections, pinned shape hashes, and
   external Slot A/B memory card rules.
 

@@ -14,6 +14,7 @@
 # Design
 
 - [Architecture](architecture.md)
+- [Performance](performance.md)
 - [Savestates](savestates.md)
 
 # Hardware and formats

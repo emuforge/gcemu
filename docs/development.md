@@ -32,7 +32,8 @@ Build the pure `forge-c` v0.2 live core shared library (`apps/gcemu-core`, outpu
 cargo build --release -p gcemu-core
 ```
 
-See [Using gcemu](using.md) for all standalone CLI options, controls, and settings.
+See [Using gcemu](using.md) for all standalone CLI options, controls, and settings, and
+[Performance](performance.md) for verified headless benchmarks and optimization passes.
 
 ## Headless developer runner (`gcemu-dev`)
 
