@@ -6,11 +6,15 @@ the compatibility database, never here.
 
 ## Using and building
 
-- **[Overview](overview.md)**: what gcemu is, where it comes from, and what it builds.
 - **[Status](status.md)**: what subsystems and apps are implemented, commandments remaining, and
   known gaps.
 - **[Features](features.md)**: emuforge base features, console hardware coverage, and optional
   extras.
+
+## Design
+
+- **[Architecture](architecture.md)**: crate DAG, 486 MHz single-clock time base, lazy catch-up
+  scheduler, Vulkan render-thread design, and JIT plan.
 
 ## Hardware and formats
 

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*"]
+# Optional extras have their own Cargo workspace and lock file so they cannot
+# change what the standard build is made of.
+exclude = ["extras"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/emuforge/gcemu"
+homepage = "https://emuforge.org/emulators/gcemu/"
+publish = false
+
+[workspace.dependencies]
+# Isolated local copy of emuforge/forge so repos/forge stays untouched during bring-up.
+forge-app = { path = "../gcemu-forge/crates/forge-app" }
+forge-c = { path = "../gcemu-forge/crates/forge-c" }
+forge-firmware = { path = "../gcemu-forge/crates/forge-firmware" }
+forge-jit-memory = { path = "../gcemu-forge/crates/forge-jit-memory" }
+forge-lab = { path = "../gcemu-forge" }
+forge-state = { path = "../gcemu-forge/crates/forge-state" }
+
+ash = "0.38.0"
+
+gc-types = { path = "crates/gc-types" }
+gc-cpu = { path = "crates/gc-cpu" }
+gc-jit = { path = "crates/gc-jit" }
+gc-bus = { path = "crates/gc-bus" }
+gc-dsp = { path = "crates/gc-dsp" }
+gc-gx = { path = "crates/gc-gx" }
+gc-gx-vk = { path = "crates/gc-gx-vk" }
+gc-dvd = { path = "crates/gc-dvd" }
+gc-ipl = { path = "crates/gc-ipl" }
+gc-core = { path = "crates/gc-core" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

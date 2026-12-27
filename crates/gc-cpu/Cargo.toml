@@ -1,0 +1,16 @@
+[package]
+name = "gc-cpu"
+description = "Nintendo GameCube Gekko PowerPC 750CXe CPU interpreter, Paired Singles, BAT/page MMU, and L1/WGP."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gc-types.workspace = true

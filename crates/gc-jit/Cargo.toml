@@ -1,0 +1,18 @@
+[package]
+name = "gc-jit"
+description = "Native x86_64 and AArch64 dynamic recompiler for the Nintendo GameCube Gekko CPU on forge-jit-memory."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forge-jit-memory.workspace = true
+gc-cpu.workspace = true
+gc-types.workspace = true

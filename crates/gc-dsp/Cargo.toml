@@ -1,0 +1,16 @@
+[package]
+name = "gc-dsp"
+description = "Nintendo GameCube Macronix 16-bit DSP (LLE with free_dsp_rom v0.4 default + HLE) and audio mixer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gc-types.workspace = true

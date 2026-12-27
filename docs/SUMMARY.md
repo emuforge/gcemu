@@ -4,9 +4,12 @@
 
 # Using and building
 
-- [Overview](overview.md)
 - [Status](status.md)
 - [Features](features.md)
+
+# Design
+
+- [Architecture](architecture.md)
 
 # Hardware and formats
 

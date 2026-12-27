@@ -1,0 +1,25 @@
+[package]
+name = "gcemu-dev"
+description = "Headless Nintendo GameCube developer runner and verification CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Developer-only boundary comparison against an owner's own local IPL dump
+# (`guides/firmware.md`). Off by default; never enabled on core crates or CI.
+firmware = ["dep:forge-firmware"]
+
+[dependencies]
+forge-firmware = { workspace = true, optional = true }
+gc-core.workspace = true
+gc-gx-vk.workspace = true
+gc-types.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "gc-bus"
+description = "Nintendo GameCube unified single-clock bus, MEM1/ARAM, PI/MI/VI/SI/EXI/AI, GC controllers, and Memory Cards."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gc-dsp.workspace = true
+gc-dvd.workspace = true
+gc-gx.workspace = true
+gc-ipl.workspace = true
+gc-types.workspace = true
