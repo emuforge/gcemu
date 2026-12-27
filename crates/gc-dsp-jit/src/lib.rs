@@ -38,15 +38,18 @@ pub struct DspJitStats {
 
 #[cfg(target_arch = "x86_64")]
 mod native {
+    use std::collections::HashMap;
+
     use forge_jit_memory::CodeMemory;
     use gc_dsp::lle::DspLle;
     use gc_types::DmaMemory;
 
     use crate::DspJitStats;
     use crate::context::{
-        EXIT_COMPILE, EXIT_DONE, EXIT_FALLBACK, EXIT_SHORT_SLICE, EXIT_WAIT_CHECK, JitContext,
+        EXIT_COMPILE, EXIT_DONE, EXIT_EVENT, EXIT_FALLBACK, EXIT_SHORT_SLICE, EXIT_WAIT_CHECK,
+        JitContext,
     };
-    use crate::emit::{Trampolines, analyze_loop_ends, compile_block, emit_trampolines};
+    use crate::emit::{PatchSite, Trampolines, analyze_loop_ends, compile_block, emit_trampolines};
 
     /// Default executable code cache size (2 MiB, matching Dolphin `COMPILED_CODE_SIZE`).
     const CODE_MEM_BYTES: usize = 2 * 1024 * 1024;
@@ -55,13 +58,59 @@ mod native {
 
     type EnterFn = unsafe extern "C" fn(*mut JitContext);
 
+    /// Stack-scoped host handle passed via `JitContext::host_ptr` during a native run
+    /// for direct C-ABI IFX callbacks (`jit_read_ifx` / `jit_write_ifx`).
+    struct JitHost<'a> {
+        dsp: &'a mut DspLle,
+        dma: &'a mut dyn DmaMemory,
+    }
+
+    extern "C" fn jit_read_ifx(ctx: *mut JitContext, addr: u16) -> u32 {
+        // SAFETY: `ctx` points to the live stack-scoped `JitContext` for the entire duration
+        // of `enter_dispatcher` and is exclusively accessed by this thread.
+        let ctx = unsafe { &mut *ctx };
+        // SAFETY: `ctx.host_ptr` points to the live stack-scoped `JitHost` for the entire
+        // duration of `enter_dispatcher`, and no Rust reference to `dsp.dram`/`dsp.coef` is held.
+        let host = unsafe { &mut *ctx.host_ptr.cast::<JitHost<'_>>() };
+        let old_exc = host.dsp.exceptions;
+        let val = host.dsp.read_ifx_hot(addr, host.dma);
+        let new_exc = host.dsp.exceptions;
+        if new_exc != old_exc {
+            ctx.exceptions = new_exc;
+            ctx.ifx_event = 1;
+        }
+        u32::from(val)
+    }
+
+    extern "C" fn jit_write_ifx(ctx: *mut JitContext, addr: u16, val: u16) {
+        // SAFETY: `ctx` points to the live stack-scoped `JitContext` for the entire duration
+        // of `enter_dispatcher` and is exclusively accessed by this thread.
+        let ctx = unsafe { &mut *ctx };
+        // SAFETY: `ctx.host_ptr` points to the live stack-scoped `JitHost` for the entire
+        // duration of `enter_dispatcher`, and no Rust reference to `dsp.dram`/`dsp.coef` is held.
+        let host = unsafe { &mut *ctx.host_ptr.cast::<JitHost<'_>>() };
+        let old_exc = host.dsp.exceptions;
+        let old_gen = host.dsp.iram_gen();
+        host.dsp.write_ifx(addr, val, host.dma);
+        let new_exc = host.dsp.exceptions;
+        if new_exc != old_exc {
+            ctx.exceptions = new_exc;
+            ctx.ifx_event = 1;
+        }
+        if host.dsp.iram_gen() != old_gen {
+            ctx.ifx_event = 1;
+        }
+    }
+
     /// Active `x86_64` native Macronix DSP JIT engine.
     pub struct NativeDspJit {
         code_mem: CodeMemory,
         tramp: Trampolines,
+        code_base: *const u8,
         enter_ptr: *const u8,
         compile_stub_ptr: *const u8,
         blocks: Box<[*const u8; BLOCK_SLOTS]>,
+        pending_links: HashMap<usize, Vec<usize>>,
         iram_loop_ends: Box<[bool; 4096]>,
         irom_loop_ends: Box<[bool; 4096]>,
         irom_analyzed: bool,
@@ -96,21 +145,23 @@ mod native {
         pub fn try_new() -> Option<Self> {
             let mut code_mem = CodeMemory::new(CODE_MEM_BYTES).ok()?;
             let tramp = emit_trampolines(&mut code_mem);
-            let base = code_mem.next().wrapping_sub(code_mem.used());
-            let enter_ptr = base.wrapping_add(tramp.enter_dispatcher);
-            let compile_stub_ptr = base.wrapping_add(tramp.compile_exit_stub);
+            let code_base = code_mem.next().wrapping_sub(code_mem.used());
+            let enter_ptr = code_base.wrapping_add(tramp.enter_dispatcher);
+            let compile_stub_ptr = code_base.wrapping_add(tramp.compile_exit_stub);
             let blocks = Box::new([compile_stub_ptr; BLOCK_SLOTS]);
             Some(Self {
                 code_mem,
                 tramp,
+                code_base,
                 enter_ptr,
                 compile_stub_ptr,
                 blocks,
+                pending_links: HashMap::new(),
                 iram_loop_ends: Box::new([false; 4096]),
                 irom_loop_ends: Box::new([false; 4096]),
                 irom_analyzed: false,
                 last_iram_gen: u32::MAX,
-                ctx: JitContext::new(),
+                ctx: JitContext::new(jit_read_ifx, jit_write_ifx),
                 stats: DspJitStats::default(),
             })
         }
@@ -118,16 +169,18 @@ mod native {
         pub fn clear(&mut self) {
             self.code_mem.reset();
             self.tramp = emit_trampolines(&mut self.code_mem);
-            let base = self.code_mem.next().wrapping_sub(self.code_mem.used());
-            self.enter_ptr = base.wrapping_add(self.tramp.enter_dispatcher);
-            self.compile_stub_ptr = base.wrapping_add(self.tramp.compile_exit_stub);
+            self.code_base = self.code_mem.next().wrapping_sub(self.code_mem.used());
+            self.enter_ptr = self.code_base.wrapping_add(self.tramp.enter_dispatcher);
+            self.compile_stub_ptr = self.code_base.wrapping_add(self.tramp.compile_exit_stub);
             self.blocks.fill(self.compile_stub_ptr);
+            self.pending_links.clear();
             self.last_iram_gen = u32::MAX;
             self.stats.cache_resets = self.stats.cache_resets.wrapping_add(1);
         }
 
         pub fn invalidate_iram(&mut self) {
             self.blocks[..4096].fill(self.compile_stub_ptr);
+            self.pending_links.retain(|&slot, _| slot >= 4096);
             self.last_iram_gen = u32::MAX;
             if self.code_mem.used() > self.code_mem.capacity() - 128 * 1024 {
                 self.clear();
@@ -145,6 +198,7 @@ mod native {
                     self.clear();
                 } else {
                     self.blocks[..4096].fill(self.compile_stub_ptr);
+                    self.pending_links.retain(|&slot, _| slot >= 4096);
                 }
                 analyze_loop_ends(dsp, 0x0000, &mut self.iram_loop_ends);
                 self.last_iram_gen = iram_gen;
@@ -191,6 +245,16 @@ mod native {
                     }
                 }
 
+                // Small slices (`<= 4` cycles) finish faster directly than paying context sync.
+                if cycles <= 4 {
+                    while cycles > 0 && !dsp.is_halted() {
+                        dsp.step(dma);
+                        cycles -= 1;
+                    }
+                    self.ensure_analyzed(dsp);
+                    break;
+                }
+
                 // If an exception is enabled right now, let `dsp.step` vector it bit-exact.
                 if dsp.has_enabled_exception() {
                     dsp.step(dma);
@@ -201,46 +265,96 @@ mod native {
                 }
 
                 // Sync state into flat C context and run native dispatcher!
-                self.ctx.sync_from_lle(dsp, cycles, self.blocks.as_ptr());
+                let blocks_ptr = self.blocks.as_ptr();
+                let mut host = JitHost { dsp, dma };
+                let host_ptr = (&raw mut host).cast::<()>();
+                self.ctx.sync_from_lle(host.dsp, cycles, blocks_ptr, host_ptr);
 
                 // SAFETY: `self.enter_ptr` points to our permanent `enter_dispatcher`
                 // trampoline inside `self.code_mem`, built for this host ABI (`extern "C"`),
-                // and `self.ctx` outlives the call with valid `dram_ptr`, `coef_ptr`, and
-                // `blocks_ptr` pointers.
+                // and `self.ctx` + `host` outlive the call with valid `dram_ptr`, `coef_ptr`,
+                // `blocks_ptr`, `reg_stacks_ptr`, and `host_ptr` pointers.
                 unsafe {
                     let entry: EnterFn = std::mem::transmute(self.enter_ptr);
                     entry(&mut self.ctx);
                 }
 
-                self.ctx.sync_to_lle(dsp, cycles);
+                self.ctx.sync_to_lle(host.dsp, cycles);
+                let dsp = host.dsp;
+                let dma = host.dma;
                 cycles = self.ctx.cycles_left.max(0) as u64;
 
                 match self.ctx.exit_reason {
                     EXIT_DONE => break,
+                    EXIT_EVENT => {
+                        self.ensure_analyzed(dsp);
+                    }
                     EXIT_COMPILE => {
                         let pc = dsp.pc;
                         if let Some(slot) = pc_to_slot(pc) {
+                            let mut new_patches: Vec<PatchSite> = Vec::new();
                             let loop_ends = if pc < 0x1000 {
                                 &self.iram_loop_ends
                             } else {
                                 &self.irom_loop_ends
                             };
-                            let ptr = if let Some(p) =
-                                compile_block(dsp, pc, loop_ends, &self.tramp, &mut self.code_mem)
-                            {
+                            let ptr = if let Some(p) = compile_block(
+                                dsp,
+                                pc,
+                                loop_ends,
+                                &self.tramp,
+                                &self.blocks,
+                                self.code_base,
+                                self.compile_stub_ptr,
+                                &mut self.code_mem,
+                                &mut new_patches,
+                            ) {
                                 p
                             } else {
                                 self.clear();
                                 self.ensure_analyzed(dsp);
+                                new_patches.clear();
                                 let loop_ends = if pc < 0x1000 {
                                     &self.iram_loop_ends
                                 } else {
                                     &self.irom_loop_ends
                                 };
-                                compile_block(dsp, pc, loop_ends, &self.tramp, &mut self.code_mem)
-                                    .expect("block must fit after fresh CodeMemory reset")
+                                compile_block(
+                                    dsp,
+                                    pc,
+                                    loop_ends,
+                                    &self.tramp,
+                                    &self.blocks,
+                                    self.code_base,
+                                    self.compile_stub_ptr,
+                                    &mut self.code_mem,
+                                    &mut new_patches,
+                                )
+                                .expect("block must fit after fresh CodeMemory reset")
                             };
                             self.blocks[slot] = ptr;
+                            for patch in new_patches {
+                                self.pending_links
+                                    .entry(patch.target_slot)
+                                    .or_default()
+                                    .push(patch.disp_buf_off);
+                            }
+                            if let Some(sites) = self.pending_links.remove(&slot) {
+                                let target_off = (ptr as usize) - (self.code_base as usize);
+                                for disp_buf_off in sites {
+                                    let rel = (target_off as isize) - ((disp_buf_off + 4) as isize);
+                                    let disp = i32::try_from(rel)
+                                        .expect("DSP JIT CodeMemory fits in rel32");
+                                    let at = self.code_base.wrapping_add(disp_buf_off);
+                                    // SAFETY: `NativeDspJit` holds exclusive `&mut self` (no code
+                                    // in `self.code_mem` is executing), `at` points to the 4-byte
+                                    // `rel32` displacement of an emitted `jmp rel32` inside
+                                    // `self.code_mem`, and `ptr` is a valid compiled block entry.
+                                    unsafe {
+                                        self.code_mem.patch(at, &disp.to_le_bytes());
+                                    }
+                                }
+                            }
                             self.stats.compiled_blocks += 1;
                         } else {
                             dsp.step(dma);
@@ -260,7 +374,15 @@ mod native {
                             self.ensure_analyzed(dsp);
                         }
                     }
-                    EXIT_SHORT_SLICE | EXIT_FALLBACK => {
+                    EXIT_SHORT_SLICE => {
+                        // Finish the remaining short tail (`< block_len <= 64`) in one shot
+                        // without bouncing back and forth across the JIT trampoline!
+                        dsp.run_cycles(cycles, dma);
+                        self.stats.fallback_steps += cycles;
+                        self.ensure_analyzed(dsp);
+                        break;
+                    }
+                    EXIT_FALLBACK => {
                         dsp.step(dma);
                         cycles = cycles.saturating_sub(1);
                         self.stats.fallback_steps += 1;

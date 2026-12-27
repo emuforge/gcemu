@@ -527,10 +527,22 @@ impl DspLle {
     /// `Some(remaining_cycles)`. Returns `None` if `self.pc` is not a wait-loop entry.
     #[inline]
     pub fn try_verify_idle_at_pc(&mut self, cycles: u64, dma: &mut dyn DmaMemory) -> Option<u64> {
-        if self.verified_idle.is_some() || self.has_enabled_exception() || cycles < 2 {
+        if self.has_enabled_exception() || cycles < 2 {
             return None;
         }
         let pc = self.pc;
+        if let Some((loop_pc, loop_len)) = self.verified_idle {
+            if loop_pc == pc {
+                let len = u64::from(loop_len);
+                if cycles >= len {
+                    let skip = (cycles / len) * len;
+                    self.step_counter = self.step_counter.wrapping_add(skip);
+                    return Some(cycles - skip);
+                }
+                return Some(cycles);
+            }
+            self.verified_idle = None;
+        }
         let inst = ops::fetch_decoded(self, pc);
         let max_len = inst.wait_meta & 0x1f;
         if max_len == 0 {

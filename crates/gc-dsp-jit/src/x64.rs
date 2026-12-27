@@ -852,4 +852,11 @@ impl Asm {
         self.emit_i32(0);
         self.abs_fixups.push((pos, target_buf_offset));
     }
+
+    /// Emits `call qword ptr [base + disp]` (indirect C-ABI helper call).
+    pub fn call_m64(&mut self, base: Reg, disp: i32) {
+        self.rex(false, 0, 0, base.hi());
+        self.emit(0xFF);
+        self.modrm_mem(2, base, disp);
+    }
 }

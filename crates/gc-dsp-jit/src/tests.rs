@@ -648,3 +648,119 @@ fn mixed_branchy_and_fir_workload_bit_exact_and_bench() {
         );
     }
 }
+
+#[test]
+fn round3_inline_ifx_chaining_sr_st_si_and_dram_ar3_burst_match_interpreter() {
+    let mut mem = TestMem::new();
+    for (i, b) in mem.aram.iter_mut().enumerate().take(512) {
+        *b = ((i.wrapping_mul(37)) ^ (i >> 2) ^ 0x5a) as u8;
+    }
+
+    // 1. Inline `SI` (DRAM + IFX), `$ST1` push/pop, `$SR` read/write (clearing `SR_100`),
+    //    inline `IFX_ACDRAW` (fmt 0, 1, 2) + `IFX_ACDSAMP` ADPCM + direct `JMP`/`Jcc`/`CALL` chaining.
+    let mut lle = setup_base_lle();
+    lle.pc = 0x0100;
+    lle.sr = SR_40_MODE_BIT | SR_INT_ENABLE;
+    lle.wr = [0xffff; 4];
+    lle.accelerator.start_address = 0x0000_0000;
+    lle.accelerator.end_address = 0x0000_0040;
+    lle.accelerator.current_address = 0x0000_0002;
+    lle.accelerator.pred_scale = 0x13;
+    lle.accelerator.yn1 = 0x0123;
+    lle.accelerator.yn2 = -0x0045;
+    for i in 0..16 {
+        lle.ifx_regs[0xa0 + i] = ((i as u16).wrapping_mul(0x0111)) ^ 0x0240;
+    }
+    let prog: &[u16] = &[
+        0x1620, 0x1357, // 0100: SI @0x0020, #0x1357 (DRAM)
+        0x16d1, 0x0001, // 0102: SI @0xFFD1 (IFX_FORMAT), #0x0001 (8-bit raw)
+        0x0080, 0xffd3, // 0104: LRI $AR0, #0xFFD3 (IFX_ACDRAW)
+        0x0084, 0x0000, // 0106: LRI $IX0, #0x0000
+        0x199e, // 0108: LRRN $ACM0, @$AR0 (8-bit IFX_ACDRAW inline)
+        0x16d1, 0x0002, // 0109: SI @0xFFD1, #0x0002 (16-bit big-endian raw)
+        0x199f, // 010b: LRRN $ACM1, @$AR0 (16-bit IFX_ACDRAW inline)
+        0x16d1, 0x0000, // 010c: SI @0xFFD1, #0x0000 (4-bit ADPCM)
+        0x0080, 0xffdd, // 010e: LRI $AR0, #0xFFDD (IFX_ACDSAMP)
+        0x199e, // 0110: LRRN $ACM0, @$AR0 (inline ADPCM sample 1)
+        0x199f, // 0111: LRRN $ACM1, @$AR0 (inline ADPCM sample 2)
+        0x008d, 0xabcd, // 0112: LRI $ST1, #0xABCD (push data stack)
+        0x008d, 0x4321, // 0114: LRI $ST1, #0x4321 (push data stack)
+        0x1c2d, // 0116: MRR $AR1, $ST1 (pop 0x4321)
+        0x1c4d, // 0117: MRR $AR2, $ST1 (pop 0xABCD)
+        0x1c73, // 0118: MRR $AR3, $SR (read SR)
+        0x0093, 0x5900, // 0119: LRI $SR, #0x5900 (SR_100 bit 8 must be masked out!)
+        0x02bf, 0x0130, // 011b: CALL 0x0130 (direct-chained CALL)
+        0x8200, // 011d: CMP
+        0x0290, 0x0122, // 011e: JGE 0x0122 (direct-chained Jcc)
+        0x0085, 0x1111, // 0120: LRI $IX1, #0x1111
+        0x029f, 0x0126, // 0122: JMP 0x0126 (direct-chained JMP)
+        0x0000, // 0124: NOP
+        0x0000, // 0125: NOP
+        0x0021, // 0126: HALT
+    ];
+    for (i, &w) in prog.iter().enumerate() {
+        lle.iram[0x0100 + i] = w;
+    }
+    let sub: &[u16] = &[
+        0x00c0, 0x0020, // 0130: LR $AR0, @0x0020 (reads 0x1357 written by SI)
+        0x02df, // 0132: RET
+    ];
+    for (i, &w) in sub.iter().enumerate() {
+        lle.iram[0x0130 + i] = w;
+    }
+    lle.invalidate_iram_cache();
+
+    let jit = run_lockstep(&mut lle, &[1, 2, 3, 5, 17, 100], &mut mem);
+    assert!(lle.is_halted());
+    assert_eq!(lle.ar[0], 0x1357);
+    assert_eq!(lle.ar[1], 0x4321);
+    assert_eq!(lle.ar[2], 0xabcd);
+    assert_eq!(lle.sr & 0x0100, 0, "SR_100 must remain cleared on native $SR write");
+    assert!(jit.stats().compiled_blocks >= 4);
+
+    // 2. DRAM AR3 burst loops across ALL 8 `(SR_40_MODE_BIT, SR_MUL_MODIFY, SR_MUL_UNSIGNED)` modes,
+    //    both disjoint 1K DRAM banks (`AR0=0x0100, AR3=0x0500` -> burst!) and same 1K DRAM bank
+    //    (`AR0=0x0100, AR3=0x0140` -> must preserve `is_same_mem_area` hardware quirk!).
+    for mode_bits in 0u16..8 {
+        let sr_mode = (mode_bits << 13) | 0x0800;
+        for &(ar0_init, ar3_init) in &[(0x0100u16, 0x0500u16), (0x0100, 0x0140)] {
+            let mut lle = setup_base_lle();
+            lle.pc = 0x0200;
+            lle.sr = sr_mode;
+            lle.wr = [0xffff; 4];
+            lle.ar = [ar0_init, 0x0900, 0x0200, ar3_init];
+            lle.ax_l = [0x8001, 0xfffe];
+            lle.ax_h = [0x0003, 0x7fff];
+            lle.ac = [0x0001_2345_6789, -0x0000_7654_3210];
+            for i in 0..0x1000usize {
+                lle.dram[i] = ((i as u16).wrapping_mul(0x2713)).wrapping_add(0x0105);
+            }
+            let loop_prog: &[u16] = &[
+                // Loop 1: Mulcac'Ldax + Movr'S + Addax (Zelda 0x0CB5 pattern with DRAM AR3)
+                0x1108, 0x0206, // 0200: BLOOPI #8, 0x0206
+                0xdcd3, // 0202: MULCAC'LDAX
+                0x6231, // 0203: MOVR'S
+                0xdcd3, // 0204: MULCAC'LDAX
+                0x6231, // 0205: MOVR'S
+                0x4900, // 0206: ADDAX
+                // Loop 2: Asrnrx'L + Mulxmv'S writing DRAM AR3 (Zelda 0x0CCC pattern)
+                0x0080, 0x0d00, // 0207: LRI $AR0, #0x0D00
+                0x0083, 0x0d20, // 0209: LRI $AR3, #0x0D20
+                0x1106, 0x020e, // 020b: BLOOPI #6, 0x020e
+                0x3ad3, // 020d: ASRNRX'L
+                0xb633, // 020e: MULXMV'S (writes AR3!)
+                0x0021, // 020f: HALT
+            ];
+            for (i, &w) in loop_prog.iter().enumerate() {
+                lle.iram[0x0200 + i] = w;
+            }
+            lle.invalidate_iram_cache();
+
+            run_lockstep(&mut lle, &[1, 3, 7, 19, 400], &mut mem);
+            assert!(
+                lle.is_halted(),
+                "DRAM AR3 burst test failed to halt for mode={mode_bits} ar0=0x{ar0_init:04X} ar3=0x{ar3_init:04X}"
+            );
+        }
+    }
+}

@@ -203,8 +203,115 @@ impl DspLle {
         false
     }
 
+    /// Fast path for hot IFX reads (`IFX_ACDRAW` `0xFFD3` raw ARAM streaming and
+    /// `IFX_ACDSAMP` `0xFFDD` 4-bit ADPCM streaming) that avoids `#[inline(never)]`
+    /// dispatch overhead and avoids copying all 16 predictor coefficients per sample.
+    #[inline]
+    pub fn read_ifx_hot(&mut self, addr: u16, dma: &dyn DmaMemory) -> u16 {
+        let reg = usize::from(addr & 0xff);
+        if reg == IFX_ACDRAW {
+            let acc = &mut self.accelerator;
+            let fmt = acc.sample_format & 0x3;
+            let val = match fmt {
+                0 => {
+                    let mut b = [0u8; 1];
+                    dma.read_aram((acc.current_address >> 1) & 0x00ff_ffff, &mut b);
+                    if (acc.current_address & 1) != 0 {
+                        u16::from(b[0] & 0x0f)
+                    } else {
+                        u16::from(b[0] >> 4)
+                    }
+                }
+                1 => {
+                    let mut b = [0u8; 1];
+                    dma.read_aram(acc.current_address & 0x00ff_ffff, &mut b);
+                    u16::from(b[0])
+                }
+                2 => {
+                    let base = acc.current_address.wrapping_mul(2) & 0x00ff_ffff;
+                    if base < 0x00ff_ffff {
+                        let mut b = [0u8; 2];
+                        dma.read_aram(base, &mut b);
+                        u16::from_be_bytes(b)
+                    } else {
+                        let mut hi = [0u8; 1];
+                        let mut lo = [0u8; 1];
+                        dma.read_aram(base, &mut hi);
+                        dma.read_aram(0, &mut lo);
+                        u16::from_be_bytes([hi[0], lo[0]])
+                    }
+                }
+                _ => 0,
+            };
+            if fmt != 3 {
+                acc.current_address = acc.current_address.wrapping_add(1);
+            } else {
+                acc.current_address =
+                    (acc.current_address & !3) | (acc.current_address.wrapping_add(1) & 3);
+            }
+            let wrapped = acc.current_address.wrapping_sub(1) == acc.end_address;
+            if wrapped {
+                acc.current_address = acc.start_address;
+            }
+            acc.set_current_address(acc.current_address);
+            if wrapped {
+                self.set_exception(ExceptionType::AccelRawReadOverflow);
+            }
+            return val;
+        }
+        if reg == IFX_ACDSAMP
+            && !self.accelerator.reads_stopped
+            && (self.accelerator.sample_format & 0x0f) == 0
+        {
+            let acc = &mut self.accelerator;
+            let mut b = [0u8; 1];
+            dma.read_aram((acc.current_address >> 1) & 0x00ff_ffff, &mut b);
+            let raw_nibble = if (acc.current_address & 1) != 0 { b[0] & 0x0f } else { b[0] >> 4 };
+            let mut nibble = i32::from(raw_nibble);
+            if nibble >= 8 {
+                nibble -= 16;
+            }
+            let coef_idx = usize::from((acc.pred_scale >> 4) & 0x7);
+            let coef1 = i32::from(self.ifx_regs[IFX_COEF_A1_0 + coef_idx * 2] as i16);
+            let coef2 = i32::from(self.ifx_regs[IFX_COEF_A1_0 + coef_idx * 2 + 1] as i16);
+            let scale = 1i32 << (acc.pred_scale & 0x0f);
+            let pred = (0x400 + coef1 * i32::from(acc.yn1) + coef2 * i32::from(acc.yn2)) >> 11;
+            let sample = (scale * nibble + pred).clamp(-0x8000, 0x7fff) as i16;
+
+            acc.yn2 = acc.yn1;
+            acc.yn1 = sample;
+            acc.current_address = acc.current_address.wrapping_add(1);
+
+            let mut step_size: u32 = 2;
+            if (acc.end_address & 0x0f) == 0 && acc.current_address == acc.end_address {
+                acc.current_address = acc.start_address.wrapping_add(1);
+            } else if (acc.end_address & 0x0f) == 1
+                && acc.current_address == acc.end_address.wrapping_sub(1)
+            {
+                acc.current_address = acc.start_address;
+            } else if (acc.current_address & 15) == 0 {
+                dma.read_aram(((acc.current_address & !15) >> 1) & 0x00ff_ffff, &mut b);
+                acc.pred_scale = u16::from(b[0]);
+                acc.current_address = acc.current_address.wrapping_add(2);
+                step_size += 2;
+            }
+
+            let mut overflow = false;
+            if acc.current_address == acc.end_address.wrapping_add(step_size).wrapping_sub(1) {
+                acc.current_address = acc.start_address;
+                acc.reads_stopped = true;
+                overflow = true;
+            }
+            acc.set_current_address(acc.current_address);
+            if overflow {
+                self.set_exception(ExceptionType::AccelSampleReadOverflow);
+            }
+            return sample as u16;
+        }
+        self.read_ifx(addr, dma)
+    }
+
     /// Reads an internal IFX hardware register (`0xFF00..=0xFFFF`).
-    #[cold]
     #[inline(never)]
     pub fn read_ifx(&mut self, addr: u16, dma: &dyn DmaMemory) -> u16 {
         let reg = usize::from(addr & 0xff);
@@ -249,7 +356,6 @@ impl DspLle {
     }
 
     /// Writes an internal IFX hardware register (`0xFF00..=0xFFFF`).
-    #[cold]
     #[inline(never)]
     pub fn write_ifx(&mut self, addr: u16, value: u16, dma: &mut dyn DmaMemory) {
         let reg = usize::from(addr & 0xff);
