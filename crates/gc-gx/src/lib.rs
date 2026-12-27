@@ -1186,4 +1186,160 @@ mod tests {
             assert!(!gx.gx_state().pe.bbox_active);
         }
     }
+
+    #[test]
+    fn compiled_vat_decode_vertices_into_and_savestate_reload() {
+        let mut gx = SoftwareGx::default();
+        let mut mem1 = vec![0u8; 0x2000];
+
+        // Put indexed positions (S16 XYZ frac=4) at 0x0400, stride 6
+        let pos_base = 0x0400usize;
+        let pts: [[i16; 3]; 2] = [[16, -32, 48], [64, 80, -16]];
+        for (idx, p) in pts.iter().enumerate() {
+            let off = pos_base + idx * 6;
+            for (c, &val) in p.iter().enumerate() {
+                mem1[off + c * 2..off + c * 2 + 2].copy_from_slice(&val.to_be_bytes());
+            }
+        }
+        // Put indexed tex0 (U16 ST frac=8) at 0x0800, stride 4
+        let tex_base = 0x0800usize;
+        let uvs: [[u16; 2]; 2] = [[256, 512], [128, 384]];
+        for (idx, uv) in uvs.iter().enumerate() {
+            let off = tex_base + idx * 4;
+            mem1[off..off + 2].copy_from_slice(&uv[0].to_be_bytes());
+            mem1[off + 2..off + 4].copy_from_slice(&uv[1].to_be_bytes());
+        }
+
+        let cp = &mut gx.gx_state_mut().cp;
+        cp.load_cp_reg(0xA0, pos_base as u32);
+        cp.load_cp_reg(0xB0, 6);
+        cp.load_cp_reg(0xA4, tex_base as u32);
+        cp.load_cp_reg(0xB4, 4);
+        // PosMatIdx (bit 0) + Pos Index16 (3 << 9) + Color0 Direct (1 << 13)
+        cp.load_cp_reg(0x50, 1 | (3 << 9) | (1 << 13));
+        // Tex0 Index8 (2 << 0) + Tex2 Direct (1 << 4)
+        cp.load_cp_reg(0x60, 2 | (1 << 4));
+        // VAT 2: Pos XYZ S16 frac=4, Color0 RGBA8888, Tex0 ST U16 frac=8
+        cp.load_cp_reg(
+            0x72,
+            1 | (3 << 1) | (4 << 4) | (5 << 14) | (1 << 21) | (2 << 22) | (8 << 25),
+        );
+        // Tex2 ST Float
+        cp.load_cp_reg(0x82, (1 << 9) | (4 << 10));
+
+        // Expected vertex size: 1 (PosMatIdx) + 2 (Pos idx16) + 4 (RGBA8) + 1 (Tex0 idx8) + 8 (Tex2 F32 ST) = 16
+        assert_eq!(gx.gx_state().cp.vertex_size(2), 16);
+
+        let mut stream = Vec::new();
+        for i in 0u16..2 {
+            stream.push((i as u8 + 1) * 3); // PosMatIdx
+            stream.extend_from_slice(&i.to_be_bytes()); // Pos idx16
+            stream.extend_from_slice(&[10 + i as u8, 20, 30, 255]); // Color0
+            stream.push(i as u8); // Tex0 idx8
+            stream.extend_from_slice(&(0.25f32 + i as f32).to_be_bytes());
+            stream.extend_from_slice(&(0.75f32 + i as f32).to_be_bytes());
+        }
+
+        let mut batch = Vec::new();
+        gx.gx_state().cp.decode_vertices_into(&stream, 2, 2, &mem1, &mut batch);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0], gx.gx_state().cp.decode_vertex(&stream[0..16], 2, &mem1));
+        assert_eq!(batch[1], gx.gx_state().cp.decode_vertex(&stream[16..32], 2, &mem1));
+        assert_eq!(batch[0].pos_mtx, 3);
+        assert_eq!(batch[0].position, [1.0, -2.0, 3.0]);
+        assert_eq!(batch[1].position, [4.0, 5.0, -1.0]);
+        assert_eq!(batch[0].tex_coords[0], [1.0, 2.0]);
+        assert_eq!(batch[1].tex_coords[2], [1.25, 1.75]);
+
+        // Savestate roundtrip must rebuild compiled_vats cleanly on load.
+        let mut save_io = StateIo::save();
+        gx.state(&mut save_io);
+        let mut restored = SoftwareGx::default();
+        let mut load_io = StateIo::load(save_io.into_bytes());
+        restored.state(&mut load_io);
+        assert!(load_io.failed().is_none());
+        assert_eq!(restored.gx_state().cp.vertex_size(2), 16);
+
+        let mut restored_batch = Vec::new();
+        restored.gx_state().cp.decode_vertices_into(&stream, 2, 2, &mem1, &mut restored_batch);
+        assert_eq!(restored_batch, batch);
+    }
+
+    #[test]
+    fn xf_compiled_cache_lighting_emboss_and_savestate_reload() {
+        let mut gx = SoftwareGx::default();
+        let xf = &mut gx.gx_state_mut().xf;
+        xf.write_reg(xf::addr::NUM_CHAN, 1);
+        xf.write_reg(xf::addr::MAT_COLOR_0, 0x8040_20FF);
+        xf.write_reg(xf::addr::AMB_COLOR_0, 0x0000_00FF);
+        // Enable lighting with light 0, diffuse=Clamp(2), attn=Dir(2)
+        xf.write_reg(xf::addr::COLOR_CHAN_0, (1 << 1) | (1 << 2) | (2 << 7) | (2 << 9));
+        xf.write_reg(xf::addr::ALPHA_CHAN_0, 0);
+        // Light 0 at (0, 0, 10) with white color
+        xf.write_reg(xf::addr::LIGHTS + 3, 0xFFFF_FFFF);
+        xf.write_reg(xf::addr::LIGHTS + 10, 0.0f32.to_bits());
+        xf.write_reg(xf::addr::LIGHTS + 11, 0.0f32.to_bits());
+        xf.write_reg(xf::addr::LIGHTS + 12, 10.0f32.to_bits());
+        // Texgen 0: regular ST from Tex0; Texgen 1: Emboss from Tex0 with light 0
+        xf.write_reg(xf::addr::NUM_TEX_GENS, 2);
+        xf.write_reg(0x1040, 5 << 7);
+        xf.write_reg(0x1041, 1 << 4); // texgen_type = 1 (Emboss), src = 0, light = 0
+
+        let mut v = InputVertex::default();
+        v.normal[0] = [0.0, 0.0, 1.0];
+        v.normal[1] = [0.0, 0.0, 1.0];
+        v.normal[2] = [0.0, 1.0, 0.0];
+        v.tex_coords[0] = [0.25, 0.5];
+
+        let before = gx.gx_state().xf.transform_vertex(&v, &gx.gx_state().bp);
+        assert_eq!(before.color[0][0] as u8, 0x80);
+        assert!((before.tex_coords[1][0] - (before.tex_coords[0][0] + 1.0)).abs() < 1e-4);
+
+        // Save and restore; derived XF cache must be rebuilt identically.
+        let mut save_io = StateIo::save();
+        gx.state(&mut save_io);
+        let mut restored = SoftwareGx::default();
+        let mut load_io = StateIo::load(save_io.into_bytes());
+        restored.state(&mut load_io);
+        assert!(load_io.failed().is_none());
+
+        let after = restored.gx_state().xf.transform_vertex(&v, &restored.gx_state().bp);
+        assert_eq!(after.color, before.color);
+        assert_eq!(after.tex_coords, before.tex_coords);
+    }
+
+    #[test]
+    fn efb_copy_clear_respects_sink_needs_cpu_efb_clear() {
+        let mut frontend = GxFrontend::default();
+        let mut mem1 = vec![0u8; 0x20_0000];
+
+        // Paint pixel (2, 2) bright green in CPU EFB, set clear color to red.
+        frontend.state.pe.write_color_rgba(
+            2,
+            2,
+            [0, 255, 0, 255],
+            PixelFormat::Rgb8Z24,
+            true,
+            true,
+        );
+        let mut fifo = Vec::new();
+        push_bp(&mut fifo, bp::reg::CLEAR_AR, 0x00FF_00FF); // A=255, R=255
+        push_bp(&mut fifo, bp::reg::CLEAR_GB, 0x0000_0000); // G=0, B=0
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, (7 << 10) | 7);
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0010_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, 1);
+        // Trigger EFB-to-XFB copy with clear=1 (bit 11) and to_xfb=1 (bit 14).
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 11) | (1 << 14));
+
+        // External GPU-style sink (default needs_cpu_efb_clear() == false) skips CPU EFB clear.
+        let mut noop = NoopSink;
+        frontend.submit_fifo_to(&fifo, &mut mem1, &mut noop);
+        assert_eq!(frontend.state.pe.get_color_rgba(2, 2, PixelFormat::Rgb8Z24), [0, 255, 0, 255]);
+
+        // SoftwareRenderer (needs_cpu_efb_clear() == true) clears CPU EFB to red.
+        let mut sw = SoftwareRenderer::default();
+        frontend.submit_fifo_to(&fifo, &mut mem1, &mut sw);
+        assert_eq!(frontend.state.pe.get_color_rgba(2, 2, PixelFormat::Rgb8Z24), [255, 0, 0, 255]);
+    }
 }

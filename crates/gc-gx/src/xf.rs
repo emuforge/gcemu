@@ -6,7 +6,7 @@
 //! clipper reference, which incorporates BSD-3-Clause work by Markus Trenkwalder
 //! (Copyright 2007-2008 Markus Trenkwalder; see `ATTRIBUTION.md`).
 
-use forge_state::state_struct;
+use forge_state::{StateIo, Stateful, state_struct};
 
 use crate::bp::BpState;
 use crate::cp::InputVertex;
@@ -144,8 +144,103 @@ impl Default for Projection {
 
 state_struct!(Projection { raw, ortho });
 
+/// Pre-decoded per-channel XF lighting control register (`COLOR_CHAN` / `ALPHA_CHAN`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompiledLightChan {
+    mat_src_vtx: bool,
+    enable_lit: bool,
+    light_mask: u8,
+    amb_src_vtx: bool,
+    diffuse_fn: u8,
+    attn_fn: u8,
+}
+
+impl CompiledLightChan {
+    #[inline]
+    const fn from_reg(reg: u32) -> Self {
+        Self {
+            mat_src_vtx: (reg & 1) != 0,
+            enable_lit: ((reg >> 1) & 1) != 0,
+            light_mask: (((reg >> 2) & 0x0F) | (((reg >> 11) & 0x0F) << 4)) as u8,
+            amb_src_vtx: ((reg >> 6) & 1) != 0,
+            diffuse_fn: ((reg >> 7) & 3) as u8,
+            attn_fn: ((reg >> 9) & 3) as u8,
+        }
+    }
+
+    #[inline]
+    const fn uses_lights(self) -> bool {
+        self.enable_lit && self.light_mask != 0
+    }
+}
+
+/// Pre-decoded per-texgen XF descriptor (`TEXMTXINFO` + `POSTMTXINFO`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CompiledTexGen {
+    proj_stq: bool,
+    input_abc1: bool,
+    texgen_type: u8,
+    source_row: u8,
+    emboss_src: u8,
+    emboss_light: u8,
+    post_mtx_base: u16,
+    post_norm: bool,
+    post_skip: bool,
+}
+
+impl CompiledTexGen {
+    #[inline]
+    fn from_regs(info: u32, post: u32) -> Self {
+        let p_idx = (post & 0x3F) as usize;
+        let post_mtx_base = (p_idx * 4).min(256 - 12) as u16;
+        Self {
+            proj_stq: ((info >> 1) & 1) != 0,
+            input_abc1: ((info >> 2) & 1) != 0,
+            texgen_type: ((info >> 4) & 7) as u8,
+            source_row: ((info >> 7) & 0x1F) as u8,
+            emboss_src: ((info >> 12) & 7) as u8,
+            emboss_light: ((info >> 15) & 7) as u8,
+            post_mtx_base,
+            post_norm: ((post >> 8) & 1) != 0,
+            post_skip: false,
+        }
+    }
+}
+
+#[inline]
+fn is_identity_3x4(m: &[f32]) -> bool {
+    m[0] == 1.0
+        && m[1] == 0.0
+        && m[2] == 0.0
+        && m[3] == 0.0
+        && m[4] == 0.0
+        && m[5] == 1.0
+        && m[6] == 0.0
+        && m[7] == 0.0
+        && m[8] == 0.0
+        && m[9] == 0.0
+        && m[10] == 1.0
+        && m[11] == 0.0
+}
+
+/// Derived XF fast-path cache rebuilt on register writes and savestate loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct XfCompiledCache {
+    num_chans: u8,
+    num_tex_gens: u8,
+    need_norm0: bool,
+    need_ntb: bool,
+    any_lit: bool,
+    fast_texgens: bool,
+    color_chans: [CompiledLightChan; 2],
+    alpha_chans: [CompiledLightChan; 2],
+    tex_gens: [CompiledTexGen; 8],
+    amb_rgba: [[u8; 4]; 2],
+    mat_rgba: [[u8; 4]; 2],
+}
+
 /// Complete Flipper Transform Unit (XF) register state.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct XfState {
     /// Position / texture matrix RAM (`0x0000..0x0100`, 64 rows x 4 floats).
     pub pos_matrices: [f32; 256],
@@ -185,6 +280,33 @@ pub struct XfState {
     pub tex_mtx_info: [u32; 8],
     /// Dual-texgen post-matrix configuration registers (`0x1050..=0x1057`).
     pub post_mtx_info: [u32; 8],
+
+    /// Derived pre-decoded lighting and texgen fast-path cache (not serialized).
+    cache: XfCompiledCache,
+}
+
+impl PartialEq for XfState {
+    fn eq(&self, other: &Self) -> bool {
+        self.pos_matrices == other.pos_matrices
+            && self.normal_matrices == other.normal_matrices
+            && self.post_matrices == other.post_matrices
+            && self.lights == other.lights
+            && self.clip_disable == other.clip_disable
+            && self.invtxspec == other.invtxspec
+            && self.num_chan == other.num_chan
+            && self.amb_color == other.amb_color
+            && self.mat_color == other.mat_color
+            && self.color_chan == other.color_chan
+            && self.alpha_chan == other.alpha_chan
+            && self.dual_tex_enabled == other.dual_tex_enabled
+            && self.matrix_index_a == other.matrix_index_a
+            && self.matrix_index_b == other.matrix_index_b
+            && self.viewport == other.viewport
+            && self.projection == other.projection
+            && self.num_tex_gen == other.num_tex_gen
+            && self.tex_mtx_info == other.tex_mtx_info
+            && self.post_mtx_info == other.post_mtx_info
+    }
 }
 
 impl Default for XfState {
@@ -209,6 +331,7 @@ impl Default for XfState {
             num_tex_gen: 0,
             tex_mtx_info: [0; 8],
             post_mtx_info: [0; 8],
+            cache: XfCompiledCache::default(),
         };
         // Initialize slot 0 matrices to identity so direct-clip-space draws work cleanly.
         s.pos_matrices[0] = 1.0;
@@ -220,31 +343,37 @@ impl Default for XfState {
         s.post_matrices[0] = 1.0;
         s.post_matrices[5] = 1.0;
         s.post_matrices[10] = 1.0;
+        s.rebuild_cache();
         s
     }
 }
 
-state_struct!(XfState {
-    pos_matrices,
-    normal_matrices,
-    post_matrices,
-    lights,
-    clip_disable,
-    invtxspec,
-    num_chan,
-    amb_color,
-    mat_color,
-    color_chan,
-    alpha_chan,
-    dual_tex_enabled,
-    matrix_index_a,
-    matrix_index_b,
-    viewport,
-    projection,
-    num_tex_gen,
-    tex_mtx_info,
-    post_mtx_info,
-});
+impl Stateful for XfState {
+    fn state(&mut self, io: &mut StateIo) {
+        self.pos_matrices.state(io);
+        self.normal_matrices.state(io);
+        self.post_matrices.state(io);
+        self.lights.state(io);
+        self.clip_disable.state(io);
+        self.invtxspec.state(io);
+        self.num_chan.state(io);
+        self.amb_color.state(io);
+        self.mat_color.state(io);
+        self.color_chan.state(io);
+        self.alpha_chan.state(io);
+        self.dual_tex_enabled.state(io);
+        self.matrix_index_a.state(io);
+        self.matrix_index_b.state(io);
+        self.viewport.state(io);
+        self.projection.state(io);
+        self.num_tex_gen.state(io);
+        self.tex_mtx_info.state(io);
+        self.post_mtx_info.state(io);
+        if io.loading() {
+            self.rebuild_cache();
+        }
+    }
+}
 
 /// Transformed vertex produced by the XF unit and consumed by clipping & rasterization.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -301,6 +430,65 @@ impl XfState {
         *self = Self::default();
     }
 
+    /// Rebuilds the derived lighting/texgen fast-path cache from raw XF registers.
+    pub fn rebuild_cache(&mut self) {
+        self.cache.num_chans = (self.num_chan as usize).min(2) as u8;
+        self.cache.num_tex_gens = (self.num_tex_gen as usize).min(8) as u8;
+        for ch in 0..2 {
+            self.cache.color_chans[ch] = CompiledLightChan::from_reg(self.color_chan[ch]);
+            self.cache.alpha_chans[ch] = CompiledLightChan::from_reg(self.alpha_chan[ch]);
+            self.cache.amb_rgba[ch] = self.amb_color[ch].to_be_bytes();
+            self.cache.mat_rgba[ch] = self.mat_color[ch].to_be_bytes();
+        }
+        for i in 0..8 {
+            self.cache.tex_gens[i] =
+                CompiledTexGen::from_regs(self.tex_mtx_info[i], self.post_mtx_info[i]);
+        }
+        self.refresh_need_norm0();
+        self.refresh_need_ntb();
+    }
+
+    #[inline]
+    fn refresh_need_norm0(&mut self) {
+        let chans = self.cache.num_chans as usize;
+        let mut need = false;
+        let mut any_lit = false;
+        for ch in 0..chans {
+            let c = self.cache.color_chans[ch];
+            let a = self.cache.alpha_chans[ch];
+            if c.enable_lit || a.enable_lit {
+                any_lit = true;
+            }
+            if c.uses_lights() || a.uses_lights() {
+                need = true;
+            }
+        }
+        self.cache.need_norm0 = need;
+        self.cache.any_lit = any_lit;
+    }
+
+    #[inline]
+    fn refresh_need_ntb(&mut self) {
+        let count = self.cache.num_tex_gens as usize;
+        let dual = self.dual_tex_enabled;
+        let mut need_ntb = false;
+        let mut all_fast = true;
+        for tg in self.cache.tex_gens.iter_mut().take(count) {
+            let p_base = tg.post_mtx_base as usize;
+            let skip_post = !dual
+                || (!tg.post_norm && is_identity_3x4(&self.post_matrices[p_base..p_base + 12]));
+            tg.post_skip = skip_post;
+            if tg.texgen_type == 1 {
+                need_ntb = true;
+                all_fast = false;
+            } else if tg.texgen_type != 0 || !skip_post {
+                all_fast = false;
+            }
+        }
+        self.cache.need_ntb = need_ntb;
+        self.cache.fast_texgens = all_fast;
+    }
+
     /// Writes a single 32-bit word to XF address `reg`.
     pub fn write_reg(&mut self, reg: u16, val: u32) {
         if reg < 0x0100 {
@@ -313,6 +501,9 @@ impl XfState {
         }
         if (0x0500..0x0600).contains(&reg) {
             self.post_matrices[(reg - 0x0500) as usize] = f32::from_bits(val);
+            if self.dual_tex_enabled {
+                self.refresh_need_ntb();
+            }
             return;
         }
         if (0x0600..0x0680).contains(&reg) {
@@ -323,16 +514,51 @@ impl XfState {
         match reg {
             addr::CLIP_DISABLE => self.clip_disable = val & 7,
             addr::INVTXSPEC => self.invtxspec = val & 0xFF,
-            addr::NUM_CHAN => self.num_chan = val & 3,
-            addr::AMB_COLOR_0 => self.amb_color[0] = val,
-            addr::AMB_COLOR_1 => self.amb_color[1] = val,
-            addr::MAT_COLOR_0 => self.mat_color[0] = val,
-            addr::MAT_COLOR_1 => self.mat_color[1] = val,
-            addr::COLOR_CHAN_0 => self.color_chan[0] = val,
-            addr::COLOR_CHAN_1 => self.color_chan[1] = val,
-            addr::ALPHA_CHAN_0 => self.alpha_chan[0] = val,
-            addr::ALPHA_CHAN_1 => self.alpha_chan[1] = val,
-            addr::DUAL_TEX => self.dual_tex_enabled = (val & 1) != 0,
+            addr::NUM_CHAN => {
+                self.num_chan = val & 3;
+                self.cache.num_chans = (self.num_chan as usize).min(2) as u8;
+                self.refresh_need_norm0();
+            }
+            addr::AMB_COLOR_0 => {
+                self.amb_color[0] = val;
+                self.cache.amb_rgba[0] = val.to_be_bytes();
+            }
+            addr::AMB_COLOR_1 => {
+                self.amb_color[1] = val;
+                self.cache.amb_rgba[1] = val.to_be_bytes();
+            }
+            addr::MAT_COLOR_0 => {
+                self.mat_color[0] = val;
+                self.cache.mat_rgba[0] = val.to_be_bytes();
+            }
+            addr::MAT_COLOR_1 => {
+                self.mat_color[1] = val;
+                self.cache.mat_rgba[1] = val.to_be_bytes();
+            }
+            addr::COLOR_CHAN_0 => {
+                self.color_chan[0] = val;
+                self.cache.color_chans[0] = CompiledLightChan::from_reg(val);
+                self.refresh_need_norm0();
+            }
+            addr::COLOR_CHAN_1 => {
+                self.color_chan[1] = val;
+                self.cache.color_chans[1] = CompiledLightChan::from_reg(val);
+                self.refresh_need_norm0();
+            }
+            addr::ALPHA_CHAN_0 => {
+                self.alpha_chan[0] = val;
+                self.cache.alpha_chans[0] = CompiledLightChan::from_reg(val);
+                self.refresh_need_norm0();
+            }
+            addr::ALPHA_CHAN_1 => {
+                self.alpha_chan[1] = val;
+                self.cache.alpha_chans[1] = CompiledLightChan::from_reg(val);
+                self.refresh_need_norm0();
+            }
+            addr::DUAL_TEX => {
+                self.dual_tex_enabled = (val & 1) != 0;
+                self.refresh_need_ntb();
+            }
             addr::MATRIX_INDEX_A => self.matrix_index_a = val,
             addr::MATRIX_INDEX_B => self.matrix_index_b = val,
             0x101A => self.viewport.wd = f32::from_bits(val),
@@ -343,9 +569,25 @@ impl XfState {
             0x101F => self.viewport.far_z = f32::from_bits(val),
             0x1020..=0x1025 => self.projection.raw[(reg - 0x1020) as usize] = f32::from_bits(val),
             0x1026 => self.projection.ortho = (val & 1) != 0,
-            addr::NUM_TEX_GENS => self.num_tex_gen = val & 0x0F,
-            0x1040..=0x1047 => self.tex_mtx_info[(reg - 0x1040) as usize] = val,
-            0x1050..=0x1057 => self.post_mtx_info[(reg - 0x1050) as usize] = val,
+            addr::NUM_TEX_GENS => {
+                self.num_tex_gen = val & 0x0F;
+                self.cache.num_tex_gens = (self.num_tex_gen as usize).min(8) as u8;
+                self.refresh_need_ntb();
+            }
+            0x1040..=0x1047 => {
+                let idx = (reg - 0x1040) as usize;
+                self.tex_mtx_info[idx] = val;
+                self.cache.tex_gens[idx] = CompiledTexGen::from_regs(val, self.post_mtx_info[idx]);
+                self.refresh_need_ntb();
+            }
+            0x1050..=0x1057 => {
+                let idx = (reg - 0x1050) as usize;
+                self.post_mtx_info[idx] = val;
+                self.cache.tex_gens[idx] = CompiledTexGen::from_regs(self.tex_mtx_info[idx], val);
+                if self.dual_tex_enabled {
+                    self.refresh_need_ntb();
+                }
+            }
             _ => {}
         }
     }
@@ -365,123 +607,216 @@ impl XfState {
 
     /// Transforms an [`InputVertex`] through position, normal, color/alpha lighting,
     /// and texture coordinate generation into an [`OutputVertex`].
+    #[inline(always)]
     #[must_use]
     pub fn transform_vertex(&self, src: &InputVertex, bp: &BpState) -> OutputVertex {
         let mut dst = OutputVertex::default();
-        self.transform_position(src, &mut dst);
-        self.transform_normal(src, &mut dst);
-        self.transform_color(src, &mut dst);
-        self.transform_tex_coords(src, &mut dst, bp);
+
+        // Position (always required)
+        let pos_base = (usize::from(src.pos_mtx) * 4).min(244);
+        let pm = &self.pos_matrices[pos_base..pos_base + 12];
+        let [px, py, pz] = src.position;
+        let mv0 = pm[0] * px + pm[1] * py + pm[2] * pz + pm[3];
+        let mv1 = pm[4] * px + pm[5] * py + pm[6] * pz + pm[7];
+        let mv2 = pm[8] * px + pm[9] * py + pm[10] * pz + pm[11];
+        dst.mv_pos = [mv0, mv1, mv2];
+
+        let proj = &self.projection.raw;
+        if self.projection.ortho {
+            dst.clip_pos =
+                [proj[0] * mv0 + proj[1], proj[2] * mv1 + proj[3], proj[4] * mv2 + proj[5], 1.0];
+        } else {
+            dst.clip_pos = [
+                proj[0] * mv0 + proj[1] * mv2,
+                proj[2] * mv1 + proj[3] * mv2,
+                (proj[4] * mv2 + proj[5]) * (1.0 - 1e-7),
+                -mv2,
+            ];
+        }
+
+        // Normals: compute NTB only when Emboss needs it (norm0 for lighting is computed
+        // inside transform_color_lit to avoid an extra call and stack roundtrip).
+        if self.cache.need_ntb {
+            self.transform_normal_ntb(src, &mut dst);
+        }
+
+        // Color channels (fast path when unlit; outlined helper when lighting enabled)
+        let chans = self.cache.num_chans as usize;
+        if chans != 0 {
+            if !self.cache.any_lit {
+                for ch in 0..chans {
+                    let col = self.cache.color_chans[ch];
+                    let alp = self.cache.alpha_chans[ch];
+                    let rgb = if col.mat_src_vtx { src.color[ch] } else { self.cache.mat_rgba[ch] };
+                    let a =
+                        if alp.mat_src_vtx { src.color[ch][3] } else { self.cache.mat_rgba[ch][3] };
+                    dst.color[ch] =
+                        [f32::from(rgb[0]), f32::from(rgb[1]), f32::from(rgb[2]), f32::from(a)];
+                }
+            } else {
+                self.transform_color_lit(src, &mut dst);
+            }
+        }
+
+        // Texture coordinates (fast path for regular single-matrix texgens)
+        let tex_count = self.cache.num_tex_gens as usize;
+        if tex_count != 0 {
+            if self.cache.fast_texgens {
+                for i in 0..tex_count {
+                    let tg = self.cache.tex_gens[i];
+                    let [mut ix, mut iy, mut iz] = match tg.source_row {
+                        0 => src.position,
+                        1 => src.normal[0],
+                        3 => src.normal[1],
+                        4 => src.normal[2],
+                        5..=12 => {
+                            let tc = src.tex_coords[(tg.source_row - 5) as usize];
+                            [tc[0], tc[1], 1.0]
+                        }
+                        _ => [0.0, 0.0, 1.0],
+                    };
+                    if ix.is_nan() {
+                        ix = 1.0;
+                    }
+                    if iy.is_nan() {
+                        iy = 1.0;
+                    }
+                    if iz.is_nan() {
+                        iz = 1.0;
+                    }
+
+                    let base = (usize::from(src.tex_mtx[i]) * 4).min(244);
+                    let m = &self.pos_matrices[base..base + 12];
+                    let (mut ox, mut oy, oz) = if tg.input_abc1 {
+                        let ox = m[0] * ix + m[1] * iy + m[2] * iz + m[3];
+                        let oy = m[4] * ix + m[5] * iy + m[6] * iz + m[7];
+                        let oz = if tg.proj_stq {
+                            m[8] * ix + m[9] * iy + m[10] * iz + m[11]
+                        } else {
+                            1.0
+                        };
+                        (ox, oy, oz)
+                    } else {
+                        let ox = m[0] * ix + m[1] * iy + m[2] + m[3];
+                        let oy = m[4] * ix + m[5] * iy + m[6] + m[7];
+                        let oz =
+                            if tg.proj_stq { m[8] * ix + m[9] * iy + m[10] + m[11] } else { 1.0 };
+                        (ox, oy, oz)
+                    };
+                    if oz == 0.0 {
+                        ox = (ox * 0.5).clamp(-1.0, 1.0);
+                        oy = (oy * 0.5).clamp(-1.0, 1.0);
+                    }
+                    let s_scale = ((bp.tex_coords[i].s & 0xFFFF) + 1) as f32;
+                    let t_scale = ((bp.tex_coords[i].t & 0xFFFF) + 1) as f32;
+                    dst.tex_coords[i] = [ox * s_scale, oy * t_scale, oz];
+                }
+            } else {
+                self.transform_tex_coords_slow(src, &mut dst, bp);
+            }
+        }
         dst
     }
 
-    fn transform_position(&self, src: &InputVertex, dst: &mut OutputVertex) {
-        let base = (usize::from(src.pos_mtx) * 4).min(self.pos_matrices.len() - 12);
-        let m = &self.pos_matrices[base..base + 12];
-        let [x, y, z] = src.position;
-        let mv = [
-            m[0] * x + m[1] * y + m[2] * z + m[3],
-            m[4] * x + m[5] * y + m[6] * z + m[7],
-            m[8] * x + m[9] * y + m[10] * z + m[11],
-        ];
-        dst.mv_pos = mv;
-
-        let p = &self.projection.raw;
-        if self.projection.ortho {
-            dst.clip_pos = [p[0] * mv[0] + p[1], p[2] * mv[1] + p[3], p[4] * mv[2] + p[5], 1.0];
-        } else {
-            dst.clip_pos = [
-                p[0] * mv[0] + p[1] * mv[2],
-                p[2] * mv[1] + p[3] * mv[2],
-                (p[4] * mv[2] + p[5]) * (1.0 - 1e-7),
-                -mv[2],
-            ];
-        }
-    }
-
-    fn transform_normal(&self, src: &InputVertex, dst: &mut OutputVertex) {
+    #[inline(never)]
+    fn transform_normal_ntb(&self, src: &InputVertex, dst: &mut OutputVertex) {
         let base = (usize::from(src.pos_mtx & 31) * 3).min(self.normal_matrices.len() - 9);
         let m = &self.normal_matrices[base..base + 9];
-        for n in 0..3 {
-            let [x, y, z] = src.normal[n];
-            dst.normal[n] = [
+        let [x1, y1, z1] = src.normal[1];
+        dst.normal[1] = [
+            m[0] * x1 + m[1] * y1 + m[2] * z1,
+            m[3] * x1 + m[4] * y1 + m[5] * z1,
+            m[6] * x1 + m[7] * y1 + m[8] * z1,
+        ];
+        let [x2, y2, z2] = src.normal[2];
+        dst.normal[2] = [
+            m[0] * x2 + m[1] * y2 + m[2] * z2,
+            m[3] * x2 + m[4] * y2 + m[5] * z2,
+            m[6] * x2 + m[7] * y2 + m[8] * z2,
+        ];
+    }
+
+    #[inline(never)]
+    fn transform_color_lit(&self, src: &InputVertex, dst: &mut OutputVertex) {
+        let norm0 = if self.cache.need_norm0 {
+            let base = (usize::from(src.pos_mtx & 31) * 3).min(self.normal_matrices.len() - 9);
+            let m = &self.normal_matrices[base..base + 9];
+            let [x, y, z] = src.normal[0];
+            let n = normalize3([
                 m[0] * x + m[1] * y + m[2] * z,
                 m[3] * x + m[4] * y + m[5] * z,
                 m[6] * x + m[7] * y + m[8] * z,
-            ];
-        }
-        dst.normal[0] = normalize3(dst.normal[0]);
-    }
+            ]);
+            dst.normal[0] = n;
+            n
+        } else {
+            [0.0; 3]
+        };
 
-    fn transform_color(&self, src: &InputVertex, dst: &mut OutputVertex) {
-        let chans = (self.num_chan as usize).min(2);
+        let chans = self.cache.num_chans as usize;
         for ch in 0..chans {
-            let col_reg = self.color_chan[ch];
-            let mat_src_vtx = (col_reg & 1) != 0;
-            let enable_lit = ((col_reg >> 1) & 1) != 0;
-            let light_mask = ((col_reg >> 2) & 0x0F) | (((col_reg >> 11) & 0x0F) << 4);
-            let amb_src_vtx = ((col_reg >> 6) & 1) != 0;
-            let diffuse_fn = (col_reg >> 7) & 3;
-            let attn_fn = (col_reg >> 9) & 3;
-
-            let mat_rgba =
-                if mat_src_vtx { src.color[ch] } else { self.mat_color[ch].to_be_bytes() };
+            let col = self.cache.color_chans[ch];
+            let mat_rgba = if col.mat_src_vtx { src.color[ch] } else { self.cache.mat_rgba[ch] };
 
             let mut out_rgba = mat_rgba;
-            if enable_lit {
+            if col.enable_lit {
                 let amb_rgba =
-                    if amb_src_vtx { src.color[ch] } else { self.amb_color[ch].to_be_bytes() };
-                let mut accum =
-                    [f32::from(amb_rgba[0]), f32::from(amb_rgba[1]), f32::from(amb_rgba[2])];
-                for i in 0..8 {
-                    if (light_mask & (1 << i)) != 0 {
+                    if col.amb_src_vtx { src.color[ch] } else { self.cache.amb_rgba[ch] };
+                if col.light_mask == 0 {
+                    for c in 0..3 {
+                        let l = i32::from(amb_rgba[c]);
+                        out_rgba[c] = ((i32::from(mat_rgba[c]) * (l + (l >> 7))) >> 8) as u8;
+                    }
+                } else {
+                    let mut accum =
+                        [f32::from(amb_rgba[0]), f32::from(amb_rgba[1]), f32::from(amb_rgba[2])];
+                    let mut mask = col.light_mask;
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
                         self.accumulate_light_rgb(
                             dst.mv_pos,
-                            dst.normal[0],
+                            norm0,
                             i,
-                            diffuse_fn,
-                            attn_fn,
+                            u32::from(col.diffuse_fn),
+                            u32::from(col.attn_fn),
                             &mut accum,
                         );
                     }
-                }
-                for c in 0..3 {
-                    let l = (accum[c] as i32).clamp(0, 255);
-                    out_rgba[c] = ((i32::from(mat_rgba[c]) * (l + (l >> 7))) >> 8) as u8;
+                    for c in 0..3 {
+                        let l = (accum[c] as i32).clamp(0, 255);
+                        out_rgba[c] = ((i32::from(mat_rgba[c]) * (l + (l >> 7))) >> 8) as u8;
+                    }
                 }
             }
 
             // Alpha lighting channel
-            let alp_reg = self.alpha_chan[ch];
-            let alp_mat_vtx = (alp_reg & 1) != 0;
-            let alp_enable = ((alp_reg >> 1) & 1) != 0;
-            let alp_mask = ((alp_reg >> 2) & 0x0F) | (((alp_reg >> 11) & 0x0F) << 4);
-            let alp_amb_vtx = ((alp_reg >> 6) & 1) != 0;
-            let alp_diff = (alp_reg >> 7) & 3;
-            let alp_attn = (alp_reg >> 9) & 3;
-
-            let mat_a =
-                if alp_mat_vtx { src.color[ch][3] } else { (self.mat_color[ch] & 0xFF) as u8 };
-            if alp_enable {
-                let mut accum_a = if alp_amb_vtx {
-                    f32::from(src.color[ch][3])
+            let alp = self.cache.alpha_chans[ch];
+            let mat_a = if alp.mat_src_vtx { src.color[ch][3] } else { self.cache.mat_rgba[ch][3] };
+            if alp.enable_lit {
+                let amb_a =
+                    if alp.amb_src_vtx { src.color[ch][3] } else { self.cache.amb_rgba[ch][3] };
+                if alp.light_mask == 0 {
+                    let l = i32::from(amb_a);
+                    out_rgba[3] = ((i32::from(mat_a) * (l + (l >> 7))) >> 8) as u8;
                 } else {
-                    f32::from((self.amb_color[ch] & 0xFF) as u8)
-                };
-                for i in 0..8 {
-                    if (alp_mask & (1 << i)) != 0 {
+                    let mut accum_a = f32::from(amb_a);
+                    let mut mask = alp.light_mask;
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
                         self.accumulate_light_alpha(
                             dst.mv_pos,
-                            dst.normal[0],
+                            norm0,
                             i,
-                            alp_diff,
-                            alp_attn,
+                            u32::from(alp.diffuse_fn),
+                            u32::from(alp.attn_fn),
                             &mut accum_a,
                         );
                     }
+                    let l = (accum_a as i32).clamp(0, 255);
+                    out_rgba[3] = ((i32::from(mat_a) * (l + (l >> 7))) >> 8) as u8;
                 }
-                let l = (accum_a as i32).clamp(0, 255);
-                out_rgba[3] = ((i32::from(mat_a) * (l + (l >> 7))) >> 8) as u8;
             } else {
                 out_rgba[3] = mat_a;
             }
@@ -495,6 +830,7 @@ impl XfState {
         }
     }
 
+    #[inline]
     fn compute_light_attenuation(
         light: &Light,
         ldir: &mut [f32; 3],
@@ -582,43 +918,42 @@ impl XfState {
         *accum += f32::from(light.color[3]) * attn * diff;
     }
 
-    fn transform_tex_coords(&self, src: &InputVertex, dst: &mut OutputVertex, bp: &BpState) {
-        let count = (self.num_tex_gen as usize).min(8);
+    #[inline(never)]
+    fn transform_tex_coords_slow(&self, src: &InputVertex, dst: &mut OutputVertex, bp: &BpState) {
+        let count = self.cache.num_tex_gens as usize;
+        let fuse_scale = !self.cache.need_ntb;
         for i in 0..count {
-            let info = self.tex_mtx_info[i];
-            let proj_stq = ((info >> 1) & 1) != 0;
-            let input_abc1 = ((info >> 2) & 1) != 0;
-            let texgen_type = (info >> 4) & 7;
-            let source_row = (info >> 7) & 0x1F;
-            let emboss_src = ((info >> 12) & 7) as usize;
-            let emboss_light = ((info >> 15) & 7) as usize;
-
-            match texgen_type {
+            let tg = self.cache.tex_gens[i];
+            let mut out = match tg.texgen_type {
                 0 => {
                     // Regular matrix transform
-                    let mut in_v = match source_row {
+                    let mut in_v = match tg.source_row {
                         0 => src.position,
                         1 => src.normal[0],
                         3 => src.normal[1],
                         4 => src.normal[2],
                         5..=12 => {
-                            let tc = src.tex_coords[(source_row - 5) as usize];
+                            let tc = src.tex_coords[(tg.source_row - 5) as usize];
                             [tc[0], tc[1], 1.0]
                         }
                         _ => [0.0, 0.0, 1.0],
                     };
-                    for c in &mut in_v {
-                        if c.is_nan() {
-                            *c = 1.0;
-                        }
+                    if in_v[0].is_nan() {
+                        in_v[0] = 1.0;
+                    }
+                    if in_v[1].is_nan() {
+                        in_v[1] = 1.0;
+                    }
+                    if in_v[2].is_nan() {
+                        in_v[2] = 1.0;
                     }
 
                     let base = (usize::from(src.tex_mtx[i]) * 4).min(self.pos_matrices.len() - 12);
                     let m = &self.pos_matrices[base..base + 12];
-                    let mut out = if input_abc1 {
+                    let mut out = if tg.input_abc1 {
                         let ox = m[0] * in_v[0] + m[1] * in_v[1] + m[2] * in_v[2] + m[3];
                         let oy = m[4] * in_v[0] + m[5] * in_v[1] + m[6] * in_v[2] + m[7];
-                        let oz = if proj_stq {
+                        let oz = if tg.proj_stq {
                             m[8] * in_v[0] + m[9] * in_v[1] + m[10] * in_v[2] + m[11]
                         } else {
                             1.0
@@ -627,7 +962,7 @@ impl XfState {
                     } else {
                         let ox = m[0] * in_v[0] + m[1] * in_v[1] + m[2] + m[3];
                         let oy = m[4] * in_v[0] + m[5] * in_v[1] + m[6] + m[7];
-                        let oz = if proj_stq {
+                        let oz = if tg.proj_stq {
                             m[8] * in_v[0] + m[9] * in_v[1] + m[10] + m[11]
                         } else {
                             1.0
@@ -635,13 +970,10 @@ impl XfState {
                         [ox, oy, oz]
                     };
 
-                    if self.dual_tex_enabled {
-                        let post = self.post_mtx_info[i];
-                        let p_idx = (post & 0x3F) as usize;
-                        let p_norm = ((post >> 8) & 1) != 0;
-                        let p_base = (p_idx * 4).min(self.post_matrices.len() - 12);
+                    if !tg.post_skip {
+                        let p_base = tg.post_mtx_base as usize;
                         let pm = &self.post_matrices[p_base..p_base + 12];
-                        let tv = if p_norm { normalize3(out) } else { out };
+                        let tv = if tg.post_norm { normalize3(out) } else { out };
                         out = [
                             pm[0] * tv[0] + pm[1] * tv[1] + pm[2] * tv[2] + pm[3],
                             pm[4] * tv[0] + pm[5] * tv[1] + pm[6] * tv[2] + pm[7],
@@ -653,11 +985,11 @@ impl XfState {
                         out[0] = (out[0] * 0.5).clamp(-1.0, 1.0);
                         out[1] = (out[1] * 0.5).clamp(-1.0, 1.0);
                     }
-                    dst.tex_coords[i] = out;
+                    out
                 }
                 1 => {
                     // Emboss bump mapping
-                    let light = &self.lights[emboss_light];
+                    let light = &self.lights[tg.emboss_light as usize];
                     let ldir = normalize3([
                         light.pos[0] - dst.mv_pos[0],
                         light.pos[1] - dst.mv_pos[1],
@@ -665,26 +997,29 @@ impl XfState {
                     ]);
                     let d1 = dot3(ldir, dst.normal[1]);
                     let d2 = dot3(ldir, dst.normal[2]);
-                    let base_tc = dst.tex_coords[emboss_src];
-                    dst.tex_coords[i] = [base_tc[0] + d1, base_tc[1] + d2, base_tc[2]];
+                    let base_tc = dst.tex_coords[tg.emboss_src as usize];
+                    [base_tc[0] + d1, base_tc[1] + d2, base_tc[2]]
                 }
-                2 => {
-                    dst.tex_coords[i] = [dst.color[0][0] / 255.0, dst.color[0][1] / 255.0, 1.0];
-                }
-                3 => {
-                    dst.tex_coords[i] = [dst.color[1][0] / 255.0, dst.color[1][1] / 255.0, 1.0];
-                }
-                _ => {
-                    dst.tex_coords[i] = [0.0, 0.0, 1.0];
-                }
+                2 => [dst.color[0][0] / 255.0, dst.color[0][1] / 255.0, 1.0],
+                3 => [dst.color[1][0] / 255.0, dst.color[1][1] / 255.0, 1.0],
+                _ => [0.0, 0.0, 1.0],
+            };
+            if fuse_scale {
+                let s_scale = ((bp.tex_coords[i].s & 0xFFFF) + 1) as f32;
+                let t_scale = ((bp.tex_coords[i].t & 0xFFFF) + 1) as f32;
+                out[0] *= s_scale;
+                out[1] *= t_scale;
             }
+            dst.tex_coords[i] = out;
         }
 
-        for i in 0..count {
-            let s_scale = ((bp.tex_coords[i].s & 0xFFFF) + 1) as f32;
-            let t_scale = ((bp.tex_coords[i].t & 0xFFFF) + 1) as f32;
-            dst.tex_coords[i][0] *= s_scale;
-            dst.tex_coords[i][1] *= t_scale;
+        if !fuse_scale {
+            for i in 0..count {
+                let s_scale = ((bp.tex_coords[i].s & 0xFFFF) + 1) as f32;
+                let t_scale = ((bp.tex_coords[i].t & 0xFFFF) + 1) as f32;
+                dst.tex_coords[i][0] *= s_scale;
+                dst.tex_coords[i][1] *= t_scale;
+            }
         }
     }
 

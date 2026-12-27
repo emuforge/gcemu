@@ -2,7 +2,7 @@
 //! CP state (`VCD`, `VAT`, vertex array bases/strides, matrix indices), and
 //! vertex attribute decoding.
 
-use forge_state::state_struct;
+use forge_state::{StateIo, Stateful, state_struct};
 use gc_types::PiIrq;
 
 /// GameCube CP physical address mask (`0x03FF_FFFF`).
@@ -417,9 +417,173 @@ pub struct InputVertex {
     pub tex_coords: [[f32; 2]; 8],
 }
 
+/// Precompiled texture coordinate attribute descriptor for one active `VCD`
+/// texcoord slot (`0..8`), avoiding per-vertex bitfield extraction and float
+/// division in [`CpState::decode_vertex`] / [`CpState::decode_vertices_into`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CompiledTexAttr {
+    tex_idx: u8,
+    mode: VertexCompFormat,
+    fmt: ComponentFormat,
+    comps: u8,
+    scale: f32,
+    array_idx: u8,
+}
+
+impl Default for CompiledTexAttr {
+    fn default() -> Self {
+        Self {
+            tex_idx: 0,
+            mode: VertexCompFormat::NotPresent,
+            fmt: ComponentFormat::UByte,
+            comps: 1,
+            scale: 1.0,
+            array_idx: 4,
+        }
+    }
+}
+
+/// Precompiled per-VAT vertex format layout derived from `VCD_LO`, `VCD_HI`,
+/// and `vats[vat_idx]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CompiledVat {
+    vertex_size: u32,
+    mtx_mask: u16,
+    pos_mode: VertexCompFormat,
+    pos_fmt: ComponentFormat,
+    pos_comps: u8,
+    pos_scale: f32,
+    norm_mode: VertexCompFormat,
+    norm_fmt: ComponentFormat,
+    norm_scale: f32,
+    norm_is_ntb: bool,
+    norm_index3: bool,
+    col_mode: [VertexCompFormat; 2],
+    col_fmt: [ColorFormat; 2],
+    active_tex_count: u8,
+    active_tex: [CompiledTexAttr; 8],
+}
+
+impl Default for CompiledVat {
+    fn default() -> Self {
+        Self::compile(0, 0, &Vat::default())
+    }
+}
+
+impl CompiledVat {
+    fn compile(vcd_lo: u32, vcd_hi: u32, vat: &Vat) -> Self {
+        let mtx_mask = (vcd_lo & 0x1FF) as u16;
+        let mut vertex_size = u32::from(mtx_mask).count_ones();
+
+        // Position
+        let pos_mode = VertexCompFormat::from_bits(vcd_lo >> 9);
+        let pos_fmt = vat.pos_format();
+        let pos_comps: u8 = if vat.pos_is_xyz() { 3 } else { 2 };
+        let pos_frac = if pos_fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.pos_frac() };
+        let pos_scale = 1.0 / (1u64 << pos_frac) as f32;
+        vertex_size += match pos_mode {
+            VertexCompFormat::NotPresent => 0,
+            VertexCompFormat::Direct => u32::from(pos_comps) * pos_fmt.byte_size(),
+            VertexCompFormat::Index8 => 1,
+            VertexCompFormat::Index16 => 2,
+        };
+
+        // Normal / NTB
+        let norm_mode = VertexCompFormat::from_bits(vcd_lo >> 11);
+        let norm_fmt = vat.normal_format();
+        let norm_scale = normal_scale(norm_fmt);
+        let norm_is_ntb = vat.normal_is_ntb();
+        let norm_index3 = vat.normal_index3();
+        vertex_size += match norm_mode {
+            VertexCompFormat::NotPresent => 0,
+            VertexCompFormat::Direct => {
+                let comps = if norm_is_ntb { 9 } else { 3 };
+                comps * norm_fmt.byte_size()
+            }
+            VertexCompFormat::Index8 => {
+                if norm_is_ntb && norm_index3 {
+                    3
+                } else {
+                    1
+                }
+            }
+            VertexCompFormat::Index16 => {
+                if norm_is_ntb && norm_index3 {
+                    6
+                } else {
+                    2
+                }
+            }
+        };
+
+        // Color 0 & 1
+        let mut col_mode = [VertexCompFormat::NotPresent; 2];
+        let mut col_fmt = [ColorFormat::Rgb565; 2];
+        for c in 0..2 {
+            let mode = VertexCompFormat::from_bits(vcd_lo >> (13 + c * 2));
+            let fmt = vat.color_format(c);
+            col_mode[c] = mode;
+            col_fmt[c] = fmt;
+            vertex_size += match mode {
+                VertexCompFormat::NotPresent => 0,
+                VertexCompFormat::Direct => fmt.byte_size(),
+                VertexCompFormat::Index8 => 1,
+                VertexCompFormat::Index16 => 2,
+            };
+        }
+
+        // TexCoords 0..7 (store only active slots in a compact list)
+        let mut active_tex = [CompiledTexAttr::default(); 8];
+        let mut active_tex_count = 0usize;
+        for t in 0..8 {
+            let mode = VertexCompFormat::from_bits(vcd_hi >> (t * 2));
+            if mode == VertexCompFormat::NotPresent {
+                continue;
+            }
+            let fmt = vat.tex_format(t);
+            let comps: u8 = if vat.tex_is_st(t) { 2 } else { 1 };
+            let frac = if fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.tex_frac(t) };
+            let scale = 1.0 / (1u64 << frac) as f32;
+            vertex_size += match mode {
+                VertexCompFormat::NotPresent => 0,
+                VertexCompFormat::Direct => u32::from(comps) * fmt.byte_size(),
+                VertexCompFormat::Index8 => 1,
+                VertexCompFormat::Index16 => 2,
+            };
+            active_tex[active_tex_count] = CompiledTexAttr {
+                tex_idx: t as u8,
+                mode,
+                fmt,
+                comps,
+                scale,
+                array_idx: 4 + t as u8,
+            };
+            active_tex_count += 1;
+        }
+
+        Self {
+            vertex_size,
+            mtx_mask,
+            pos_mode,
+            pos_fmt,
+            pos_comps,
+            pos_scale,
+            norm_mode,
+            norm_fmt,
+            norm_scale,
+            norm_is_ntb,
+            norm_index3,
+            col_mode,
+            col_fmt,
+            active_tex_count: active_tex_count as u8,
+            active_tex,
+        }
+    }
+}
+
 /// Command Processor (CP) hardware state: MMIO FIFO registers and internal
 /// `VCD`/`VAT`/array registers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct CpState {
     // MMIO FIFO registers
     /// `CP_STATUS` latched status flags (`Overflow`, `Underflow`, `Breakpoint`, idle bits).
@@ -462,7 +626,36 @@ pub struct CpState {
     pub array_bases: [u32; 16],
     /// Sixteen vertex/XF array byte strides.
     pub array_strides: [u32; 16],
+
+    /// Derived precompiled `VCD`/`VAT` descriptors (not serialized; rebuilt on load/update).
+    compiled_vats: [CompiledVat; 8],
 }
+
+impl PartialEq for CpState {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.ctrl == other.ctrl
+            && self.perf_select == other.perf_select
+            && self.unk_0a == other.unk_0a
+            && self.fifo_base == other.fifo_base
+            && self.fifo_end == other.fifo_end
+            && self.fifo_hi_watermark == other.fifo_hi_watermark
+            && self.fifo_lo_watermark == other.fifo_lo_watermark
+            && self.fifo_rw_distance == other.fifo_rw_distance
+            && self.fifo_write_ptr == other.fifo_write_ptr
+            && self.fifo_read_ptr == other.fifo_read_ptr
+            && self.fifo_breakpoint == other.fifo_breakpoint
+            && self.matrix_index_a == other.matrix_index_a
+            && self.matrix_index_b == other.matrix_index_b
+            && self.vcd_lo == other.vcd_lo
+            && self.vcd_hi == other.vcd_hi
+            && self.vats == other.vats
+            && self.array_bases == other.array_bases
+            && self.array_strides == other.array_strides
+    }
+}
+
+impl Eq for CpState {}
 
 impl Default for CpState {
     fn default() -> Self {
@@ -486,31 +679,37 @@ impl Default for CpState {
             vats: [Vat::default(); 8],
             array_bases: [0; 16],
             array_strides: [0; 16],
+            compiled_vats: [CompiledVat::default(); 8],
         }
     }
 }
 
-state_struct!(CpState {
-    status,
-    ctrl,
-    perf_select,
-    unk_0a,
-    fifo_base,
-    fifo_end,
-    fifo_hi_watermark,
-    fifo_lo_watermark,
-    fifo_rw_distance,
-    fifo_write_ptr,
-    fifo_read_ptr,
-    fifo_breakpoint,
-    matrix_index_a,
-    matrix_index_b,
-    vcd_lo,
-    vcd_hi,
-    vats,
-    array_bases,
-    array_strides,
-});
+impl Stateful for CpState {
+    fn state(&mut self, io: &mut StateIo) {
+        self.status.state(io);
+        self.ctrl.state(io);
+        self.perf_select.state(io);
+        self.unk_0a.state(io);
+        self.fifo_base.state(io);
+        self.fifo_end.state(io);
+        self.fifo_hi_watermark.state(io);
+        self.fifo_lo_watermark.state(io);
+        self.fifo_rw_distance.state(io);
+        self.fifo_write_ptr.state(io);
+        self.fifo_read_ptr.state(io);
+        self.fifo_breakpoint.state(io);
+        self.matrix_index_a.state(io);
+        self.matrix_index_b.state(io);
+        self.vcd_lo.state(io);
+        self.vcd_hi.state(io);
+        self.vats.state(io);
+        self.array_bases.state(io);
+        self.array_strides.state(io);
+        if io.loading() {
+            self.recompile_all_vats();
+        }
+    }
+}
 
 impl CpState {
     /// Resets all CP MMIO and internal graphics registers to power-on state.
@@ -707,16 +906,60 @@ impl CpState {
         if hi_irq || lo_irq || bp_irq { PiIrq::CP } else { 0 }
     }
 
+    /// Rebuilds the precompiled descriptor for one `VAT` slot (`0..8`).
+    #[inline]
+    fn recompile_vat(&mut self, vat_idx: usize) {
+        self.compiled_vats[vat_idx] =
+            CompiledVat::compile(self.vcd_lo, self.vcd_hi, &self.vats[vat_idx]);
+    }
+
+    /// Rebuilds all eight precompiled `VAT` descriptors from current `VCD`/`VAT` registers.
+    pub fn recompile_all_vats(&mut self) {
+        for i in 0..8 {
+            self.compiled_vats[i] = CompiledVat::compile(self.vcd_lo, self.vcd_hi, &self.vats[i]);
+        }
+    }
+
     /// Applies a `GX_LOAD_CP_REG` FIFO command (`0x08 <sub_cmd> <value_be32>`).
     pub fn load_cp_reg(&mut self, sub_cmd: u8, value: u32) {
         match sub_cmd & 0xF0 {
             0x30 => self.matrix_index_a = value,
             0x40 => self.matrix_index_b = value,
-            0x50 => self.vcd_lo = value & 0x0001_FFFF,
-            0x60 => self.vcd_hi = value & 0x0000_FFFF,
-            0x70 => self.vats[(sub_cmd & 7) as usize].g0 = value,
-            0x80 => self.vats[(sub_cmd & 7) as usize].g1 = value,
-            0x90 => self.vats[(sub_cmd & 7) as usize].g2 = value,
+            0x50 => {
+                let masked = value & 0x0001_FFFF;
+                if self.vcd_lo != masked {
+                    self.vcd_lo = masked;
+                    self.recompile_all_vats();
+                }
+            }
+            0x60 => {
+                let masked = value & 0x0000_FFFF;
+                if self.vcd_hi != masked {
+                    self.vcd_hi = masked;
+                    self.recompile_all_vats();
+                }
+            }
+            0x70 => {
+                let idx = (sub_cmd & 7) as usize;
+                if self.vats[idx].g0 != value {
+                    self.vats[idx].g0 = value;
+                    self.recompile_vat(idx);
+                }
+            }
+            0x80 => {
+                let idx = (sub_cmd & 7) as usize;
+                if self.vats[idx].g1 != value {
+                    self.vats[idx].g1 = value;
+                    self.recompile_vat(idx);
+                }
+            }
+            0x90 => {
+                let idx = (sub_cmd & 7) as usize;
+                if self.vats[idx].g2 != value {
+                    self.vats[idx].g2 = value;
+                    self.recompile_vat(idx);
+                }
+            }
             0xA0 => self.array_bases[(sub_cmd & 0x0F) as usize] = value & CP_ADDR_MASK,
             0xB0 => self.array_strides[(sub_cmd & 0x0F) as usize] = value & 0xFF,
             _ => {}
@@ -745,83 +988,27 @@ impl CpState {
         }
     }
 
-    /// Computes the exact byte size of one vertex in the FIFO stream for `vat_idx` (`0..7`).
+    /// Returns the exact byte size of one vertex in the FIFO stream for `vat_idx` (`0..7`).
+    #[inline]
     #[must_use]
-    pub fn vertex_size(&self, vat_idx: u8) -> u32 {
-        let vat = &self.vats[(vat_idx & 7) as usize];
-        let mut size = (self.vcd_lo & 0x1FF).count_ones();
-
-        // Position
-        let pos_fmt = VertexCompFormat::from_bits(self.vcd_lo >> 9);
-        size += match pos_fmt {
-            VertexCompFormat::NotPresent => 0,
-            VertexCompFormat::Direct => {
-                let comps = if vat.pos_is_xyz() { 3 } else { 2 };
-                comps * vat.pos_format().byte_size()
-            }
-            VertexCompFormat::Index8 => 1,
-            VertexCompFormat::Index16 => 2,
-        };
-
-        // Normal / NTB
-        let norm_fmt = VertexCompFormat::from_bits(self.vcd_lo >> 11);
-        size += match norm_fmt {
-            VertexCompFormat::NotPresent => 0,
-            VertexCompFormat::Direct => {
-                let comps = if vat.normal_is_ntb() { 9 } else { 3 };
-                comps * vat.normal_format().byte_size()
-            }
-            VertexCompFormat::Index8 => {
-                if vat.normal_is_ntb() && vat.normal_index3() {
-                    3
-                } else {
-                    1
-                }
-            }
-            VertexCompFormat::Index16 => {
-                if vat.normal_is_ntb() && vat.normal_index3() {
-                    6
-                } else {
-                    2
-                }
-            }
-        };
-
-        // Color 0 & 1
-        for c in 0..2 {
-            let cf = VertexCompFormat::from_bits(self.vcd_lo >> (13 + c * 2));
-            size += match cf {
-                VertexCompFormat::NotPresent => 0,
-                VertexCompFormat::Direct => vat.color_format(c).byte_size(),
-                VertexCompFormat::Index8 => 1,
-                VertexCompFormat::Index16 => 2,
-            };
-        }
-
-        // TexCoords 0..7
-        for t in 0..8 {
-            let tf = VertexCompFormat::from_bits(self.vcd_hi >> (t * 2));
-            size += match tf {
-                VertexCompFormat::NotPresent => 0,
-                VertexCompFormat::Direct => {
-                    let comps = if vat.tex_is_st(t) { 2 } else { 1 };
-                    comps * vat.tex_format(t).byte_size()
-                }
-                VertexCompFormat::Index8 => 1,
-                VertexCompFormat::Index16 => 2,
-            };
-        }
-
-        size
+    pub const fn vertex_size(&self, vat_idx: u8) -> u32 {
+        self.compiled_vats[(vat_idx & 7) as usize].vertex_size
     }
 
     /// Decodes a single vertex from `stream` (starting at `0`) using `vat_idx`
     /// and MEM1 `mem1` for any indexed attributes.
     #[must_use]
     pub fn decode_vertex(&self, stream: &[u8], vat_idx: u8, mem1: &[u8]) -> InputVertex {
-        let vat = &self.vats[(vat_idx & 7) as usize];
+        let compiled = &self.compiled_vats[(vat_idx & 7) as usize];
+        let mut v = self.default_input_vertex();
         let mut cursor = 0usize;
-        let mut v = InputVertex {
+        self.decode_vertex_into_compiled(stream, &mut cursor, compiled, mem1, &mut v);
+        v
+    }
+
+    #[inline]
+    fn default_input_vertex(&self) -> InputVertex {
+        InputVertex {
             pos_mtx: self.default_pos_mtx(),
             tex_mtx: [
                 self.default_tex_mtx(0),
@@ -837,129 +1024,220 @@ impl CpState {
             normal: [[0.0; 3]; 3],
             color: [[0, 0, 0, 255]; 2],
             tex_coords: [[0.0; 2]; 8],
-        };
-
-        // Matrix indices
-        if (self.vcd_lo & 1) != 0 {
-            v.pos_mtx = read_u8(stream, &mut cursor) & 0x3F;
         }
-        for (i, slot) in v.tex_mtx.iter_mut().enumerate() {
-            if ((self.vcd_lo >> (1 + i)) & 1) != 0 {
-                *slot = read_u8(stream, &mut cursor) & 0x3F;
+    }
+
+    /// Decodes `count` tightly packed vertices from `stream` into `out` using
+    /// the precompiled `VCD`/`VAT` descriptor for `vat_idx`, reusing `out`'s
+    /// capacity with zero heap allocations.
+    pub fn decode_vertices_into(
+        &self,
+        stream: &[u8],
+        count: usize,
+        vat_idx: u8,
+        mem1: &[u8],
+        out: &mut Vec<InputVertex>,
+    ) {
+        out.clear();
+        if count == 0 {
+            return;
+        }
+        let template = self.default_input_vertex();
+        out.resize(count, template);
+
+        let compiled = &self.compiled_vats[(vat_idx & 7) as usize];
+        let mut cursor = 0usize;
+        for v in out.iter_mut() {
+            self.decode_vertex_into_compiled(stream, &mut cursor, compiled, mem1, v);
+        }
+    }
+
+    #[inline(always)]
+    fn decode_vertex_into_compiled(
+        &self,
+        stream: &[u8],
+        cursor: &mut usize,
+        compiled: &CompiledVat,
+        mem1: &[u8],
+        v: &mut InputVertex,
+    ) {
+        // Matrix indices (fast-path skip when no per-vertex matrix indices exist)
+        let mtx_mask = compiled.mtx_mask;
+        if mtx_mask != 0 {
+            if (mtx_mask & 1) != 0 {
+                v.pos_mtx = read_u8(stream, cursor) & 0x3F;
+            }
+            let mut tex_bits = mtx_mask >> 1;
+            while tex_bits != 0 {
+                let i = tex_bits.trailing_zeros() as usize;
+                v.tex_mtx[i] = read_u8(stream, cursor) & 0x3F;
+                tex_bits &= tex_bits - 1;
             }
         }
 
         // Position
-        let pos_mode = VertexCompFormat::from_bits(self.vcd_lo >> 9);
-        let pos_fmt = vat.pos_format();
-        let pos_comps = if vat.pos_is_xyz() { 3 } else { 2 };
-        let pos_frac = if pos_fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.pos_frac() };
-        let pos_scale = 1.0 / (1u64 << pos_frac) as f32;
-        match pos_mode {
+        match compiled.pos_mode {
             VertexCompFormat::NotPresent => {}
             VertexCompFormat::Direct => {
-                for comp in v.position.iter_mut().take(pos_comps) {
-                    *comp = read_component(stream, &mut cursor, pos_fmt) * pos_scale;
+                if compiled.pos_comps == 3 {
+                    v.position =
+                        read_vec3_scaled(stream, cursor, compiled.pos_fmt, compiled.pos_scale);
+                } else {
+                    let xy = read_vec2_scaled(stream, cursor, compiled.pos_fmt, compiled.pos_scale);
+                    v.position[0] = xy[0];
+                    v.position[1] = xy[1];
                 }
             }
             VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
-                let idx = read_index(stream, &mut cursor, pos_mode);
+                let idx = read_index(stream, cursor, compiled.pos_mode);
                 let mut off = self.array_addr(CpArray::Position, idx);
-                for comp in v.position.iter_mut().take(pos_comps) {
-                    *comp = read_component(mem1, &mut off, pos_fmt) * pos_scale;
+                if compiled.pos_comps == 3 {
+                    v.position =
+                        read_vec3_scaled(mem1, &mut off, compiled.pos_fmt, compiled.pos_scale);
+                } else {
+                    let xy = read_vec2_scaled(mem1, &mut off, compiled.pos_fmt, compiled.pos_scale);
+                    v.position[0] = xy[0];
+                    v.position[1] = xy[1];
                 }
             }
         }
 
-        // Normal / NTB
-        let norm_mode = VertexCompFormat::from_bits(self.vcd_lo >> 11);
-        let norm_fmt = vat.normal_format();
-        let norm_scale = normal_scale(norm_fmt);
-        let norm_is_ntb = vat.normal_is_ntb();
-        match norm_mode {
-            VertexCompFormat::NotPresent => {}
-            VertexCompFormat::Direct => {
-                let vec_count = if norm_is_ntb { 3 } else { 1 };
-                for vec in v.normal.iter_mut().take(vec_count) {
-                    for comp in vec.iter_mut() {
-                        *comp = read_component(stream, &mut cursor, norm_fmt) * norm_scale;
+        // Normal / NTB (outline rare NTB path so single-normal stays compact and inlined)
+        if compiled.norm_mode != VertexCompFormat::NotPresent {
+            if compiled.norm_is_ntb {
+                self.decode_ntb_normal(stream, cursor, compiled, mem1, v);
+            } else {
+                match compiled.norm_mode {
+                    VertexCompFormat::Direct => {
+                        v.normal[0] = read_vec3_scaled(
+                            stream,
+                            cursor,
+                            compiled.norm_fmt,
+                            compiled.norm_scale,
+                        );
                     }
-                }
-            }
-            VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
-                if norm_is_ntb && vat.normal_index3() {
-                    let elem = norm_fmt.byte_size() as usize;
-                    for (n, vec) in v.normal.iter_mut().enumerate() {
-                        let idx = read_index(stream, &mut cursor, norm_mode);
-                        let mut off = self.array_addr(CpArray::Normal, idx) + n * 3 * elem;
-                        for comp in vec.iter_mut() {
-                            *comp = read_component(mem1, &mut off, norm_fmt) * norm_scale;
-                        }
+                    VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                        let idx = read_index(stream, cursor, compiled.norm_mode);
+                        let mut off = self.array_addr(CpArray::Normal, idx);
+                        v.normal[0] = read_vec3_scaled(
+                            mem1,
+                            &mut off,
+                            compiled.norm_fmt,
+                            compiled.norm_scale,
+                        );
                     }
-                } else {
-                    let idx = read_index(stream, &mut cursor, norm_mode);
-                    let mut off = self.array_addr(CpArray::Normal, idx);
-                    let vec_count = if norm_is_ntb { 3 } else { 1 };
-                    for vec in v.normal.iter_mut().take(vec_count) {
-                        for comp in vec.iter_mut() {
-                            *comp = read_component(mem1, &mut off, norm_fmt) * norm_scale;
-                        }
-                    }
+                    VertexCompFormat::NotPresent => {}
                 }
             }
         }
 
         // Colors 0 & 1
-        for (c_idx, col_slot) in v.color.iter_mut().enumerate() {
-            let col_mode = VertexCompFormat::from_bits(self.vcd_lo >> (13 + c_idx * 2));
-            let col_fmt = vat.color_format(c_idx);
-            match col_mode {
-                VertexCompFormat::NotPresent => {}
-                VertexCompFormat::Direct => {
-                    *col_slot = read_color(stream, &mut cursor, col_fmt);
-                }
-                VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
-                    let idx = read_index(stream, &mut cursor, col_mode);
-                    let arr = if c_idx == 0 { CpArray::Color0 } else { CpArray::Color1 };
-                    let mut off = self.array_addr(arr, idx);
-                    *col_slot = read_color(mem1, &mut off, col_fmt);
-                }
+        match compiled.col_mode[0] {
+            VertexCompFormat::NotPresent => {}
+            VertexCompFormat::Direct => {
+                v.color[0] = read_color(stream, cursor, compiled.col_fmt[0]);
+            }
+            VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                let idx = read_index(stream, cursor, compiled.col_mode[0]);
+                let mut off = self.array_addr(CpArray::Color0, idx);
+                v.color[0] = read_color(mem1, &mut off, compiled.col_fmt[0]);
+            }
+        }
+        match compiled.col_mode[1] {
+            VertexCompFormat::NotPresent => {}
+            VertexCompFormat::Direct => {
+                v.color[1] = read_color(stream, cursor, compiled.col_fmt[1]);
+            }
+            VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                let idx = read_index(stream, cursor, compiled.col_mode[1]);
+                let mut off = self.array_addr(CpArray::Color1, idx);
+                v.color[1] = read_color(mem1, &mut off, compiled.col_fmt[1]);
             }
         }
 
-        // TexCoords 0..7
-        for (t, tc_slot) in v.tex_coords.iter_mut().enumerate() {
-            let tex_mode = VertexCompFormat::from_bits(self.vcd_hi >> (t * 2));
-            let tex_fmt = vat.tex_format(t);
-            let comps = if vat.tex_is_st(t) { 2 } else { 1 };
-            let frac = if tex_fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.tex_frac(t) };
-            let scale = 1.0 / (1u64 << frac) as f32;
-            match tex_mode {
+        // Active TexCoords only
+        let active_tex = &compiled.active_tex[..compiled.active_tex_count as usize];
+        for tc in active_tex {
+            let slot = &mut v.tex_coords[tc.tex_idx as usize];
+            match tc.mode {
                 VertexCompFormat::NotPresent => {}
                 VertexCompFormat::Direct => {
-                    for comp in tc_slot.iter_mut().take(comps) {
-                        *comp = read_component(stream, &mut cursor, tex_fmt) * scale;
+                    if tc.comps == 2 {
+                        *slot = read_vec2_scaled(stream, cursor, tc.fmt, tc.scale);
+                    } else {
+                        slot[0] = read_component(stream, cursor, tc.fmt) * tc.scale;
                     }
                 }
                 VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
-                    let idx = read_index(stream, &mut cursor, tex_mode);
-                    let arr = CpArray::from_index(4 + t as u8);
-                    let mut off = self.array_addr(arr, idx);
-                    for comp in tc_slot.iter_mut().take(comps) {
-                        *comp = read_component(mem1, &mut off, tex_fmt) * scale;
+                    let idx = read_index(stream, cursor, tc.mode);
+                    let mut off = self.array_addr_raw(tc.array_idx as usize, idx);
+                    if tc.comps == 2 {
+                        *slot = read_vec2_scaled(mem1, &mut off, tc.fmt, tc.scale);
+                    } else {
+                        slot[0] = read_component(mem1, &mut off, tc.fmt) * tc.scale;
                     }
                 }
             }
         }
+    }
 
-        v
+    #[cold]
+    #[inline(never)]
+    fn decode_ntb_normal(
+        &self,
+        stream: &[u8],
+        cursor: &mut usize,
+        compiled: &CompiledVat,
+        mem1: &[u8],
+        v: &mut InputVertex,
+    ) {
+        match compiled.norm_mode {
+            VertexCompFormat::Direct => {
+                for vec in &mut v.normal {
+                    *vec = read_vec3_scaled(stream, cursor, compiled.norm_fmt, compiled.norm_scale);
+                }
+            }
+            VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
+                if compiled.norm_index3 {
+                    let elem = compiled.norm_fmt.byte_size() as usize;
+                    for (n, vec) in v.normal.iter_mut().enumerate() {
+                        let idx = read_index(stream, cursor, compiled.norm_mode);
+                        let mut off = self.array_addr(CpArray::Normal, idx) + n * 3 * elem;
+                        *vec = read_vec3_scaled(
+                            mem1,
+                            &mut off,
+                            compiled.norm_fmt,
+                            compiled.norm_scale,
+                        );
+                    }
+                } else {
+                    let idx = read_index(stream, cursor, compiled.norm_mode);
+                    let mut off = self.array_addr(CpArray::Normal, idx);
+                    for vec in &mut v.normal {
+                        *vec = read_vec3_scaled(
+                            mem1,
+                            &mut off,
+                            compiled.norm_fmt,
+                            compiled.norm_scale,
+                        );
+                    }
+                }
+            }
+            VertexCompFormat::NotPresent => {}
+        }
     }
 
     /// Computes physical byte address in MEM1 for `array[index]`.
+    #[inline]
     #[must_use]
     pub const fn array_addr(&self, array: CpArray, index: u32) -> usize {
-        let i = array as usize;
-        self.array_bases[i].wrapping_add(index.wrapping_mul(self.array_strides[i])) as usize
+        self.array_addr_raw(array as usize, index)
+    }
+
+    #[inline]
+    const fn array_addr_raw(&self, array_idx: usize, index: u32) -> usize {
+        self.array_bases[array_idx].wrapping_add(index.wrapping_mul(self.array_strides[array_idx]))
+            as usize
     }
 }
 
@@ -993,18 +1271,30 @@ fn read_u8(buf: &[u8], pos: &mut usize) -> u8 {
 
 #[inline]
 fn read_u16_be(buf: &[u8], pos: &mut usize) -> u16 {
-    let b0 = read_u8(buf, pos);
-    let b1 = read_u8(buf, pos);
-    u16::from_be_bytes([b0, b1])
+    let p = *pos;
+    if let Some(s) = buf.get(p..p + 2) {
+        *pos = p + 2;
+        u16::from_be_bytes([s[0], s[1]])
+    } else {
+        let b0 = read_u8(buf, pos);
+        let b1 = read_u8(buf, pos);
+        u16::from_be_bytes([b0, b1])
+    }
 }
 
 #[inline]
 fn read_u32_be(buf: &[u8], pos: &mut usize) -> u32 {
-    let b0 = read_u8(buf, pos);
-    let b1 = read_u8(buf, pos);
-    let b2 = read_u8(buf, pos);
-    let b3 = read_u8(buf, pos);
-    u32::from_be_bytes([b0, b1, b2, b3])
+    let p = *pos;
+    if let Some(s) = buf.get(p..p + 4) {
+        *pos = p + 4;
+        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    } else {
+        let b0 = read_u8(buf, pos);
+        let b1 = read_u8(buf, pos);
+        let b2 = read_u8(buf, pos);
+        let b3 = read_u8(buf, pos);
+        u32::from_be_bytes([b0, b1, b2, b3])
+    }
 }
 
 #[inline]
@@ -1025,6 +1315,111 @@ fn read_component(buf: &[u8], pos: &mut usize, fmt: ComponentFormat) -> f32 {
         ComponentFormat::Short => f32::from(read_u16_be(buf, pos) as i16),
         ComponentFormat::Float => f32::from_bits(read_u32_be(buf, pos)),
     }
+}
+
+#[inline]
+fn read_vec2_scaled(buf: &[u8], pos: &mut usize, fmt: ComponentFormat, scale: f32) -> [f32; 2] {
+    let p = *pos;
+    match fmt {
+        ComponentFormat::Short => {
+            if let Some(s) = buf.get(p..p + 4) {
+                *pos = p + 4;
+                return [
+                    f32::from(i16::from_be_bytes([s[0], s[1]])) * scale,
+                    f32::from(i16::from_be_bytes([s[2], s[3]])) * scale,
+                ];
+            }
+        }
+        ComponentFormat::Float => {
+            if let Some(s) = buf.get(p..p + 8) {
+                *pos = p + 8;
+                return [
+                    f32::from_bits(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) * scale,
+                    f32::from_bits(u32::from_be_bytes([s[4], s[5], s[6], s[7]])) * scale,
+                ];
+            }
+        }
+        ComponentFormat::UShort => {
+            if let Some(s) = buf.get(p..p + 4) {
+                *pos = p + 4;
+                return [
+                    f32::from(u16::from_be_bytes([s[0], s[1]])) * scale,
+                    f32::from(u16::from_be_bytes([s[2], s[3]])) * scale,
+                ];
+            }
+        }
+        ComponentFormat::Byte => {
+            if let Some(s) = buf.get(p..p + 2) {
+                *pos = p + 2;
+                return [f32::from(s[0] as i8) * scale, f32::from(s[1] as i8) * scale];
+            }
+        }
+        ComponentFormat::UByte => {
+            if let Some(s) = buf.get(p..p + 2) {
+                *pos = p + 2;
+                return [f32::from(s[0]) * scale, f32::from(s[1]) * scale];
+            }
+        }
+    }
+    [read_component(buf, pos, fmt) * scale, read_component(buf, pos, fmt) * scale]
+}
+
+#[inline]
+fn read_vec3_scaled(buf: &[u8], pos: &mut usize, fmt: ComponentFormat, scale: f32) -> [f32; 3] {
+    let p = *pos;
+    match fmt {
+        ComponentFormat::Short => {
+            if let Some(s) = buf.get(p..p + 6) {
+                *pos = p + 6;
+                return [
+                    f32::from(i16::from_be_bytes([s[0], s[1]])) * scale,
+                    f32::from(i16::from_be_bytes([s[2], s[3]])) * scale,
+                    f32::from(i16::from_be_bytes([s[4], s[5]])) * scale,
+                ];
+            }
+        }
+        ComponentFormat::Float => {
+            if let Some(s) = buf.get(p..p + 12) {
+                *pos = p + 12;
+                return [
+                    f32::from_bits(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) * scale,
+                    f32::from_bits(u32::from_be_bytes([s[4], s[5], s[6], s[7]])) * scale,
+                    f32::from_bits(u32::from_be_bytes([s[8], s[9], s[10], s[11]])) * scale,
+                ];
+            }
+        }
+        ComponentFormat::UShort => {
+            if let Some(s) = buf.get(p..p + 6) {
+                *pos = p + 6;
+                return [
+                    f32::from(u16::from_be_bytes([s[0], s[1]])) * scale,
+                    f32::from(u16::from_be_bytes([s[2], s[3]])) * scale,
+                    f32::from(u16::from_be_bytes([s[4], s[5]])) * scale,
+                ];
+            }
+        }
+        ComponentFormat::Byte => {
+            if let Some(s) = buf.get(p..p + 3) {
+                *pos = p + 3;
+                return [
+                    f32::from(s[0] as i8) * scale,
+                    f32::from(s[1] as i8) * scale,
+                    f32::from(s[2] as i8) * scale,
+                ];
+            }
+        }
+        ComponentFormat::UByte => {
+            if let Some(s) = buf.get(p..p + 3) {
+                *pos = p + 3;
+                return [f32::from(s[0]) * scale, f32::from(s[1]) * scale, f32::from(s[2]) * scale];
+            }
+        }
+    }
+    [
+        read_component(buf, pos, fmt) * scale,
+        read_component(buf, pos, fmt) * scale,
+        read_component(buf, pos, fmt) * scale,
+    ]
 }
 
 /// Expands a 4-bit component to 8 bits (`0xF -> 0xFF`).

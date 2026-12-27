@@ -93,15 +93,27 @@ impl FifoBuffer {
         &self.bytes[self.read_pos..]
     }
 
-    /// Advances the read cursor by `n` consumed bytes.
-    pub fn consume(&mut self, n: usize) {
+    /// Advances the read cursor by `n` consumed bytes during a drain loop.
+    #[inline]
+    pub fn advance(&mut self, n: usize) {
         self.read_pos = (self.read_pos + n).min(self.bytes.len());
+    }
+
+    /// Reclaims consumed buffer prefix once a drain loop finishes.
+    #[inline]
+    pub fn finish_drain(&mut self) {
         if self.read_pos == self.bytes.len() {
             self.bytes.clear();
             self.read_pos = 0;
         } else if self.read_pos >= 4096 && self.read_pos * 2 >= self.bytes.len() {
             self.compact();
         }
+    }
+
+    /// Advances the read cursor by `n` consumed bytes and compacts if needed.
+    pub fn consume(&mut self, n: usize) {
+        self.advance(n);
+        self.finish_drain();
     }
 
     fn compact(&mut self) {
@@ -203,13 +215,19 @@ impl GxFrontend {
     /// complete commands into `sink`, retaining any trailing partial command.
     pub fn submit_fifo_to<S: GxEventSink>(&mut self, bytes: &[u8], mem1: &mut [u8], sink: &mut S) {
         self.state.fifo.push(bytes);
+        self.drain_fifo(mem1, sink);
+    }
+
+    #[inline]
+    fn drain_fifo<S: GxEventSink>(&mut self, mem1: &mut [u8], sink: &mut S) {
         loop {
             let consumed = self.step_fifo_slice(mem1, sink);
             if consumed == 0 {
                 break;
             }
-            self.state.fifo.consume(consumed);
+            self.state.fifo.advance(consumed);
         }
+        self.state.fifo.finish_drain();
     }
 
     /// Drains the CP ring buffer in MEM1 from `fifo_read_ptr` while `GPReadEnable`
@@ -225,29 +243,53 @@ impl GxFrontend {
             return;
         }
 
-        let mut chunk = [0u8; 32];
+        let bp_enabled = (self.state.cp.ctrl & ctrl_bits::BP_ENABLE) != 0;
+        let bp_addr = self.state.cp.fifo_breakpoint;
+        let mem_len = mem1.len();
+
         while self.state.cp.fifo_rw_distance >= 32 {
-            if (self.state.cp.ctrl & ctrl_bits::BP_ENABLE) != 0
-                && self.state.cp.fifo_read_ptr == self.state.cp.fifo_breakpoint
-            {
+            let read_ptr = self.state.cp.fifo_read_ptr;
+            if bp_enabled && read_ptr == bp_addr {
                 self.state.cp.status |= status_bits::BREAKPOINT;
                 break;
             }
-            let rptr = (self.state.cp.fifo_read_ptr as usize) % mem1.len();
-            let avail = (mem1.len() - rptr).min(32);
-            chunk[..avail].copy_from_slice(&mem1[rptr..rptr + avail]);
-            if avail < 32 {
-                chunk[avail..].fill(0);
+
+            // Batch contiguous 32-byte MEM1 ring bursts up to ring wrap, breakpoint,
+            // MEM1 end, or 4 KiB to avoid per-burst FIFO push/dispatch overhead.
+            let rw_aligned = self.state.cp.fifo_rw_distance & !31;
+            let to_end = if read_ptr <= end { (end - read_ptr).saturating_add(32) } else { 32 };
+            let to_bp = if bp_enabled && bp_addr > read_ptr && bp_addr <= end {
+                (bp_addr - read_ptr) & !31
+            } else {
+                u32::MAX
+            };
+            let rptr = (read_ptr as usize) % mem_len;
+            let to_mem_end = mem_len - rptr;
+
+            if to_mem_end < 32 {
+                let mut chunk = [0u8; 32];
+                chunk[..to_mem_end].copy_from_slice(&mem1[rptr..rptr + to_mem_end]);
+                self.state.cp.fifo_read_ptr =
+                    if read_ptr == end { base } else { read_ptr.wrapping_add(32) & CP_ADDR_MASK };
+                self.state.cp.fifo_rw_distance -= 32;
+                self.submit_fifo_to(&chunk, mem1, sink);
+                continue;
             }
 
-            if self.state.cp.fifo_read_ptr == end {
-                self.state.cp.fifo_read_ptr = base;
+            let max_span =
+                rw_aligned.min(to_end).min(to_bp).min((to_mem_end & !31) as u32).clamp(32, 4096);
+            let span = max_span as usize;
+
+            let next_ptr = if read_ptr.saturating_add(max_span) == end.saturating_add(32) {
+                base
             } else {
-                self.state.cp.fifo_read_ptr =
-                    self.state.cp.fifo_read_ptr.wrapping_add(32) & CP_ADDR_MASK;
-            }
-            self.state.cp.fifo_rw_distance -= 32;
-            self.submit_fifo_to(&chunk, mem1, sink);
+                read_ptr.wrapping_add(max_span) & CP_ADDR_MASK
+            };
+            self.state.cp.fifo_read_ptr = next_ptr;
+            self.state.cp.fifo_rw_distance -= max_span;
+
+            self.state.fifo.push(&mem1[rptr..rptr + span]);
+            self.drain_fifo(mem1, sink);
         }
         self.state.cp.refresh_watermarks();
     }
@@ -305,11 +347,7 @@ impl GxFrontend {
                     return 0;
                 }
                 let words = &self.state.fifo.unread()[5..total];
-                // Copy into small stack buffer to release immutable borrow on fifo.
-                let mut stack_buf = [0u8; 64];
-                let len = words.len().min(64);
-                stack_buf[..len].copy_from_slice(&words[..len]);
-                self.state.xf.load_xf_regs(base_addr, count, &stack_buf[..len]);
+                self.state.xf.load_xf_regs(base_addr, count, words);
                 total
             }
             opcode::LOAD_INDX_A
@@ -356,14 +394,14 @@ impl GxFrontend {
                 if avail < total {
                     return 0;
                 }
-                self.vertex_scratch.clear();
                 let vtx_bytes = &self.state.fifo.unread()[3..total];
-                for i in 0..num_verts {
-                    let start = i * vtx_size;
-                    let v =
-                        self.state.cp.decode_vertex(&vtx_bytes[start..start + vtx_size], vat, mem1);
-                    self.vertex_scratch.push(v);
-                }
+                self.state.cp.decode_vertices_into(
+                    vtx_bytes,
+                    num_verts,
+                    vat,
+                    mem1,
+                    &mut self.vertex_scratch,
+                );
                 sink.on_draw(
                     DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
                     &self.state.cp,
@@ -451,10 +489,11 @@ impl GxFrontend {
                 if avail < total {
                     return 0;
                 }
-                let mut stack_buf = [0u8; 64];
-                let len = (usize::from(count) * 4).min(64);
-                stack_buf[..len].copy_from_slice(&data[5..5 + len]);
-                self.state.xf.load_xf_regs(base_addr, count, &stack_buf[..len]);
+                self.state.xf.load_xf_regs(
+                    base_addr,
+                    count,
+                    &self.dl_scratch[pos + 5..pos + total],
+                );
                 total
             }
             opcode::LOAD_INDX_A
@@ -497,16 +536,14 @@ impl GxFrontend {
                 if avail < total {
                     return 0;
                 }
-                self.vertex_scratch.clear();
-                for i in 0..num_verts {
-                    let start = pos + 3 + i * vtx_size;
-                    let v = self.state.cp.decode_vertex(
-                        &self.dl_scratch[start..start + vtx_size],
-                        vat,
-                        mem1,
-                    );
-                    self.vertex_scratch.push(v);
-                }
+                let vtx_bytes = &self.dl_scratch[pos + 3..pos + total];
+                self.state.cp.decode_vertices_into(
+                    vtx_bytes,
+                    num_verts,
+                    vat,
+                    mem1,
+                    &mut self.vertex_scratch,
+                );
                 sink.on_draw(
                     DrawPacket { primitive: prim, vat, vertices: &self.vertex_scratch },
                     &self.state.cp,
@@ -560,7 +597,7 @@ impl GxFrontend {
                         self.state.pe.bbox_active = false;
                     }
                     sink.on_efb_copy(&req, &self.state.bp, &mut self.state.pe, mem1);
-                    if req.clear {
+                    if req.clear && sink.needs_cpu_efb_clear() {
                         self.state.pe.clear_rect(
                             req.src_left,
                             req.src_top,

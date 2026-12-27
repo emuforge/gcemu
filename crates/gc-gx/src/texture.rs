@@ -409,6 +409,14 @@ fn decode_cmpr_texel(src: &[u8], off: usize, px: usize, py: usize) -> [u8; 4] {
     }
 }
 
+#[inline]
+fn write_rgba_pixel(dst_rgba: &mut [u8], x: usize, y: usize, width: usize, rgba: [u8; 4]) {
+    let off = (y * width + x) * 4;
+    if off + 4 <= dst_rgba.len() {
+        dst_rgba[off..off + 4].copy_from_slice(&rgba);
+    }
+}
+
 /// Decodes an entire Flipper block-tiled texture into linear `RGBA8888` bytes (`width * height * 4`).
 pub fn decode_texture(
     dst_rgba: &mut [u8],
@@ -419,12 +427,317 @@ pub fn decode_texture(
     tlut: &[u8],
     tlut_fmt: TlutFormat,
 ) {
-    for y in 0..height {
-        for x in 0..width {
-            let rgba = decode_texel(src, x, y, width, format, tlut, tlut_fmt);
-            let off = (y * width + x) * 4;
-            if off + 4 <= dst_rgba.len() {
-                dst_rgba[off..off + 4].copy_from_slice(&rgba);
+    if width == 0 || height == 0 || dst_rgba.is_empty() {
+        return;
+    }
+    let bw = format.block_width();
+    let bh = format.block_height();
+    let blocks_x = width.div_ceil(bw);
+    let blocks_y = height.div_ceil(bh);
+
+    match format {
+        TextureFormat::Cmpr => {
+            for by in 0..blocks_y {
+                let y_base = by * 8;
+                for bx in 0..blocks_x {
+                    let x_base = bx * 8;
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for sub_y in 0..2 {
+                        let sy_base = y_base + sub_y * 4;
+                        if sy_base >= height {
+                            continue;
+                        }
+                        for sub_x in 0..2 {
+                            let sx_base = x_base + sub_x * 4;
+                            if sx_base >= width {
+                                continue;
+                            }
+                            let off = blk_off + (sub_y * 2 + sub_x) * 8;
+                            let c0 = u16::from_be_bytes([
+                                src.get(off).copied().unwrap_or(0),
+                                src.get(off + 1).copied().unwrap_or(0),
+                            ]);
+                            let c1 = u16::from_be_bytes([
+                                src.get(off + 2).copied().unwrap_or(0),
+                                src.get(off + 3).copied().unwrap_or(0),
+                            ]);
+                            let rgb0 = decode_rgb565(c0);
+                            let rgb1 = decode_rgb565(c1);
+                            let pal = if c0 > c1 {
+                                [
+                                    rgb0,
+                                    rgb1,
+                                    [
+                                        dxt_blend(rgb1[0], rgb0[0]),
+                                        dxt_blend(rgb1[1], rgb0[1]),
+                                        dxt_blend(rgb1[2], rgb0[2]),
+                                        255,
+                                    ],
+                                    [
+                                        dxt_blend(rgb0[0], rgb1[0]),
+                                        dxt_blend(rgb0[1], rgb1[1]),
+                                        dxt_blend(rgb0[2], rgb1[2]),
+                                        255,
+                                    ],
+                                ]
+                            } else {
+                                let mid_r = ((u16::from(rgb0[0]) + u16::from(rgb1[0])) >> 1) as u8;
+                                let mid_g = ((u16::from(rgb0[1]) + u16::from(rgb1[1])) >> 1) as u8;
+                                let mid_b = ((u16::from(rgb0[2]) + u16::from(rgb1[2])) >> 1) as u8;
+                                [rgb0, rgb1, [mid_r, mid_g, mid_b, 255], [mid_r, mid_g, mid_b, 0]]
+                            };
+                            let y_max = (height - sy_base).min(4);
+                            let x_max = (width - sx_base).min(4);
+                            for py in 0..y_max {
+                                let line = src.get(off + 4 + py).copied().unwrap_or(0);
+                                let row_off = ((sy_base + py) * width + sx_base) * 4;
+                                if row_off + x_max * 4 <= dst_rgba.len() {
+                                    for px in 0..x_max {
+                                        let sel = ((line >> (6 - (px * 2))) & 3) as usize;
+                                        let dst_off = row_off + px * 4;
+                                        dst_rgba[dst_off..dst_off + 4].copy_from_slice(&pal[sel]);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::Rgb5A3 => {
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 4;
+                    let x_max = (width - x_base).min(4);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let off = src_row + lx * 2;
+                                let val = u16::from_be_bytes([
+                                    src.get(off).copied().unwrap_or(0),
+                                    src.get(off + 1).copied().unwrap_or(0),
+                                ]);
+                                let rgba = decode_rgb5a3(val);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&rgba);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::Rgb565 => {
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 4;
+                    let x_max = (width - x_base).min(4);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let off = src_row + lx * 2;
+                                let val = u16::from_be_bytes([
+                                    src.get(off).copied().unwrap_or(0),
+                                    src.get(off + 1).copied().unwrap_or(0),
+                                ]);
+                                let rgba = decode_rgb565(val);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&rgba);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::Rgba8 => {
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 4;
+                    let x_max = (width - x_base).min(4);
+                    let blk_off = (by * blocks_x + bx) * 64;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let base = src_row + lx * 2;
+                                let a = src.get(base).copied().unwrap_or(0);
+                                let r = src.get(base + 1).copied().unwrap_or(0);
+                                let g = src.get(base + 32).copied().unwrap_or(0);
+                                let b = src.get(base + 33).copied().unwrap_or(0);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&[r, g, b, a]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::C8 => {
+            let mut pal = [[0u8; 4]; 256];
+            for (i, slot) in pal.iter_mut().enumerate() {
+                *slot = decode_tlut_entry(tlut, i, tlut_fmt);
+            }
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 8;
+                    let x_max = (width - x_base).min(8);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let idx = src.get(src_row + lx).copied().unwrap_or(0) as usize;
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&pal[idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::C4 => {
+            let mut pal = [[0u8; 4]; 16];
+            for (i, slot) in pal.iter_mut().enumerate() {
+                *slot = decode_tlut_entry(tlut, i, tlut_fmt);
+            }
+            for by in 0..blocks_y {
+                let y_base = by * 8;
+                let y_max = (height - y_base).min(8);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 8;
+                    let x_max = (width - x_base).min(8);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 4;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let byte = src.get(src_row + (lx >> 1)).copied().unwrap_or(0);
+                                let idx =
+                                    if (lx & 1) == 0 { byte >> 4 } else { byte & 0x0F } as usize;
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&pal[idx]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::I4 => {
+            for by in 0..blocks_y {
+                let y_base = by * 8;
+                let y_max = (height - y_base).min(8);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 8;
+                    let x_max = (width - x_base).min(8);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 4;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let byte = src.get(src_row + (lx >> 1)).copied().unwrap_or(0);
+                                let nib = if (lx & 1) == 0 { byte >> 4 } else { byte & 0x0F };
+                                let i = convert_4_to_8(nib);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&[i, i, i, i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::I8 => {
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 8;
+                    let x_max = (width - x_base).min(8);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let i = src.get(src_row + lx).copied().unwrap_or(0);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&[i, i, i, i]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::Ia4 => {
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 8;
+                    let x_max = (width - x_base).min(8);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let byte = src.get(src_row + lx).copied().unwrap_or(0);
+                                let a = convert_4_to_8(byte >> 4);
+                                let i = convert_4_to_8(byte & 0x0F);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&[i, i, i, a]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::Ia8 => {
+            for by in 0..blocks_y {
+                let y_base = by * 4;
+                let y_max = (height - y_base).min(4);
+                for bx in 0..blocks_x {
+                    let x_base = bx * 4;
+                    let x_max = (width - x_base).min(4);
+                    let blk_off = (by * blocks_x + bx) * 32;
+                    for ly in 0..y_max {
+                        let src_row = blk_off + ly * 8;
+                        let dst_row = ((y_base + ly) * width + x_base) * 4;
+                        if dst_row + x_max * 4 <= dst_rgba.len() {
+                            for lx in 0..x_max {
+                                let off = src_row + lx * 2;
+                                let a = src.get(off).copied().unwrap_or(0);
+                                let i = src.get(off + 1).copied().unwrap_or(0);
+                                let d = dst_row + lx * 4;
+                                dst_rgba[d..d + 4].copy_from_slice(&[i, i, i, a]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        TextureFormat::C14X2 => {
+            for y in 0..height {
+                for x in 0..width {
+                    let rgba = decode_texel(src, x, y, width, format, tlut, tlut_fmt);
+                    write_rgba_pixel(dst_rgba, x, y, width, rgba);
+                }
             }
         }
     }

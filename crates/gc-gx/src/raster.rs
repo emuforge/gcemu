@@ -544,6 +544,10 @@ impl SoftwareRenderer {
 }
 
 impl GxEventSink for SoftwareRenderer {
+    fn needs_cpu_efb_clear(&self) -> bool {
+        true
+    }
+
     fn on_draw(
         &mut self,
         packet: DrawPacket<'_>,

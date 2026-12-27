@@ -27,7 +27,8 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
   watermarks (`lo = 0`, `hi = 0x03FF_FFE0`) while preserving `VCD`, `VAT 0..7`, array bases/strides,
   matrix indices, and FIFO pointer registers.
 - **GP FIFO opcodes (`fifo.rs`):** Streaming byte reassembly across arbitrary 32-byte Write Gather
-  Pipe bursts (`FifoBuffer`) plus MEM1 ring-buffer draining (`process_gp_fifo_to`):
+  Pipe bursts (`FifoBuffer`) plus MEM1 ring-buffer draining (`process_gp_fifo_to`, batching
+  contiguous ring spans up to wrap, breakpoint, or 4 KiB per push):
   - `NOP` (`0x00`), `LOAD_CP_REG` (`0x08`), `LOAD_XF_REG` (`0x10`)
   - `LOAD_INDX_A/B/C/D` (`0x20`, `0x28`, `0x30`, `0x38`) indexed XF loads from MEM1
   - `CALL_DL` (`0x40`) 32-byte aligned display lists from MEM1 (non-nesting per hardware)
@@ -39,12 +40,19 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
   `U8`/`S8`/`U16`/`S16`/`F32` with `PosFrac` and `ByteDequant`), normals and NTB frames
   (including `NormalIndex3` triple-indexed NTB), color channels 0 and 1 (`RGB565`, `RGB888`,
   `RGB888x`, `RGBA4444`, `RGBA6666`, `RGBA8888`), and up to 8 texture coordinates (`S`/`ST`).
+  `CpState` precompiles each `VAT` (`0..7`) into a compact descriptor on `VCD`/`VAT` updates and
+  savestate loads so `vertex_size()` is O(1) and `decode_vertices_into()` decodes whole draw
+  batches without per-vertex bitfield re-parsing or float divisions.
 
 ### 2. Transform Unit (`XF`)
 
 - **Matrix and Light RAM (`xf.rs`):** 256-float position/texture matrix RAM (`0x0000..0x0100`),
   96-float normal matrix RAM (`0x0400..0x0460`), 256-float dual-texgen post-matrix RAM
-  (`0x0500..0x0600`), and 8 hardware light objects (`0x0600..0x0680`).
+  (`0x0500..0x0600`), and 8 hardware light objects (`0x0600..0x0680`). `XfState` maintains a
+  derived active-path cache (active color/alpha channels, pre-decoded light masks, and texgen
+  descriptors including identity dual-texgen post-matrix skipping, rebuilt on register writes and
+  savestate loads) so `transform_vertex` skips normal and NTB transforms when neither lighting nor
+  Emboss bump mapping requires them and iterates only enabled light bits.
 - **Vertex Lighting:** Two independent color and alpha channels supporting vertex vs register
   material/ambient sources, 8-light masks, `DiffuseFunc` (`None`, `Sign`, `Clamp`),
   `AttenuationFunc` (`None`, `Spec`, `Dir`, `Spot`), and Flipper integer scaling
@@ -62,11 +70,13 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
 - **BP state and `TMEM` (`bp.rs`):** Full 256-register BP bank with `BPMEM_BP_MASK` (`0xFE`)
   one-shot bit masking, 8 texture units, 1 MiB `TMEM`, `BPMEM_LOADTLUT0/1` palette DMA, and
   `BPMEM_PRELOAD_MODE` even/odd tile preloading.
-- **Block-tiled Texture Formats (`texture.rs`):** Decodes all GameCube formats: `I4` (8x8),
-  `I8` (8x4), `IA4` (8x4), `IA8` (4x4), `RGB565` (4x4), `RGB5A3` (4x4), `RGBA8` (4x4 split AR+GB),
-  paletted `C4` (8x8), `C8` (8x4), `C14X2` (4x4) with `IA8`/`RGB565`/`RGB5A3` TLUTs in TMEM, and
-  `CMPR` (GameCube DXT1 variant with 3/8-5/8 blend and midpoint alpha-0 texels). Supports `Clamp`,
-  `Repeat`, and `Mirror` wrap modes, nearest/bilinear filtering, and mipmap LOD selection.
+- **Block-tiled Texture Formats (`texture.rs`):** Decodes all GameCube formats (`decode_texture`
+  decodes block-by-block with per-sub-block `CMPR` palettes and per-texture `C4`/`C8` TLUT tables):
+  `I4` (8x8), `I8` (8x4), `IA4` (8x4), `IA8` (4x4), `RGB565` (4x4), `RGB5A3` (4x4), `RGBA8` (4x4
+  split AR+GB), paletted `C4` (8x8), `C8` (8x4), `C14X2` (4x4) with `IA8`/`RGB565`/`RGB5A3` TLUTs
+  in TMEM, and `CMPR` (GameCube DXT1 variant with 3/8-5/8 blend and midpoint alpha-0 texels).
+  Supports `Clamp`, `Repeat`, and `Mirror` wrap modes, nearest/bilinear filtering, and mipmap LOD
+  selection.
 - **16-Stage `TEV` (`tev.rs`):** Exact Flipper integer color and alpha combiners (regular and
   compare modes `R8`/`GR16`/`BGR24`/`RGB8`/`A8`, `GT`/`EQ`, bias `0`/`+0.5`/`-0.5`, scale
   `1`/`2`/`4`/`0.5`, 8-bit or signed 11-bit clamping), 4 RGBA swap tables, `TEV_REGISTER 0..3`
@@ -99,7 +109,9 @@ The Nintendo GameCube's Flipper ASIC integrates the full fixed-function 3D graph
 
 `GxFrontend::submit_fifo_to` and `GxFrontend::process_gp_fifo_to` decode all CP/XF/BP/PE state and
 emit zero-allocation [`DrawPacket`], [`EfbCopyRequest`], TMEM/TLUT, and PE synchronization events
-to any `impl GxEventSink`. `SoftwareRenderer` implements `GxEventSink` directly; `gc-gx-vk`
+to any `impl GxEventSink`. `GxEventSink::needs_cpu_efb_clear` defaults to `false` so hardware
+backends such as `gc-gx-vk` skip redundant CPU-side `640x528` EFB clears while `SoftwareRenderer`
+overrides it to `true`. `SoftwareRenderer` implements `GxEventSink` directly; `gc-gx-vk`
 (Layer 2) plugs into the exact same hook without duplicating FIFO or vertex parsing.
 
 ## Savestate Layout

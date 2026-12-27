@@ -135,6 +135,14 @@ pub trait GxEventSink {
 
     /// Invoked on `BPMEM_SETDRAWDONE` (`0x45`, low byte `0x02`).
     fn on_draw_done(&mut self) {}
+
+    /// Returns `true` if this sink renders into `PeState`'s CPU EFB buffers and
+    /// requires `GxFrontend` to run `PeState::clear_rect` when an EFB copy has
+    /// `clear = 1`. Hardware backends (such as `gc-gx-vk`) clear their own GPU
+    /// EFB attachments and skip the 640x528 CPU EFB clear automatically.
+    fn needs_cpu_efb_clear(&self) -> bool {
+        false
+    }
 }
 
 /// No-op [`GxEventSink`] useful for pure state parsing or benchmarks.
