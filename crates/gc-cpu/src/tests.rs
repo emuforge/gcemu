@@ -685,7 +685,7 @@ fn timebase_decrementer_external_irq_syscall_and_rfi() {
     let mut bus = TestBus::new(0x10000);
     let mut cpu = cpu_at(0x1000);
     cpu.msr = msr_bits::EE;
-    cpu.set_decrementer(2); // fires after (2 + 1) * 12 = 36 cycles
+    cpu.set_decrementer(2); // fires after 2 * 12 = 24 cycles
 
     let mut code = vec![(17 << 26) | 2]; // sc
     code.resize(50, d_form(24, 0, 0, 0)); // nops
@@ -712,6 +712,7 @@ fn timebase_decrementer_external_irq_syscall_and_rfi() {
     cpu.run_slice(&mut bus, 45);
     assert_eq!(cpu.gpr[21], 1);
     assert_eq!(cpu.timebase(), cpu.cycles / TIMER_RATIO);
+    assert_eq!(cpu.next_event(), u64::MAX);
 
     bus.ext_irq = true;
     cpu.step(&mut bus);
@@ -727,6 +728,49 @@ fn timebase_decrementer_external_irq_syscall_and_rfi() {
     cpu.step(&mut bus);
     assert_eq!(cpu.pc, 0x0700);
     assert_ne!(cpu.spr[spr::SRR1] & prog_cause::PRIVILEGED, 0);
+}
+
+#[test]
+fn decrementer_negative_disables_event_and_non_negative_schedules_exact_ticks() {
+    let mut bus = TestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::EE;
+
+    // Power-on default DEC = 0xFFFF_FFFF must not schedule a spurious 106 s event.
+    assert_eq!(cpu.next_event(), u64::MAX);
+
+    // Non-negative value schedules at exact `cycles + value * TIMER_RATIO`.
+    cpu.set_decrementer(10);
+    assert_eq!(cpu.next_event(), 10 * TIMER_RATIO);
+
+    // Negative value (bit 31 == 1) clears/disables pending DEC event instead of wrapping.
+    cpu.set_decrementer(0xFFFF_FFFF);
+    assert_eq!(cpu.next_event(), u64::MAX);
+    cpu.set_decrementer(0x8000_0000);
+    assert_eq!(cpu.next_event(), u64::MAX);
+
+    // Advancing past a full 2^32-tick period with negative DEC must never fire a spurious 0x0900.
+    cpu.cycles = (1u64 << 32) * TIMER_RATIO + 1000;
+    bus.write_code(0x1000, &[d_form(24, 0, 0, 0)]); // nop
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, 0x1004);
+    assert_eq!(cpu.exceptions & crate::exc_bits::DECREMENTER, 0);
+
+    // Exact timing check: DEC = 5 fires after exactly 5 * 12 = 60 cycles, and disables afterward.
+    let mut cpu2 = cpu_at(0x1000);
+    cpu2.msr = msr_bits::EE;
+    let mut nops = vec![d_form(24, 0, 0, 0); 80];
+    nops[0] = d_form(24, 0, 0, 0);
+    bus.write_code(0x1000, &nops);
+    // DEC handler at 0x0900: addi r21, r21, 1; rfi
+    bus.write_code(0x0900, &[d_form(14, 21, 21, 1), x_form(19, 0, 0, 0, 50, false)]);
+    cpu2.set_decrementer(5);
+    assert_eq!(cpu2.next_event(), 60);
+    cpu2.run_slice(&mut bus, 59);
+    assert_eq!(cpu2.gpr[21], 0);
+    cpu2.run_slice(&mut bus, 65);
+    assert_eq!(cpu2.gpr[21], 1);
+    assert_eq!(cpu2.next_event(), u64::MAX);
 }
 
 #[test]

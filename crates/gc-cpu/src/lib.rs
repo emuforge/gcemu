@@ -18,7 +18,7 @@ pub mod wait;
 
 use forge_state::{StateIo, Stateful};
 use gc_types::map::{GX_FIFO_PHYSICAL_BASE, LOCKED_L1_SIZE};
-use gc_types::{Bus, Cost, Cycle, TIMER_RATIO};
+use gc_types::{Bus, Cost, Cycle};
 
 use crate::load_store::AddrMode;
 use crate::mmu::{BAT_PAGE_COUNT, TLB_SETS, WGP_BUFFER_SIZE};
@@ -129,7 +129,7 @@ impl Gekko {
             tb_base_cycle: 0,
             dec_value: u32::MAX,
             dec_base_cycle: 0,
-            dec_fire_cycle: (1u64 << 32) * TIMER_RATIO,
+            dec_fire_cycle: u64::MAX,
             pagetable_base: 0,
             pagetable_mask: 0,
             tlb: Box::new([[TlbSet::INVALID; TLB_SETS]; 2]),
@@ -177,7 +177,7 @@ impl Gekko {
         self.tb_base_cycle = 0;
         self.dec_value = u32::MAX;
         self.dec_base_cycle = 0;
-        self.dec_fire_cycle = (1u64 << 32) * TIMER_RATIO;
+        self.dec_fire_cycle = u64::MAX;
 
         self.pagetable_base = 0;
         self.pagetable_mask = 0;

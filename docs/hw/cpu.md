@@ -21,10 +21,13 @@ All timing uses the single 486 MHz Gekko `Cycle` counter (`gc_types::clock`):
 - **Timebase (`TBU`/`TBL`):** Derived lazily from `(cycles - tb_base_cycle) / 12 + tb_base_value`.
   Readable in user mode via `mftb` (SPR 268/269) and writable in supervisor mode via `mtspr`
   (SPR 284/285).
-- **Decrementer (`DEC`):** Counts down at 40.5 MHz. Crossing `0x0000_0000 -> 0xFFFF_FFFF` (or a
-  software `mtspr DEC` transitioning bit 31 from `0` to `1`) latches the Decrementer exception
-  (`0x0900`), delivered once `MSR.EE == 1`. `Gekko::next_event()` reports the exact next `DEC`
-  fire cycle to the scheduler.
+- **Decrementer (`DEC`):** Counts down at 40.5 MHz. Writing a non-negative value (`bit 31 == 0`)
+  schedules a one-shot Decrementer exception (`0x0900`) at `cycles + value * 12` (matching
+  Dolphin's `SystemTimers::DecrementerSet`), delivered once `MSR.EE == 1`. Writing a negative
+  value (`bit 31 == 1`, such as `0xFFFF_FFFF`) disables the pending event (`next_event() == u64::MAX`)
+  instead of scheduling a 106-second wrap, while software `mtspr DEC` transitions from `bit 31 == 0`
+  to `1` latch `0x0900` immediately. `Gekko::next_event()` reports the exact next `DEC` fire cycle
+  (or `u64::MAX` when disabled) to the scheduler.
 
 ## Instruction Set Coverage
 

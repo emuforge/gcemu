@@ -35,7 +35,9 @@ impl Gekko {
         self.dec_value.wrapping_sub(elapsed as u32)
     }
 
-    /// Loads `DEC` with `value`, scheduling the next 0 -> `0xFFFF_FFFF` exception cycle.
+    /// Loads `DEC` with `value`, scheduling the Decrementer exception cycle when
+    /// `value` is non-negative (`bit 31 == 0`), or disabling pending `DEC` firing
+    /// when `value` is negative (`bit 31 == 1`, matching Dolphin `SystemTimers.cpp`).
     ///
     /// Does not itself trigger the software 0 -> 1 MSB exception; callers of `mtspr DEC`
     /// check that transition explicitly.
@@ -43,29 +45,26 @@ impl Gekko {
     pub const fn set_decrementer(&mut self, value: u32) {
         self.dec_value = value;
         self.dec_base_cycle = self.cycles;
-        // Decrementer exception occurs when DEC decrements from 0x0000_0000 to 0xFFFF_FFFF.
-        let ticks_until_fire = (value as u64) + 1;
-        self.dec_fire_cycle =
-            self.cycles.saturating_add(ticks_until_fire.saturating_mul(TIMER_RATIO));
         self.spr[spr::DEC] = value;
+        if (value & 0x8000_0000) == 0 {
+            self.dec_fire_cycle =
+                self.cycles.saturating_add((value as u64).saturating_mul(TIMER_RATIO));
+        } else {
+            self.dec_fire_cycle = u64::MAX;
+        }
     }
 
-    /// Checks whether `DEC` has crossed `0 -> 0xFFFF_FFFF` by `self.cycles` and latches
-    /// [`exc_bits::DECREMENTER`].
+    /// Checks whether a scheduled `DEC` countdown has expired by `self.cycles` and latches
+    /// [`exc_bits::DECREMENTER`] (one-shot until `DEC` is reloaded with a non-negative value).
     #[inline(always)]
     pub(crate) fn sync_decrementer(&mut self) {
-        if self.cycles >= self.dec_fire_cycle {
+        if self.dec_fire_cycle != u64::MAX && self.cycles >= self.dec_fire_cycle {
             self.exceptions |= exc_bits::DECREMENTER;
-            // Advance fire cycle by one full 2^32-tick wrap period (about 106 s).
-            let wrap_cycles = (1u64 << 32) * TIMER_RATIO;
             let current = self.decrementer();
             self.dec_value = current;
             self.dec_base_cycle = self.cycles;
             self.spr[spr::DEC] = current;
-            self.dec_fire_cycle = self.dec_fire_cycle.saturating_add(wrap_cycles);
-            while self.cycles >= self.dec_fire_cycle {
-                self.dec_fire_cycle = self.dec_fire_cycle.saturating_add(wrap_cycles);
-            }
+            self.dec_fire_cycle = u64::MAX;
         }
     }
 
