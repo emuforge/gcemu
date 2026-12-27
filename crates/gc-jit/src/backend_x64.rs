@@ -53,11 +53,12 @@ pub struct CompiledX64Block {
     pub is_self_spin: bool,
 }
 
-/// Emits permanent `x86_64` ABI trampolines (`enter`, `exit`, `dispatch`, `uncompiled`).
+/// Emits permanent `x86_64` ABI trampolines (`enter`, `exit`, `dispatch`, `uncompiled`,
+/// `mmio_read`, `mmio_write`, `l2_smc`).
 ///
 /// Supports both System V AMD64 (`rdi = ctx, rsi = block`) and Win64
 /// (`rcx = ctx, rdx = block`, preserving callee-saved `Xmm6..=Xmm15`).
-pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize) {
+pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, usize) {
     let mut a = Asm::new();
 
     // --- enter(ctx, block_ptr) ---
@@ -109,10 +110,23 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize) {
     a.mov64_rm(Reg::R14, Reg::Rbp, offset_of!(JitContext, limit) as i32);
     a.mov64_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, cycles) as i32);
     a.sub64_rr(Reg::R14, Reg::Rcx);
+
+    // Push a 16-byte sentinel frame for Dolphin's BLR hardware Return Stack Buffer
+    // optimization (`call rel32` + `ret 8`). `[rsp + 8] = u64::MAX` never matches
+    // any valid `(mode << 32) | pc` tag, and `exit` restores `rsp` unconditionally.
+    a.mov64_ri(Reg::Rcx, u64::MAX);
+    a.push_r(Reg::Rcx);
+    a.push_r(Reg::Rcx);
+    a.mov64_mr(Reg::Rbp, offset_of!(JitContext, saved_rsp) as i32, Reg::Rsp);
+    a.mov64_rr(Reg::Rcx, Reg::Rsp);
+    a.sub64_ri(Reg::Rcx, 1024);
+    a.mov64_mr(Reg::Rbp, offset_of!(JitContext, min_rsp) as i32, Reg::Rcx);
     a.jmp_r(Reg::Rax);
 
     // --- exit trampoline ---
     let exit_off = a.len();
+    a.mov64_rm(Reg::Rsp, Reg::Rbp, offset_of!(JitContext, saved_rsp) as i32);
+    a.add64_ri(Reg::Rsp, 16);
     a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, limit) as i32);
     a.sub64_rr(Reg::Rax, Reg::R14);
     a.mov64_mr(Reg::Rbp, offset_of!(JitContext, cycles) as i32, Reg::Rax);
@@ -184,13 +198,435 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize) {
     a.mov32_mi(Reg::Rbp, offset_of!(JitContext, exit_reason) as i32, exit_reason::UNCOMPILED);
     a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
 
+    // --- shared C-ABI save/call/restore helper for MMIO read & write trampolines ---
+    // Expects `eax = phys`, `ecx = kind`, `rdx = cycles_now`, `rbp = ctx`.
+    // When `stack_extra_8` is true, caller pushed 8 extra bytes before calling this helper.
+    let emit_c_abi_call = |a: &mut Asm, fn_off: i32, stack_extra_8: bool| {
+        a.push_r(Reg::Rsi);
+        a.push_r(Reg::Rdi);
+        a.push_r(Reg::R8);
+        a.push_r(Reg::R9);
+        a.push_r(Reg::R10);
+        a.push_r(Reg::R11);
+
+        #[cfg(not(windows))]
+        {
+            let sub_bytes = if stack_extra_8 { 192 } else { 200 };
+            a.sub64_ri(Reg::Rsp, sub_bytes);
+            let xmms = [
+                Xmm::Xmm4,
+                Xmm::Xmm5,
+                Xmm::Xmm6,
+                Xmm::Xmm7,
+                Xmm::Xmm8,
+                Xmm::Xmm9,
+                Xmm::Xmm10,
+                Xmm::Xmm11,
+                Xmm::Xmm12,
+                Xmm::Xmm13,
+                Xmm::Xmm14,
+                Xmm::Xmm15,
+            ];
+            for (i, x) in xmms.into_iter().enumerate() {
+                a.movups_mx(Reg::Rsp, (i as i32) * 16, x);
+            }
+            // SysV args: rdi = ctx, esi = phys, edx = kind, rcx = cycles_now.
+            a.mov64_rr(Reg::Rdi, Reg::Rbp);
+            a.mov32_rr(Reg::Rsi, Reg::Rax);
+            a.mov64_rr(Reg::R8, Reg::Rdx);
+            a.mov32_rr(Reg::Rdx, Reg::Rcx);
+            a.mov64_rr(Reg::Rcx, Reg::R8);
+            a.call_m(Reg::Rbp, fn_off);
+            for (i, x) in xmms.into_iter().enumerate() {
+                a.movups_xm(x, Reg::Rsp, (i as i32) * 16);
+            }
+            a.add64_ri(Reg::Rsp, sub_bytes);
+        }
+
+        #[cfg(windows)]
+        {
+            let sub_bytes = if stack_extra_8 { 64 } else { 72 };
+            a.sub64_ri(Reg::Rsp, sub_bytes);
+            a.movups_mx(Reg::Rsp, 32, Xmm::Xmm4);
+            a.movups_mx(Reg::Rsp, 48, Xmm::Xmm5);
+            // Win64 args: rcx = ctx, edx = phys, r8d = kind, r9 = cycles_now.
+            a.mov64_rr(Reg::R9, Reg::Rdx);
+            a.mov32_rr(Reg::R8, Reg::Rcx);
+            a.mov32_rr(Reg::Rdx, Reg::Rax);
+            a.mov64_rr(Reg::Rcx, Reg::Rbp);
+            a.call_m(Reg::Rbp, fn_off);
+            a.movups_xm(Xmm::Xmm4, Reg::Rsp, 32);
+            a.movups_xm(Xmm::Xmm5, Reg::Rsp, 48);
+            a.add64_ri(Reg::Rsp, sub_bytes);
+        }
+
+        a.pop_r(Reg::R11);
+        a.pop_r(Reg::R10);
+        a.pop_r(Reg::R9);
+        a.pop_r(Reg::R8);
+        a.pop_r(Reg::Rdi);
+        a.pop_r(Reg::Rsi);
+    };
+
+    // --- permanent Fastmem Load trampoline (MMIO + Locked L1 + Polymorphic MEM1) ---
+    // Input: `eax = raw_ea`, `ecx = kind (1=u8, 2=u16, 4=u32, 6=i16)`, `edx = prior_cycles`.
+    // Preserves ALL cached GPRs (`Rbx`, `R15`, `Rsi`, `Rdi`, `R8..R11`), FPRs (`Xmm4..Xmm15`),
+    // and pinned regs (`Rbp`, `R12..R14`). Saves raw `ea` in `[rbp + smc_phys]`.
+    // Output: `edx == 0` -> OK (`eax = host-endian value`, bus_cost subtracted from `R14`);
+    //         `edx == 1` -> fallback to `slow_label`;
+    //         `edx == 2` -> IRQ exit (`rax = val | (bus_cost << 32) | (1 << 63)`).
+    let mmio_read_off = a.len();
+    {
+        let not_mmio = a.label();
+        let check_mem1 = a.label();
+        let slow_ret = a.label();
+        let irq_ret = a.label();
+        let mmio_align_ok = a.label();
+
+        a.mov32_mr(Reg::Rbp, offset_of!(JitContext, smc_phys) as i32, Reg::Rax);
+        a.mov32_mr(Reg::Rbp, offset_of!(JitContext, mmio_val) as i32, Reg::Rdx);
+        let chk_real_mmio = a.label();
+        let mmio_range_ok = a.label();
+        a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mmio_fast_ok) as i32);
+        a.cmp32_ri(Reg::Rdx, 2);
+        a.jcc(Cc::Ne, chk_real_mmio);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xFFFF_8000);
+        a.cmp32_ri(Reg::Rdx, 0xCC00_0000u32 as i32);
+        a.jcc(Cc::E, mmio_range_ok);
+        a.jmp(not_mmio);
+
+        a.bind(chk_real_mmio);
+        a.cmp32_ri(Reg::Rdx, 1);
+        a.jcc(Cc::Ne, not_mmio);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xFFFF_8000);
+        a.cmp32_ri(Reg::Rdx, 0x0C00_0000u32 as i32);
+        a.jcc(Cc::Ne, not_mmio);
+
+        a.bind(mmio_range_ok);
+        // Alignment check for 2-byte / 4-byte MMIO reads.
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::E, mmio_align_ok);
+        let mmio_chk2 = a.label();
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::Ne, mmio_chk2);
+        a.test32_ri(Reg::Rax, 3);
+        a.jcc(Cc::Ne, slow_ret);
+        a.jmp(mmio_align_ok);
+        a.bind(mmio_chk2);
+        a.test32_ri(Reg::Rax, 1);
+        a.jcc(Cc::Ne, slow_ret);
+
+        a.bind(mmio_align_ok);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, limit) as i32);
+        a.sub64_rr(Reg::Rdx, Reg::R14);
+        a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.add64_rr(Reg::Rdx, Reg::Rax);
+        a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+        a.and32_ri(Reg::Rax, 0x0FFF_FFFF);
+        emit_c_abi_call(&mut a, offset_of!(JitContext, mmio_read_fn) as i32, false);
+        a.cmp64_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, slow_ret);
+        a.test64_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::S, irq_ret);
+        a.mov64_rr(Reg::Rdx, Reg::Rax);
+        a.shr64_ri(Reg::Rdx, 32);
+        a.sub64_rr(Reg::R14, Reg::Rdx);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind(irq_ret);
+        a.mov32_ri(Reg::Rdx, 2);
+        a.ret();
+
+        // Not MMIO: check 16 KiB Locked L1 Data Cache (`0xE000_0000..=0xE000_3FFF`).
+        a.bind(not_mmio);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.test64_rr(Reg::Rdx, Reg::Rdx);
+        a.jcc(Cc::E, check_mem1);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xFFFF_C000);
+        a.cmp32_ri(Reg::Rdx, 0xE000_0000u32 as i32);
+        a.jcc(Cc::Ne, check_mem1);
+        let l1_b = a.label();
+        let l1_w = a.label();
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::E, l1_w);
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::E, l1_b);
+        // 2-byte Locked L1 load (aligned)
+        a.test32_ri(Reg::Rax, 1);
+        a.jcc(Cc::Ne, slow_ret);
+        a.and32_ri(Reg::Rax, 0x3FFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.movzx16_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rax);
+        a.rol16_8(Reg::Rax);
+        let l1_h_done = a.label();
+        a.cmp32_ri(Reg::Rcx, 6);
+        a.jcc(Cc::Ne, l1_h_done);
+        a.movsx16_rr(Reg::Rax, Reg::Rax);
+        a.bind(l1_h_done);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(l1_b);
+        a.and32_ri(Reg::Rax, 0x3FFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.movzx8_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(l1_w);
+        a.test32_ri(Reg::Rax, 3);
+        a.jcc(Cc::Ne, slow_ret);
+        a.and32_ri(Reg::Rax, 0x3FFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.mov32_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rax);
+        a.bswap32(Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // Polymorphic MEM1 load on an already-backpatched site.
+        a.bind(check_mem1);
+        a.test32_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::Ns, slow_ret);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xBFFF_FFFF);
+        a.add32_ri(Reg::Rdx, 0x8000_0000u32 as i32);
+        a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_len) as i32);
+        let m1_b = a.label();
+        let m1_w = a.label();
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::E, m1_w);
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::E, m1_b);
+        a.sub32_ri(Reg::Rax, 1);
+        a.cmp32_rr(Reg::Rdx, Reg::Rax);
+        a.jcc(Cc::Ae, slow_ret);
+        a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+        a.movzx16_rm_sib(Reg::Rax, Reg::Rax, Reg::Rdx);
+        a.rol16_8(Reg::Rax);
+        let m1_h_done = a.label();
+        a.cmp32_ri(Reg::Rcx, 6);
+        a.jcc(Cc::Ne, m1_h_done);
+        a.movsx16_rr(Reg::Rax, Reg::Rax);
+        a.bind(m1_h_done);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(m1_b);
+        a.cmp32_rr(Reg::Rdx, Reg::Rax);
+        a.jcc(Cc::Ae, slow_ret);
+        a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+        a.movzx8_rm_sib(Reg::Rax, Reg::Rax, Reg::Rdx);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(m1_w);
+        a.sub32_ri(Reg::Rax, 3);
+        a.cmp32_rr(Reg::Rdx, Reg::Rax);
+        a.jcc(Cc::Ae, slow_ret);
+        a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+        a.mov32_rm_sib(Reg::Rax, Reg::Rax, Reg::Rdx);
+        a.bswap32(Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind(slow_ret);
+        a.mov32_ri(Reg::Rdx, 1);
+        a.ret();
+    }
+
+    // --- permanent Fastmem Store trampoline (Locked L1 + C-ABI MMIO write) ---
+    // Input: `eax = raw_ea` (also saved in `[rbp + smc_phys]`), `[rbp + mmio_val] = val`,
+    //        `ecx = size (1/2/4)`, `edx = prior_cycles`.
+    // Output: `edx == 0` -> OK (bus_cost subtracted from `R14`);
+    //         `edx == 1` -> fallback to `slow_label`;
+    //         `edx == 2` -> IRQ exit (`rax = bus_cost | (1 << 63)`).
+    let mmio_write_off = a.len();
+    {
+        let not_l1 = a.label();
+        let slow_pop = a.label();
+        let slow_nopop = a.label();
+        let irq_nopop = a.label();
+        let mmio_align_ok = a.label();
+
+        a.push_r(Reg::Rdx); // preserve `prior_cycles` and align RSP to 16B!
+
+        // 1. 16 KiB Locked L1 Data Cache (`0xE000_0000..=0xE000_3FFF`).
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.test64_rr(Reg::Rdx, Reg::Rdx);
+        a.jcc(Cc::E, not_l1);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xFFFF_C000);
+        a.cmp32_ri(Reg::Rdx, 0xE000_0000u32 as i32);
+        a.jcc(Cc::Ne, not_l1);
+        let l1_b = a.label();
+        let l1_w = a.label();
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::E, l1_w);
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::E, l1_b);
+        a.test32_ri(Reg::Rax, 1);
+        a.jcc(Cc::Ne, slow_pop);
+        a.and32_ri(Reg::Rax, 0x3FFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.rol16_8(Reg::Rcx);
+        a.mov16_mr_sib(Reg::Rdx, Reg::Rax, Reg::Rcx);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(l1_b);
+        a.and32_ri(Reg::Rax, 0x3FFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.mov8_mr_sib(Reg::Rdx, Reg::Rax, Reg::Rcx);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(l1_w);
+        a.test32_ri(Reg::Rax, 3);
+        a.jcc(Cc::Ne, slow_pop);
+        a.and32_ri(Reg::Rax, 0x3FFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+        a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.bswap32(Reg::Rcx);
+        a.mov32_mr_sib(Reg::Rdx, Reg::Rax, Reg::Rcx);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // 2. Direct C-ABI MMIO write (`0xCC00_0000..=0xCC00_7FFF` or real-mode `0x0C00_0000..=0x0C00_7FFF`).
+        a.bind(not_l1);
+        let chk_real_w = a.label();
+        let mmio_w_range_ok = a.label();
+        a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mmio_fast_ok) as i32);
+        a.cmp32_ri(Reg::Rdx, 2);
+        a.jcc(Cc::Ne, chk_real_w);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xFFFF_8000);
+        a.cmp32_ri(Reg::Rdx, 0xCC00_0000u32 as i32);
+        a.jcc(Cc::E, mmio_w_range_ok);
+        a.jmp(slow_pop);
+
+        a.bind(chk_real_w);
+        a.cmp32_ri(Reg::Rdx, 1);
+        a.jcc(Cc::Ne, slow_pop);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.and32_ri(Reg::Rdx, 0xFFFF_8000);
+        a.cmp32_ri(Reg::Rdx, 0x0C00_0000u32 as i32);
+        a.jcc(Cc::Ne, slow_pop);
+
+        a.bind(mmio_w_range_ok);
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::E, mmio_align_ok);
+        let mmio_chk2 = a.label();
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::Ne, mmio_chk2);
+        a.test32_ri(Reg::Rax, 3);
+        a.jcc(Cc::Ne, slow_pop);
+        a.jmp(mmio_align_ok);
+        a.bind(mmio_chk2);
+        a.test32_ri(Reg::Rax, 1);
+        a.jcc(Cc::Ne, slow_pop);
+
+        a.bind(mmio_align_ok);
+        a.and32_ri(Reg::Rax, 0x0FFF_FFFF);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, limit) as i32);
+        a.sub64_rr(Reg::Rdx, Reg::R14);
+        a.add64_rm(Reg::Rdx, Reg::Rsp, 0);
+        emit_c_abi_call(&mut a, offset_of!(JitContext, mmio_write_fn) as i32, true);
+        a.add64_ri(Reg::Rsp, 8);
+        a.cmp64_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, slow_nopop);
+        a.test64_rr(Reg::Rax, Reg::Rax);
+        a.jcc(Cc::S, irq_nopop);
+        a.sub64_rr(Reg::R14, Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind(irq_nopop);
+        a.mov32_ri(Reg::Rdx, 2);
+        a.ret();
+        a.bind(slow_pop);
+        a.add64_ri(Reg::Rsp, 8);
+        a.bind(slow_nopop);
+        a.mov32_ri(Reg::Rdx, 1);
+        a.ret();
+    }
+
+    // --- permanent Level-2 `word_bitmap` SMC check trampoline ---
+    // Input: `ecx = phys`, `edx = size (1/2/4/8)`, `rbp = ctx`.
+    // Output: `eax == 0` -> clean (`ecx` preserved); `eax == 1` -> SMC hit (`ecx = hit_word_phys`).
+    let l2_smc_off = a.len();
+    {
+        let hit_lbl = a.label();
+        let miss_lbl = a.label();
+        let check_end_lbl = a.label();
+
+        // Check word at `ecx + 0`.
+        a.mov32_rr(Reg::Rax, Reg::Rcx);
+        a.shr32_ri(Reg::Rax, 8);
+        a.push_r(Reg::Rdx); // save `size` at `[rsp]`
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, word_bitmap_ptr) as i32);
+        a.mov64_rm_sib_scale8(Reg::Rdx, Reg::Rdx, Reg::Rax);
+        a.mov32_rr(Reg::Rax, Reg::Rcx);
+        a.shr32_ri(Reg::Rax, 2);
+        a.bt64_rr(Reg::Rdx, Reg::Rax);
+        a.jcc(Cc::B, hit_lbl);
+
+        // If `size == 1`, done!
+        a.mov32_rm(Reg::Rdx, Reg::Rsp, 0);
+        a.cmp32_ri(Reg::Rdx, 1);
+        a.jcc(Cc::E, miss_lbl);
+
+        // If `size >= 8`, also check `ecx + 4`.
+        a.cmp32_ri(Reg::Rdx, 8);
+        a.jcc(Cc::B, check_end_lbl);
+        a.lea32_rm(Reg::Rax, Reg::Rcx, 4);
+        a.shr32_ri(Reg::Rax, 8);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, word_bitmap_ptr) as i32);
+        a.mov64_rm_sib_scale8(Reg::Rdx, Reg::Rdx, Reg::Rax);
+        a.lea32_rm(Reg::Rax, Reg::Rcx, 4);
+        a.shr32_ri(Reg::Rax, 2);
+        a.bt64_rr(Reg::Rdx, Reg::Rax);
+        a.jcc(Cc::B, hit_lbl);
+
+        // Check end byte `ecx + size - 1`.
+        a.bind(check_end_lbl);
+        a.mov32_rm(Reg::Rax, Reg::Rsp, 0);
+        a.add32_rr(Reg::Rax, Reg::Rcx);
+        a.add32_ri(Reg::Rax, -1);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.shr32_ri(Reg::Rax, 8);
+        a.push_r(Reg::Rdx); // save `end_phys`
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, word_bitmap_ptr) as i32);
+        a.mov64_rm_sib_scale8(Reg::Rdx, Reg::Rdx, Reg::Rax);
+        a.pop_r(Reg::Rax); // `end_phys`
+        a.shr32_ri(Reg::Rax, 2);
+        a.bt64_rr(Reg::Rdx, Reg::Rax);
+        a.jcc(Cc::B, hit_lbl);
+
+        a.bind(miss_lbl);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rax, Reg::Rax);
+        a.ret();
+
+        a.bind(hit_lbl);
+        a.add64_ri(Reg::Rsp, 8);
+        a.shl32_ri(Reg::Rax, 2);
+        a.mov32_rr(Reg::Rcx, Reg::Rax);
+        a.mov32_ri(Reg::Rax, 1);
+        a.ret();
+    }
+
     let bytes = a.finish().to_vec();
-    (bytes, exit_off, dispatch_off, uncompiled_off)
+    (bytes, exit_off, dispatch_off, uncompiled_off, mmio_read_off, mmio_write_off, l2_smc_off)
 }
 
 /// Compilation context options derived from CPU mode registers (`MSR`, `HID2`, `FPSCR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileConfig {
+    /// Active compilation mode tag (matches `DispatchEntry::mode` for inline indirect dispatch).
+    pub mode: u32,
     /// MEM1 fast-path translation mode (`0` = off, `1` = physical, `2` = GC `0x8000`/`0xC000` BAT).
     pub fast_mem1_mode: u32,
     /// Size of MEM1 backing RAM in bytes.
@@ -275,6 +711,36 @@ pub(crate) struct WgpStoreStub {
     pub snap: RegFlushSnapshot,
 }
 
+/// Deferred out-of-line Write Gather Pipe flush triggered by `sync` / `eieio`
+/// when `ctx.wgp_len != 0`.
+pub(crate) struct WgpSyncFlush {
+    pub label: Label,
+    pub pc: u32,
+    pub prior_cycles: u32,
+    pub cost: u32,
+    pub snap: RegFlushSnapshot,
+}
+
+/// Deferred out-of-line fault handler for a hardware-fastmem integer load (`[r13 + ...]`):
+/// dispatches MMIO reads directly via `ctx.mmio_read_tramp` without exiting `run_slice_native`,
+/// handles polymorphic backpatched MEM1 accesses via `ctx.mem1_ptr`, or falls back to `slow_label`.
+pub(crate) struct FastmemLoadStub {
+    pub stub_label: Label,
+    pub resume_label: Label,
+    pub slow_label: Label,
+    pub pc: u32,
+    pub prior_cycles: u32,
+    pub cost: u32,
+    pub size: u32,
+    pub signed_half: bool,
+    pub rd: usize,
+    pub r_rd: Reg,
+    pub update: bool,
+    pub ra: usize,
+    pub base_disp: Option<(Reg, i32)>,
+    pub snap: RegFlushSnapshot,
+}
+
 /// Deferred out-of-line fault handler for a hardware-fastmem store (`[r13 + rax]`):
 /// dispatches WGP inline staging, mixed-page L2 SMC canonical RW store, true SMC exit,
 /// or MMIO `INTERP_STEP` fallback.
@@ -288,6 +754,7 @@ pub(crate) struct FastmemStoreStub {
     pub cost: u32,
     pub update: bool,
     pub ra: usize,
+    pub can_be_mmio_or_wgp: bool,
     pub kind: StoreStubKind,
     pub snap: RegFlushSnapshot,
 }
@@ -430,11 +897,15 @@ pub fn compile_block_x64(
         slow_exits: Vec::new(),
         smc_l2_checks: Vec::new(),
         wgp_stubs: Vec::new(),
+        wgp_sync_flushes: Vec::new(),
+        fastmem_load_stubs: Vec::new(),
         fastmem_store_stubs: Vec::new(),
         pending_fastmem_sites: Vec::new(),
         uncompiled_exits: Vec::new(),
         branch_patches: Vec::new(),
         limit_exits: Vec::new(),
+        indirect_limit_lbl: None,
+        indirect_uncomp_lbl: None,
         is_self_spin: false,
     };
 
@@ -587,10 +1058,14 @@ pub(crate) struct BlockCompiler {
     pub(crate) slow_exits: Vec<SlowExit>,
     pub(crate) smc_l2_checks: Vec<SmcL2Check>,
     pub(crate) wgp_stubs: Vec<WgpStoreStub>,
+    pub(crate) wgp_sync_flushes: Vec<WgpSyncFlush>,
+    pub(crate) fastmem_load_stubs: Vec<FastmemLoadStub>,
     pub(crate) fastmem_store_stubs: Vec<FastmemStoreStub>,
     pub(crate) pending_fastmem_sites: Vec<PendingFastmemSite>,
     uncompiled_exits: Vec<UncompiledExit>,
     limit_exits: Vec<(Label, u32)>,
+    indirect_limit_lbl: Option<Label>,
+    indirect_uncomp_lbl: Option<Label>,
     branch_patches: Vec<JmpPatch>,
     is_self_spin: bool,
 }
@@ -763,6 +1238,79 @@ impl BlockCompiler {
         label
     }
 
+    /// Emits an inline direct-mapped dispatch table lookup for `bclr` / `bcctr`
+    /// expecting 4-byte-aligned target PC in `eax`. When `allow_rsb_ret` is `true`
+    /// (`bclr` with `LK=0`), checks the Dolphin-style host RSB stack frame first
+    /// (`cmp [rsp + 8], (mode << 32) | pc; je -> ret 8`) before falling through to
+    /// the single-compare 64-bit direct-mapped dispatch table.
+    fn emit_indirect_dispatch_exit(&mut self, block_cycles: u32, allow_rsb_ret: bool) {
+        let limit_lbl = *self.indirect_limit_lbl.get_or_insert_with(|| self.a.label());
+        let uncomp_lbl = *self.indirect_uncomp_lbl.get_or_insert_with(|| self.a.label());
+
+        self.a.sub64_ri(Reg::R14, block_cycles as i32);
+        self.a.jcc(Cc::Le, limit_lbl);
+
+        // Pack 64-bit `(mode << 32) | pc` tag once into `rcx`.
+        self.a.mov64_ri(Reg::Rcx, u64::from(self.cfg.mode) << 32);
+        self.a.or64_rr(Reg::Rcx, Reg::Rax);
+
+        if allow_rsb_ret {
+            let miss_lbl = self.a.label();
+            self.a.cmp64_mr(Reg::Rsp, 8, Reg::Rcx);
+            self.a.jcc(Cc::Ne, miss_lbl);
+            self.a.ret_imm16(8);
+            self.a.bind(miss_lbl);
+        }
+
+        self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+        self.a.shr32_ri(Reg::Rdx, 2);
+        self.a.and32_ri(Reg::Rdx, DISPATCH_MASK);
+        self.a.shl64_ri(Reg::Rdx, 4);
+        self.a.mov64_rm(Reg::R8, Reg::Rbp, offset_of!(JitContext, dispatch_ptr) as i32);
+        self.a.add64_rr(Reg::Rdx, Reg::R8);
+
+        // Single 64-bit tag compare against `(mode << 32) | pc` (`DispatchEntry` offsets 0..8).
+        self.a.cmp64_mr(Reg::Rdx, 0, Reg::Rcx);
+        self.a.jcc(Cc::Ne, uncomp_lbl);
+        self.a.jmp_m(Reg::Rdx, offset_of!(DispatchEntry, code) as i32);
+    }
+
+    /// Emits a Dolphin-style `bl` hardware RSB exit: pushes `(mode << 32) | fallthrough`,
+    /// emits a patchable `call rel32` to `target_pc`, and follows it with a patchable
+    /// `jmp rel32` to `fallthrough` for `blr`'s `ret 8` to land on.
+    fn emit_call_exit(&mut self, target_pc: u32, fallthrough: u32, block_cycles: u32) {
+        self.a.sub64_ri(Reg::R14, block_cycles as i32);
+        let limit_lbl = self.a.label();
+        self.limit_exits.push((limit_lbl, target_pc));
+        self.a.jcc(Cc::Le, limit_lbl);
+
+        let plain_jmp_lbl = self.a.label();
+        self.a.cmp64_rm(Reg::Rsp, Reg::Rbp, offset_of!(JitContext, min_rsp) as i32);
+        self.a.jcc(Cc::Be, plain_jmp_lbl);
+
+        let ret_tag = (u64::from(self.cfg.mode) << 32) | u64::from(fallthrough);
+        self.a.mov64_ri(Reg::Rcx, ret_tag);
+        self.a.push_r(Reg::Rcx);
+
+        let uncomp_target = self.a.label();
+        self.uncompiled_exits.push(UncompiledExit { label: uncomp_target, target_pc });
+        let call_off = self.a.call_patchable(uncomp_target);
+        self.branch_patches.push(JmpPatch { offset: call_off, target_pc, is_call: true });
+
+        let uncomp_ret = self.a.label();
+        self.uncompiled_exits.push(UncompiledExit { label: uncomp_ret, target_pc: fallthrough });
+        let ret_jmp_off = self.a.jmp_patchable(uncomp_ret);
+        self.branch_patches.push(JmpPatch {
+            offset: ret_jmp_off,
+            target_pc: fallthrough,
+            is_call: false,
+        });
+
+        self.a.bind(plain_jmp_lbl);
+        let plain_off = self.a.jmp_patchable(uncomp_target);
+        self.branch_patches.push(JmpPatch { offset: plain_off, target_pc, is_call: false });
+    }
+
     /// Emits a branch-end downcount check + either self-loop back-edge or patchable direct `jmp rel32`.
     fn emit_direct_exit(&mut self, target_pc: u32, block_cycles: u32) {
         self.a.sub64_ri(Reg::R14, block_cycles as i32);
@@ -776,7 +1324,7 @@ impl BlockCompiler {
             let uncomp_lbl = self.a.label();
             self.uncompiled_exits.push(UncompiledExit { label: uncomp_lbl, target_pc });
             let patch_off = self.a.jmp_patchable(uncomp_lbl);
-            self.branch_patches.push(JmpPatch { offset: patch_off, target_pc });
+            self.branch_patches.push(JmpPatch { offset: patch_off, target_pc, is_call: false });
         }
     }
 
@@ -826,6 +1374,12 @@ impl BlockCompiler {
             31 if decode::subop10(inst) == 32 => (decode::crfd(inst), false, 3u8), // cmpl
             28 => (0, true, 4u8),                   // andi.
             29 => (0, true, 5u8),                   // andis.
+            31 if decode::subop10(inst) == 444 && decode::rc(inst) => (0, true, 6u8), // or. / mr.
+            31 if decode::subop10(inst) == 28 && decode::rc(inst) => (0, true, 7u8), // and.
+            31 if decode::subop10(inst) == 316 && decode::rc(inst) => (0, true, 8u8), // xor.
+            21 if decode::rc(inst) => (0, true, 9u8), // rlwinm.
+            31 if decode::subop10(inst) == 266 && decode::rc(inst) => (0, true, 10u8), // add.
+            31 if decode::subop10(inst) == 40 && decode::rc(inst) => (0, true, 11u8), // subf.
             _ => return None,
         };
         if !can_fuse_cr_branch(next_inst, crf) {
@@ -909,6 +1463,139 @@ impl BlockCompiler {
                         self.a.mov32_rr(r_a, r_s);
                     }
                     self.a.and32_ri(r_a, imm);
+                    self.gpr.unlock_all();
+                }
+            }
+            6..=8 => {
+                // or. (incl. mr.), and., xor.
+                let rs = decode::rs(inst);
+                let rb = decode::rb(inst);
+                let ra = decode::ra(inst);
+                if rs == rb {
+                    if cmp_kind == 8 {
+                        self.gpr.set_imm(ra, 0);
+                        const_cmp_order = Some(core::cmp::Ordering::Equal);
+                    } else if let Some(sv) = self.gpr.get_imm(rs) {
+                        self.gpr.set_imm(ra, sv);
+                        const_cmp_order = Some((sv as i32).cmp(&0));
+                    } else {
+                        let r_s = self.gpr.lock_read(&mut self.a, rs, &next_use);
+                        let r_a = self.gpr.lock_write(&mut self.a, ra, &next_use);
+                        if r_a != r_s {
+                            self.a.mov32_rr(r_a, r_s);
+                        }
+                        self.a.test32_rr(r_a, r_a);
+                        self.gpr.unlock_all();
+                    }
+                } else if let (Some(sv), Some(bv)) = (self.gpr.get_imm(rs), self.gpr.get_imm(rb)) {
+                    let res = match cmp_kind {
+                        6 => sv | bv,
+                        7 => sv & bv,
+                        _ => sv ^ bv,
+                    };
+                    self.gpr.set_imm(ra, res);
+                    const_cmp_order = Some((res as i32).cmp(&0));
+                } else {
+                    let r_s = self.gpr.lock_read(&mut self.a, rs, &next_use);
+                    let r_b = self.gpr.lock_read(&mut self.a, rb, &next_use);
+                    let r_a = self.gpr.lock_write(&mut self.a, ra, &next_use);
+                    let other = if r_a == r_s {
+                        r_b
+                    } else if r_a == r_b {
+                        r_s
+                    } else {
+                        self.a.mov32_rr(r_a, r_s);
+                        r_b
+                    };
+                    match cmp_kind {
+                        6 => self.a.or32_rr(r_a, other),
+                        7 => self.a.and32_rr(r_a, other),
+                        _ => self.a.xor32_rr(r_a, other),
+                    }
+                    self.gpr.unlock_all();
+                }
+            }
+            9 => {
+                // rlwinm.
+                let mask = decode::make_rotation_mask(decode::mb(inst), decode::me(inst));
+                let sh = decode::sh(inst);
+                let rs = decode::rs(inst);
+                let ra = decode::ra(inst);
+                if let Some(sv) = self.gpr.get_imm(rs) {
+                    let res = sv.rotate_left(sh) & mask;
+                    self.gpr.set_imm(ra, res);
+                    const_cmp_order = Some((res as i32).cmp(&0));
+                } else {
+                    let r_s = self.gpr.lock_read(&mut self.a, rs, &next_use);
+                    let r_a = self.gpr.lock_write(&mut self.a, ra, &next_use);
+                    if r_a != r_s {
+                        self.a.mov32_rr(r_a, r_s);
+                    }
+                    self.a.rol32_ri(r_a, sh as u8);
+                    if mask != 0xFFFF_FFFF {
+                        self.a.and32_ri(r_a, mask);
+                    } else {
+                        self.a.test32_rr(r_a, r_a);
+                    }
+                    self.gpr.unlock_all();
+                }
+            }
+            10 => {
+                // add.
+                let ra = decode::ra(inst);
+                let rb = decode::rb(inst);
+                let rd = decode::rd(inst);
+                if let (Some(av), Some(bv)) = (self.gpr.get_imm(ra), self.gpr.get_imm(rb)) {
+                    let res = av.wrapping_add(bv);
+                    self.gpr.set_imm(rd, res);
+                    const_cmp_order = Some((res as i32).cmp(&0));
+                } else {
+                    let r_a = self.gpr.lock_read(&mut self.a, ra, &next_use);
+                    let r_b = self.gpr.lock_read(&mut self.a, rb, &next_use);
+                    let r_d = self.gpr.lock_write(&mut self.a, rd, &next_use);
+                    if r_d == r_a {
+                        self.a.add32_rr(r_d, r_b);
+                    } else if r_d == r_b {
+                        self.a.add32_rr(r_d, r_a);
+                    } else {
+                        self.a.lea32_sib(r_d, r_a, r_b, 0);
+                    }
+                    // Clear OF=0 and set SF/ZF for signed compare against 0.
+                    self.a.test32_rr(r_d, r_d);
+                    self.gpr.unlock_all();
+                }
+            }
+            11 => {
+                // subf. (rD = rB - rA)
+                let ra = decode::ra(inst);
+                let rb = decode::rb(inst);
+                let rd = decode::rd(inst);
+                if ra == rb {
+                    self.gpr.set_imm(rd, 0);
+                    const_cmp_order = Some(core::cmp::Ordering::Equal);
+                } else if let (Some(av), Some(bv)) = (self.gpr.get_imm(ra), self.gpr.get_imm(rb)) {
+                    let res = bv.wrapping_sub(av);
+                    self.gpr.set_imm(rd, res);
+                    const_cmp_order = Some((res as i32).cmp(&0));
+                } else {
+                    let r_a = self.gpr.lock_read(&mut self.a, ra, &next_use);
+                    let r_b = self.gpr.lock_read(&mut self.a, rb, &next_use);
+                    let r_d = if rd == ra {
+                        self.a.mov32_rr(Reg::Rax, r_b);
+                        self.a.sub32_rr(Reg::Rax, r_a);
+                        let r_d = self.gpr.lock_write(&mut self.a, rd, &next_use);
+                        self.a.mov32_rr(r_d, Reg::Rax);
+                        r_d
+                    } else {
+                        let r_d = self.gpr.lock_write(&mut self.a, rd, &next_use);
+                        if r_d != r_b {
+                            self.a.mov32_rr(r_d, r_b);
+                        }
+                        self.a.sub32_rr(r_d, r_a);
+                        r_d
+                    };
+                    // Clear OF=0 and set SF/ZF for signed compare against 0.
+                    self.a.test32_rr(r_d, r_d);
                     self.gpr.unlock_all();
                 }
             }
@@ -1009,8 +1696,7 @@ impl BlockCompiler {
             }
             self.a.jcc(not_taken_cc, not_taken);
             self.a.and32_ri(Reg::Rax, !3);
-            self.a.sub64_ri(Reg::R14, total_cycles as i32);
-            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, dispatch_stub) as i32);
+            self.emit_indirect_dispatch_exit(total_cycles, !is_ctr && !decode::lk(next_inst));
             self.a.bind(not_taken);
             self.emit_direct_exit(fallthrough, total_cycles);
         }
@@ -1063,8 +1749,7 @@ impl BlockCompiler {
                     self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, lr) as i32, fallthrough);
                 }
                 self.a.and32_ri(Reg::Rax, !3);
-                self.a.sub64_ri(Reg::R14, total_cycles as i32);
-                self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, dispatch_stub) as i32);
+                self.emit_indirect_dispatch_exit(total_cycles, !is_ctr && !decode::lk(branch_inst));
             } else {
                 if decode::lk(branch_inst) {
                     self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, lr) as i32, fallthrough);
@@ -1193,6 +1878,7 @@ impl BlockCompiler {
         &mut self,
         pc: u32,
         prior_cycles: u32,
+        cost: u32,
         inst: u32,
         size: u32,
         signed_half: bool,
@@ -1220,6 +1906,31 @@ impl BlockCompiler {
                 let r_a = self.gpr.lock_read(&mut self.a, ra, &next_use);
                 let (rd_slot, r_rd) = self.gpr.prepare_faultable_write(&mut self.a, rd, &next_use);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                let can_be_mmio = !byte_reversed && !matches!(ra, 1 | 2 | 13);
+                let (stub_lbl, resume_lbl) = if can_be_mmio {
+                    let s = self.a.label();
+                    let r = self.a.label();
+                    let snap = self.capture_snapshot();
+                    self.fastmem_load_stubs.push(FastmemLoadStub {
+                        stub_label: s,
+                        resume_label: r,
+                        slow_label: slow_lbl,
+                        pc,
+                        prior_cycles,
+                        cost,
+                        size,
+                        signed_half,
+                        rd,
+                        r_rd,
+                        update: false,
+                        ra,
+                        base_disp: Some((r_a, simm)),
+                        snap,
+                    });
+                    (s, Some(r))
+                } else {
+                    (slow_lbl, None)
+                };
 
                 let fault_offset = self.a.len();
                 match size {
@@ -1237,7 +1948,7 @@ impl BlockCompiler {
                 self.a.pad_to_min_bytes(fault_offset, 5);
                 self.pending_fastmem_sites.push(PendingFastmemSite {
                     fault_offset,
-                    stub_label: slow_lbl,
+                    stub_label: stub_lbl,
                     is_store: false,
                 });
 
@@ -1253,6 +1964,9 @@ impl BlockCompiler {
                     4 if !byte_reversed && !self.cfg.has_movbe => self.a.bswap32(r_rd),
                     _ => {}
                 }
+                if let Some(r) = resume_lbl {
+                    self.a.bind(r);
+                }
 
                 self.gpr.commit_faultable_write(rd, rd_slot);
                 return LowerOutcome::Continue;
@@ -1264,6 +1978,31 @@ impl BlockCompiler {
             // dirty state stays intact in the snapshot if the load faults!
             let (rd_slot, r_rd) = self.gpr.prepare_faultable_write(&mut self.a, rd, &next_use);
             let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+            let can_be_mmio = !byte_reversed && !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
+            let (stub_lbl, resume_lbl) = if can_be_mmio {
+                let s = self.a.label();
+                let r = self.a.label();
+                let snap = self.capture_snapshot();
+                self.fastmem_load_stubs.push(FastmemLoadStub {
+                    stub_label: s,
+                    resume_label: r,
+                    slow_label: slow_lbl,
+                    pc,
+                    prior_cycles,
+                    cost,
+                    size,
+                    signed_half,
+                    rd,
+                    r_rd,
+                    update,
+                    ra,
+                    base_disp: None,
+                    snap,
+                });
+                (s, Some(r))
+            } else {
+                (slow_lbl, None)
+            };
 
             // Prevent `0x0000_xxxx` alias hit when `MSR.DR == 1`.
             let skip_high_check = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
@@ -1289,7 +2028,7 @@ impl BlockCompiler {
             self.a.pad_to_min_bytes(fault_offset, 5);
             self.pending_fastmem_sites.push(PendingFastmemSite {
                 fault_offset,
-                stub_label: slow_lbl,
+                stub_label: stub_lbl,
                 is_store: false,
             });
 
@@ -1304,6 +2043,9 @@ impl BlockCompiler {
                 }
                 4 if !byte_reversed && !self.cfg.has_movbe => self.a.bswap32(r_rd),
                 _ => {}
+            }
+            if let Some(r) = resume_lbl {
+                self.a.bind(r);
             }
 
             self.gpr.commit_faultable_write(rd, rd_slot);
@@ -1323,7 +2065,32 @@ impl BlockCompiler {
         // Software-fastmem fallback (Windows / real mode / non-arena bus).
         let (rd_slot, r_rd) = self.gpr.prepare_faultable_write(&mut self.a, rd, &next_use);
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
-        self.emit_soft_mem1_check(size, false, slow_lbl);
+        let can_be_mmio = !byte_reversed && !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
+        let (addr_fail_lbl, resume_lbl) = if can_be_mmio {
+            let s = self.a.label();
+            let r = self.a.label();
+            let snap = self.capture_snapshot();
+            self.fastmem_load_stubs.push(FastmemLoadStub {
+                stub_label: s,
+                resume_label: r,
+                slow_label: slow_lbl,
+                pc,
+                prior_cycles,
+                cost,
+                size,
+                signed_half,
+                rd,
+                r_rd,
+                update,
+                ra,
+                base_disp: None,
+                snap,
+            });
+            (s, Some(r))
+        } else {
+            (slow_lbl, None)
+        };
+        self.emit_soft_mem1_check(size, false, addr_fail_lbl);
         // Note: `eax` still holds raw `ea`, `ecx` holds physical MEM1 offset, `R13` holds `mem1_ptr`.
         match size {
             1 => self.a.movzx8_rm_sib(r_rd, Reg::R13, Reg::Rcx),
@@ -1347,6 +2114,9 @@ impl BlockCompiler {
                 }
             }
             _ => unreachable!(),
+        }
+        if let Some(r) = resume_lbl {
+            self.a.bind(r);
         }
         self.gpr.commit_faultable_write(rd, rd_slot);
         if update {
@@ -1445,6 +2215,7 @@ impl BlockCompiler {
             });
             self.a.bind(resume_lbl);
 
+            let can_be_mmio_or_wgp = !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
             self.fastmem_store_stubs.push(FastmemStoreStub {
                 stub_label: fault_stub_lbl,
                 resume_label: resume_lbl,
@@ -1455,6 +2226,7 @@ impl BlockCompiler {
                 cost,
                 update,
                 ra,
+                can_be_mmio_or_wgp,
                 kind: StoreStubKind::Int { size, byte_reversed, src: src_loc },
                 snap,
             });
@@ -1906,16 +2678,19 @@ impl BlockCompiler {
                 // b / ba / bl / bla
                 self.flush_deferred_fprf();
                 self.flush_all_regs(Reg::Rdx);
-                if decode::lk(inst) {
-                    self.a.mov32_mi(
-                        Reg::Rbp,
-                        offset_of!(JitContext, lr) as i32,
-                        pc.wrapping_add(4),
-                    );
-                }
                 let disp = decode::branch_li(inst);
                 let target = if decode::aa(inst) { disp } else { pc.wrapping_add(disp) };
-                self.emit_direct_exit(target, prior_cycles + cost);
+                let fallthrough = pc.wrapping_add(4);
+                if decode::lk(inst) {
+                    self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, lr) as i32, fallthrough);
+                    if target != self.start_pc && target != fallthrough {
+                        self.emit_call_exit(target, fallthrough, prior_cycles + cost);
+                    } else {
+                        self.emit_direct_exit(target, prior_cycles + cost);
+                    }
+                } else {
+                    self.emit_direct_exit(target, prior_cycles + cost);
+                }
                 LowerOutcome::Terminated
             }
             16 => {
@@ -1962,18 +2737,18 @@ impl BlockCompiler {
             }
 
             // --- Fast MEM1 Integer Loads & Stores ---
-            32 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, false, false, false),
-            33 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, false, false, true),
-            34 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, false, false),
-            35 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, false, true),
+            32 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 4, false, false, false, false),
+            33 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 4, false, false, false, true),
+            34 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 1, false, false, false, false),
+            35 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 1, false, false, false, true),
             36 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, false, false),
             37 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, false, true),
             38 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, false, false),
             39 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, false, true),
-            40 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, false, false),
-            41 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, false, true),
-            42 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, false, false),
-            43 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, false, true),
+            40 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, false, false, false, false),
+            41 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, false, false, false, true),
+            42 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, true, false, false, false),
+            43 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, true, false, false, true),
             44 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, false, false),
             45 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, false, true),
             46 => self.lower_lmw(pc, prior_cycles, inst),
@@ -2013,6 +2788,67 @@ impl BlockCompiler {
 
     fn lower_table19(&mut self, pc: u32, inst: u32, prior_cycles: u32, cost: u32) -> LowerOutcome {
         match decode::subop10(inst) {
+            50 if self.cfg.supervisor => {
+                // rfi (Return From Interrupt): restore MSR from SRR1, jump to SRR0 & !3.
+                self.flush_deferred_fprf();
+                self.flush_all_regs(Reg::Rdx);
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+
+                self.a.mov64_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
+                self.a.mov32_rm(Reg::Rax, Reg::Rcx, (spr::SRR1 * 4) as i32);
+                self.a.and32_ri(Reg::Rax, msr_bits::SRR1_MASK);
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, msr) as i32);
+                self.a.mov32_rr(Reg::R8, Reg::Rdx); // save old_msr in R8 (all cached regs flushed)
+                self.a.and32_ri(Reg::Rdx, !msr_bits::SRR1_MASK);
+                self.a.or32_rr(Reg::Rax, Reg::Rdx);
+                self.a.and32_ri(Reg::Rax, !msr_bits::POW);
+
+                // Rare: if FE0 or FE1 enabled, fall back so `check_fp_exceptions()` runs.
+                self.a.test32_ri(Reg::Rax, msr_bits::FE0 | msr_bits::FE1);
+                self.a.jcc(Cc::Ne, slow_lbl);
+
+                // Commit updated MSR and load return PC (`SRR0 & !3`) into `R9`.
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, msr) as i32, Reg::Rax);
+                self.a.mov32_rm(Reg::R9, Reg::Rcx, (spr::SRR0 * 4) as i32);
+                self.a.and32_ri(Reg::R9, !3);
+
+                // If any mode-affecting MSR bit changed, or if EE==1 with a pending IRQ,
+                // exit cleanly with `LIMIT` (0 interp_steps!) so the outer loop re-dispatches
+                // in the new mode / delivers the IRQ immediately.
+                let mode_or_irq_exit = self.a.label();
+                self.a.xor32_rr(Reg::R8, Reg::Rax);
+                self.a.test32_ri(
+                    Reg::R8,
+                    msr_bits::DR
+                        | msr_bits::IR
+                        | msr_bits::PR
+                        | msr_bits::LE
+                        | msr_bits::FP
+                        | msr_bits::FE0
+                        | msr_bits::FE1,
+                );
+                self.a.jcc(Cc::Ne, mode_or_irq_exit);
+                self.a.test32_ri(Reg::Rax, msr_bits::EE);
+                let fast_dispatch = self.a.label();
+                self.a.jcc(Cc::E, fast_dispatch);
+                self.a.cmp32_mi(Reg::Rbp, offset_of!(JitContext, irq_pending) as i32, 0);
+                self.a.jcc(Cc::Ne, mode_or_irq_exit);
+
+                self.a.bind(fast_dispatch);
+                self.a.mov32_rr(Reg::Rax, Reg::R9);
+                self.emit_indirect_dispatch_exit(prior_cycles + cost, false);
+
+                self.a.bind(mode_or_irq_exit);
+                self.a.sub64_ri(Reg::R14, (prior_cycles + cost) as i32);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, pc) as i32, Reg::R9);
+                self.a.mov32_mi(
+                    Reg::Rbp,
+                    offset_of!(JitContext, exit_reason) as i32,
+                    exit_reason::LIMIT,
+                );
+                self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+                LowerOutcome::Terminated
+            }
             150 => LowerOutcome::Continue, // isync
             0 => {
                 // mcrf: 1-byte copy between `cr_fields[crfs]` and `cr_fields[crfd]`!
@@ -2124,8 +2960,7 @@ impl BlockCompiler {
                     self.a.jcc(if (bo & 8) != 0 { Cc::E } else { Cc::Ne }, not_taken);
                 }
 
-                self.a.sub64_ri(Reg::R14, (prior_cycles + cost) as i32);
-                self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, dispatch_stub) as i32);
+                self.emit_indirect_dispatch_exit(prior_cycles + cost, !is_ctr && !decode::lk(inst));
 
                 self.a.bind(not_taken);
                 self.emit_direct_exit(fallthrough, prior_cycles + cost);
@@ -2919,7 +3754,8 @@ impl BlockCompiler {
                         self.a.mov32_rm(r_d, Reg::Rbp, offset_of!(JitContext, ctr) as i32);
                         LowerOutcome::Continue
                     }
-                    spr::DEC | spr::TL | spr::TU => LowerOutcome::Fallback,
+                    spr::DEC => LowerOutcome::Fallback,
+                    spr::TL | spr::TU => self.lower_mftb(pc, prior_cycles, inst, idx),
                     spr::UMMCR0
                     | spr::UMMCR1
                     | spr::UPMC1
@@ -2955,6 +3791,15 @@ impl BlockCompiler {
                         LowerOutcome::Continue
                     }
                     _ => LowerOutcome::Fallback,
+                }
+            }
+            371 => {
+                // mftb (268 = TBL, 269 = TBU): inline 64-bit `(cycles - anchor) / 12 + val`.
+                let idx = decode::spr_index(inst);
+                if matches!(idx, spr::TL | spr::TU) {
+                    self.lower_mftb(pc, prior_cycles, inst, idx)
+                } else {
+                    LowerOutcome::Fallback
                 }
             }
             467 => {
@@ -2995,6 +3840,13 @@ impl BlockCompiler {
                         }
                         LowerOutcome::Continue
                     }
+                    spr::HID0 if self.cfg.supervisor => {
+                        self.gpr.load_into_scratch(&mut self.a, Reg::Rax, rs);
+                        self.a.and32_ri(Reg::Rax, !(hid0_bits::ICFI | hid0_bits::DCFI));
+                        self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
+                        self.a.mov32_mr(Reg::Rdx, (spr::HID0 * 4) as i32, Reg::Rax);
+                        LowerOutcome::Continue
+                    }
                     spr::DSISR
                     | spr::DAR
                     | spr::SRR0
@@ -3011,21 +3863,21 @@ impl BlockCompiler {
                     _ => LowerOutcome::Fallback,
                 }
             }
-            23 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, false, true, false),
-            55 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, false, true, true),
-            87 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, true, false),
-            119 => self.lower_mem1_load(pc, prior_cycles, inst, 1, false, false, true, true),
+            23 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 4, false, false, true, false),
+            55 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 4, false, false, true, true),
+            87 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 1, false, false, true, false),
+            119 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 1, false, false, true, true),
             151 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, true, false),
             183 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 4, false, true, true),
             215 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, true, false),
             247 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 1, false, true, true),
-            279 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, true, false),
-            311 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, false, true, true),
-            343 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, true, false),
-            375 => self.lower_mem1_load(pc, prior_cycles, inst, 2, true, false, true, true),
+            279 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, false, false, true, false),
+            311 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, false, false, true, true),
+            343 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, true, false, true, false),
+            375 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, true, false, true, true),
             407 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, true, false),
             439 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, false, true, true),
-            534 => self.lower_mem1_load(pc, prior_cycles, inst, 4, false, true, true, false),
+            534 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 4, false, true, true, false),
             535 => self.lower_fp_load(pc, prior_cycles, inst, false, true, false),
             567 => self.lower_fp_load(pc, prior_cycles, inst, false, true, true),
             599 => self.lower_fp_load(pc, prior_cycles, inst, true, true, false),
@@ -3035,10 +3887,26 @@ impl BlockCompiler {
             695 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, false, true, true),
             727 => self.lower_fp_store(pc, prior_cycles, cost, inst, true, false, true, false),
             759 => self.lower_fp_store(pc, prior_cycles, cost, inst, true, false, true, true),
-            790 => self.lower_mem1_load(pc, prior_cycles, inst, 2, false, true, true, false),
+            790 => self.lower_mem1_load(pc, prior_cycles, cost, inst, 2, false, true, true, false),
             918 => self.lower_mem1_store(pc, prior_cycles, cost, inst, 2, true, true, false),
             983 => self.lower_fp_store(pc, prior_cycles, cost, inst, false, true, true, false),
-            54 | 86 | 246 | 278 | 598 | 854 => LowerOutcome::Continue,
+            54 | 86 | 246 | 278 => LowerOutcome::Continue,
+            598 | 854 => {
+                // `sync` / `eieio`: flush any staged WGP bursts before subsequent MEM1
+                // accesses (e.g. EFB-to-Texture copies read back immediately after `sync`).
+                let snap = self.capture_snapshot();
+                let flush_lbl = self.a.label();
+                self.a.cmp32_mi(Reg::Rbp, offset_of!(JitContext, wgp_len) as i32, 0);
+                self.a.jcc(Cc::Ne, flush_lbl);
+                self.wgp_sync_flushes.push(WgpSyncFlush {
+                    label: flush_lbl,
+                    pc,
+                    prior_cycles,
+                    cost,
+                    snap,
+                });
+                LowerOutcome::Continue
+            }
             470 if self.cfg.supervisor => LowerOutcome::Continue,
             1014 if self.cfg.fast_mem1_mode != 0 && self.cfg.mem1_len >= 4096 => {
                 // dcbz: zero 32-byte aligned MEM1 line if HID0.DCE == 1 and page has no code.
@@ -3069,13 +3937,106 @@ impl BlockCompiler {
         }
     }
 
+    /// Lowers `mftb` (`spr::TL` / `spr::TU`) and `mfspr` (`TL`/`TU`) inline via
+    /// exact 64-bit unsigned division by 12 (`mulhi(x, 0xAAAA_AAAA_AAAA_AAAB) >> 3`).
+    fn lower_mftb(&mut self, pc: u32, prior_cycles: u32, inst: u32, idx: usize) -> LowerOutcome {
+        let rd = decode::rd(inst);
+        let next_use = *self.gpr_next_use();
+        let (rd_slot, r_d) = self.gpr.prepare_faultable_write(&mut self.a, rd, &next_use);
+        let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+
+        // cycles_now = ctx.limit - R14 + prior_cycles
+        self.a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, limit) as i32);
+        self.a.sub64_rr(Reg::Rax, Reg::R14);
+        if prior_cycles != 0 {
+            self.a.add64_ri(Reg::Rax, prior_cycles as i32);
+        }
+        self.a.sub64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, tb_anchor_cycle) as i32);
+        self.a.jcc(Cc::B, slow_lbl);
+
+        // Exact for ALL u64: `((u128::from(x) * 0xAAAA_AAAA_AAAA_AAAB) >> 67) == x / 12`.
+        self.a.mov64_ri(Reg::Rdx, 0xAAAA_AAAA_AAAA_AAABu64);
+        self.a.mul64_rdx_rax(Reg::Rdx);
+        self.a.shr64_ri(Reg::Rdx, 3);
+        self.a.add64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, tb_anchor_val) as i32);
+
+        // Keep `spr[TL]` and `spr[TU]` bit-exact with `Gekko::op_mftb`.
+        self.a.mov64_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
+        self.a.mov32_mr(Reg::Rcx, (spr::TL * 4) as i32, Reg::Rdx);
+        self.a.mov64_rr(Reg::Rax, Reg::Rdx);
+        self.a.shr64_ri(Reg::Rax, 32);
+        self.a.mov32_mr(Reg::Rcx, (spr::TU * 4) as i32, Reg::Rax);
+
+        if idx == spr::TL {
+            self.a.mov32_rr(r_d, Reg::Rdx);
+        } else {
+            self.a.mov32_rr(r_d, Reg::Rax);
+        }
+        self.gpr.commit_faultable_write(rd, rd_slot);
+        LowerOutcome::Continue
+    }
+
     fn emit_out_of_line_stubs(&mut self) {
         let wgp_buf_off = offset_of!(JitContext, wgp_buf) as i32;
         let mem1_len = self.cfg.mem1_len;
         let has_movbe = self.cfg.has_movbe;
 
+        // 0. Hardware-fastmem integer load fault stubs (compact call to permanent
+        //    `mmio_read_tramp`, which handles MMIO, Locked L1, and polymorphic MEM1).
+        for stub in core::mem::take(&mut self.fastmem_load_stubs) {
+            self.a.bind(stub.stub_label);
+            if let Some((r_a, simm)) = stub.base_disp {
+                if simm == 0 {
+                    self.a.mov32_rr(Reg::Rax, r_a);
+                } else {
+                    self.a.lea32_rm(Reg::Rax, r_a, simm);
+                }
+            }
+            let kind = if stub.size == 2 && stub.signed_half { 6 } else { stub.size };
+            self.a.mov32_ri(Reg::Rcx, kind);
+            if stub.prior_cycles == 0 {
+                self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+            } else {
+                self.a.mov32_ri(Reg::Rdx, stub.prior_cycles);
+            }
+            self.a.call_m(Reg::Rbp, offset_of!(JitContext, mmio_read_tramp) as i32);
+
+            let not_ok_lbl = self.a.label();
+            self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+            self.a.jcc(Cc::Ne, not_ok_lbl);
+            self.a.mov32_rr(stub.r_rd, Reg::Rax);
+            if stub.update {
+                self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+            }
+            self.a.jmp(stub.resume_label);
+
+            self.a.bind(not_ok_lbl);
+            self.a.cmp32_ri(Reg::Rdx, 1);
+            self.a.jcc(Cc::E, stub.slow_label);
+            stub.snap.emit_flush(&mut self.a, Reg::Rdx);
+            self.a.mov32_mr(Reg::R12, (stub.rd * 4) as i32, Reg::Rax);
+            if stub.update {
+                self.a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                self.a.mov32_mr(Reg::R12, (stub.ra * 4) as i32, Reg::Rcx);
+            }
+            self.a.shl64_ri(Reg::Rax, 1);
+            self.a.shr64_ri(Reg::Rax, 33);
+            self.a.add64_ri(Reg::Rax, (stub.prior_cycles + stub.cost) as i32);
+            self.a.sub64_rr(Reg::R14, Reg::Rax);
+            if let Some((f, is_ps1)) = stub.snap.deferred_fprf {
+                emit_cold_deferred_fprf(&mut self.a, f, is_ps1);
+            }
+            self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, pc) as i32, stub.pc.wrapping_add(4));
+            self.a.mov32_mi(
+                Reg::Rbp,
+                offset_of!(JitContext, exit_reason) as i32,
+                exit_reason::LIMIT,
+            );
+            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+        }
+
         // 1. Hardware-fastmem store fault stubs (WGP inline staging + mixed-page L2 SMC
-        //    canonical RW store + true SMC exit + MMIO slow fallback).
+        //    canonical RW store + true SMC exit + compact MMIO/Locked-L1 trampoline).
         //    Entry: raw 32-bit `ea` in `eax`, ALL cached GPRs & FPRs live!
         //    Uses ONLY `Rax`, `Rcx`, `Rdx`, `Xmm0..Xmm3`, and `[rbp + smc_phys]` as temp!
         for stub in core::mem::take(&mut self.fastmem_store_stubs) {
@@ -3083,11 +4044,15 @@ impl BlockCompiler {
             self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, smc_phys) as i32, Reg::Rax);
 
             let (size, wgp_eligible) = match stub.kind {
-                StoreStubKind::Int { size, byte_reversed, .. } => (size, !byte_reversed),
-                StoreStubKind::Stfs { .. } => (4, true),
-                StoreStubKind::Stfd { .. } => (8, true),
+                StoreStubKind::Int { size, byte_reversed, .. } => {
+                    (size, stub.can_be_mmio_or_wgp && !byte_reversed)
+                }
+                StoreStubKind::Stfs { .. } => (4, stub.can_be_mmio_or_wgp),
+                StoreStubKind::Stfd { .. } => (8, stub.can_be_mmio_or_wgp),
                 StoreStubKind::Stfiwx { .. } => (4, false),
-                StoreStubKind::PsqF32 { scalar, .. } => (if scalar { 4 } else { 8 }, true),
+                StoreStubKind::PsqF32 { scalar, .. } => {
+                    (if scalar { 4 } else { 8 }, stub.can_be_mmio_or_wgp)
+                }
             };
 
             let not_wgp_lbl = self.a.label();
@@ -3127,7 +4092,7 @@ impl BlockCompiler {
                 self.a.jmp(stub.resume_label);
 
                 self.a.bind(wgp_flush_lbl);
-                // Reached 32-byte burst: flush snapshot, commit `update` if any, exit WGP_FLUSH.
+                // Reached flush threshold: flush snapshot, commit `update` if any, exit WGP_FLUSH.
                 stub.snap.emit_flush(&mut self.a, Reg::Rdx);
                 if let Some((f, is_ps1)) = stub.snap.deferred_fprf {
                     emit_cold_deferred_fprf(&mut self.a, f, is_ps1);
@@ -3158,10 +4123,16 @@ impl BlockCompiler {
             self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
             let max_start = mem1_len.saturating_sub(size - 1);
             self.a.cmp32_ri(Reg::Rcx, max_start as i32);
-            self.a.jcc(Cc::Ae, stub.slow_label);
+            let mmio_eligible = stub.can_be_mmio_or_wgp
+                && matches!(stub.kind, StoreStubKind::Int { byte_reversed: false, .. });
+            let not_mem1_lbl = if mmio_eligible { self.a.label() } else { stub.slow_label };
+            self.a.jcc(Cc::Ae, not_mem1_lbl);
 
-            // Check Level-2 `word_bitmap` for `[ecx, ecx + size)`.
-            emit_l2_word_bitmap_check(&mut self.a, size, stub.smc_exit_label);
+            // Compact call to shared Level-2 `word_bitmap` SMC check trampoline.
+            self.a.mov32_ri(Reg::Rdx, size);
+            self.a.call_m(Reg::Rbp, offset_of!(JitContext, l2_smc_tramp) as i32);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ne, stub.smc_exit_label);
 
             // Harmless data write on a mixed code+data 4 KiB page: write directly via
             // canonical RW `ctx.mem1_ptr` (which is always ReadWrite!) and resume natively!
@@ -3178,6 +4149,57 @@ impl BlockCompiler {
                 self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
             }
             self.a.jmp(stub.resume_label);
+
+            if mmio_eligible
+                && let StoreStubKind::Int { size: mmio_size, byte_reversed: false, src } = stub.kind
+            {
+                self.a.bind(not_mem1_lbl);
+                emit_load_gpr_src(&mut self.a, Reg::Rdx, src);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, mmio_val) as i32, Reg::Rdx);
+                self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                self.a.mov32_ri(Reg::Rcx, mmio_size);
+                if stub.prior_cycles == 0 {
+                    self.a.xor32_rr(Reg::Rdx, Reg::Rdx);
+                } else {
+                    self.a.mov32_ri(Reg::Rdx, stub.prior_cycles);
+                }
+                self.a.call_m(Reg::Rbp, offset_of!(JitContext, mmio_write_tramp) as i32);
+
+                let not_ok_lbl = self.a.label();
+                self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                self.a.jcc(Cc::Ne, not_ok_lbl);
+                if stub.update {
+                    self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                }
+                self.a.jmp(stub.resume_label);
+
+                self.a.bind(not_ok_lbl);
+                self.a.cmp32_ri(Reg::Rdx, 1);
+                self.a.jcc(Cc::E, stub.slow_label);
+                stub.snap.emit_flush(&mut self.a, Reg::Rdx);
+                if stub.update {
+                    self.a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                    self.a.mov32_mr(Reg::R12, (stub.ra * 4) as i32, Reg::Rcx);
+                }
+                self.a.shl64_ri(Reg::Rax, 1);
+                self.a.shr64_ri(Reg::Rax, 1);
+                self.a.add64_ri(Reg::Rax, (stub.prior_cycles + stub.cost) as i32);
+                self.a.sub64_rr(Reg::R14, Reg::Rax);
+                if let Some((f, is_ps1)) = stub.snap.deferred_fprf {
+                    emit_cold_deferred_fprf(&mut self.a, f, is_ps1);
+                }
+                self.a.mov32_mi(
+                    Reg::Rbp,
+                    offset_of!(JitContext, pc) as i32,
+                    stub.pc.wrapping_add(4),
+                );
+                self.a.mov32_mi(
+                    Reg::Rbp,
+                    offset_of!(JitContext, exit_reason) as i32,
+                    exit_reason::LIMIT,
+                );
+                self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+            }
         }
 
         // 2. Software-fastmem Write Gather Pipe staging stubs.
@@ -3256,10 +4278,30 @@ impl BlockCompiler {
             self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
         }
 
-        // 3. Software-fastmem Level-2 `word_bitmap` checks (uses only `Rax`/`Rcx`/`Rdx`).
+        // 2b. `sync` / `eieio` WGP flush stubs (when `wgp_len != 0`).
+        for fl in core::mem::take(&mut self.wgp_sync_flushes) {
+            self.a.bind(fl.label);
+            fl.snap.emit_flush(&mut self.a, Reg::Rdx);
+            if let Some((f, is_ps1)) = fl.snap.deferred_fprf {
+                emit_cold_deferred_fprf(&mut self.a, f, is_ps1);
+            }
+            self.a.sub64_ri(Reg::R14, (fl.prior_cycles + fl.cost) as i32);
+            self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, pc) as i32, fl.pc.wrapping_add(4));
+            self.a.mov32_mi(
+                Reg::Rbp,
+                offset_of!(JitContext, exit_reason) as i32,
+                exit_reason::WGP_FLUSH,
+            );
+            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+        }
+
+        // 3. Software-fastmem Level-2 `word_bitmap` checks (compact call to `l2_smc_tramp`).
         for chk in core::mem::take(&mut self.smc_l2_checks) {
             self.a.bind(chk.check_label);
-            emit_l2_word_bitmap_check(&mut self.a, chk.size, chk.smc_exit_label);
+            self.a.mov32_ri(Reg::Rdx, chk.size);
+            self.a.call_m(Reg::Rbp, offset_of!(JitContext, l2_smc_tramp) as i32);
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ne, chk.smc_exit_label);
             self.a.jmp(chk.resume_label);
         }
 
@@ -3279,6 +4321,28 @@ impl BlockCompiler {
         for ex in core::mem::take(&mut self.uncompiled_exits) {
             self.a.bind(ex.label);
             self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, pc) as i32, ex.target_pc);
+            self.a.mov32_mi(
+                Reg::Rbp,
+                offset_of!(JitContext, exit_reason) as i32,
+                exit_reason::UNCOMPILED,
+            );
+            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+        }
+
+        // 5b. Indirect-branch (`bclr`/`bcctr`) cold limit and uncompiled stubs (PC in `eax`).
+        if let Some(lbl) = self.indirect_limit_lbl.take() {
+            self.a.bind(lbl);
+            self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, pc) as i32, Reg::Rax);
+            self.a.mov32_mi(
+                Reg::Rbp,
+                offset_of!(JitContext, exit_reason) as i32,
+                exit_reason::LIMIT,
+            );
+            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
+        }
+        if let Some(lbl) = self.indirect_uncomp_lbl.take() {
+            self.a.bind(lbl);
+            self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, pc) as i32, Reg::Rax);
             self.a.mov32_mi(
                 Reg::Rbp,
                 offset_of!(JitContext, exit_reason) as i32,
@@ -3309,41 +4373,6 @@ impl BlockCompiler {
             );
             self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
         }
-    }
-}
-
-/// Emits Level-2 `word_bitmap` checks for `[ecx, ecx + size)`.
-/// Uses ONLY `Rax`, `Rcx`, `Rdx`; preserves `Rcx` on miss, sets `Rcx = hit_word_phys`
-/// and jumps to `smc_exit_label` on hit.
-fn emit_l2_word_bitmap_check(a: &mut Asm, size: u32, smc_exit_label: Label) {
-    let emit_test_word = |a: &mut Asm, offset_add: i32| {
-        a.mov32_rr(Reg::Rax, Reg::Rcx);
-        if offset_add != 0 {
-            a.add32_ri(Reg::Rax, offset_add);
-        }
-        a.shr32_ri(Reg::Rax, 8); // (phys >> 2) >> 6 = u64 index
-        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, word_bitmap_ptr) as i32);
-        a.mov64_rm_sib_scale8(Reg::Rdx, Reg::Rdx, Reg::Rax);
-        a.mov32_rr(Reg::Rax, Reg::Rcx);
-        if offset_add != 0 {
-            a.add32_ri(Reg::Rax, offset_add);
-        }
-        a.shr32_ri(Reg::Rax, 2);
-        a.bt64_rr(Reg::Rdx, Reg::Rax);
-        let next_lbl = a.label();
-        a.jcc(Cc::Ae, next_lbl);
-        a.shl32_ri(Reg::Rax, 2);
-        a.mov32_rr(Reg::Rcx, Reg::Rax);
-        a.jmp(smc_exit_label);
-        a.bind(next_lbl);
-    };
-
-    emit_test_word(a, 0);
-    if size >= 8 {
-        emit_test_word(a, 4);
-    }
-    if size > 1 {
-        emit_test_word(a, (size - 1) as i32);
     }
 }
 

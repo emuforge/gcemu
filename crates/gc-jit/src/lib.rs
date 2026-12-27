@@ -37,7 +37,9 @@ use gc_types::map::MEM1_SIZE;
 use gc_types::{Bus, Cycle};
 
 use crate::code_parts::{CodeParts, DEFAULT_PART_BYTES, DEFAULT_PART_COUNT, Dropped};
-use crate::context::{DISPATCH_LEN, DISPATCH_MASK, DispatchEntry, JitContext, exit_reason};
+use crate::context::{
+    DISPATCH_LEN, DISPATCH_MASK, DispatchEntry, JitContext, WGP_STAGING_CAP, exit_reason,
+};
 #[cfg(target_arch = "x86_64")]
 use crate::smc::MEM1_PAGES;
 use crate::smc::SmcBitmap;
@@ -110,6 +112,8 @@ struct OutgoingPatch {
     patch_addr: *const u8,
     fallback_addr: *const u8,
     target_key: u64,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    is_call: bool,
 }
 
 /// Incoming direct-branch site targeting a specific guest block key.
@@ -119,6 +123,8 @@ struct IncomingLink {
     src_key: u64,
     patch_addr: *const u8,
     fallback_addr: *const u8,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    is_call: bool,
 }
 
 /// Metadata for one compiled block resident in the ring-partitioned code cache.
@@ -143,8 +149,8 @@ struct NativeBlock {
     code: Vec<u8>,
     insn_count: u32,
     cycles: u32,
-    /// `(patch_offset, fallback_offset, target_pc)` relative to the block start.
-    patches: Vec<(usize, usize, u32)>,
+    /// `(patch_offset, fallback_offset, target_pc, is_call)` relative to the block start.
+    patches: Vec<(usize, usize, u32, bool)>,
     #[cfg(target_arch = "x86_64")]
     fastmem_sites: Vec<FastmemSite>,
     is_self_spin: bool,
@@ -269,6 +275,89 @@ unsafe fn fastmem_fault_callback(ctx_ptr: *mut (), info: FaultInfo) -> Option<us
     Some(entry.stub_pc)
 }
 
+/// Direct C-ABI MMIO read helper invoked from `FastmemLoadStub` via `mmio_read_tramp`.
+///
+/// Returns `(val as u64) | ((cost as u64) << 32) | ((irq_now as u64) << 63)`.
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" fn jit_mmio_read<B: Bus>(
+    ctx_ptr: *mut JitContext,
+    phys: u32,
+    kind: u32,
+    now: u64,
+) -> u64 {
+    // SAFETY: `ctx_ptr` and `ctx.bus_ptr` are valid, exclusively borrowed for this
+    // synchronous native slice (`bus_ptr` is cleared immediately upon slice exit).
+    let ctx = unsafe { &mut *ctx_ptr };
+    let bank = phys & 0xFFFF_FC00;
+    if ctx.wgp_len != 0 && matches!(bank, 0x0C00_0000 | 0x0C00_1000 | 0x0C00_3000) {
+        return u64::MAX;
+    }
+    // SAFETY: `ctx.bus_ptr` points to the exclusively borrowed `&mut B` for this slice.
+    let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+    let (val, cost) = match kind {
+        1 => {
+            let (v, c) = bus.read8(phys, now);
+            (u32::from(v), c)
+        }
+        2 => {
+            let (v, c) = bus.read16(phys, now);
+            (u32::from(v), c)
+        }
+        6 => {
+            let (v, c) = bus.read16(phys, now);
+            (v as i16 as i32 as u32, c)
+        }
+        _ => bus.read32(phys, now),
+    };
+    if bus.external_irq_pending() {
+        ctx.irq_pending = 1;
+    }
+    let irq_now = u64::from(ctx.irq_pending != 0 && (ctx.msr & msr_bits::EE) != 0);
+    u64::from(val) | (u64::from(cost) << 32) | (irq_now << 63)
+}
+
+/// Direct C-ABI MMIO write helper invoked from `FastmemStoreStub` via `mmio_write_tramp`.
+///
+/// Returns `u64::MAX` (without touching `bus`) if `phys` belongs to a DMA/FIFO-reset
+/// MMIO bank (`PI`, `DI`, `EXI`, or `DSP AR_DMA_CNT`) that requires outer-loop SMC
+/// invalidation, otherwise returns `(cost as u64) | ((irq_now as u64) << 63)`.
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" fn jit_mmio_write<B: Bus>(
+    ctx_ptr: *mut JitContext,
+    phys: u32,
+    size: u32,
+    now: u64,
+) -> u64 {
+    let bank = phys & 0xFFFF_FC00;
+    let safe = matches!(
+        bank,
+        0x0C00_0000 | 0x0C00_1000 | 0x0C00_2000 | 0x0C00_4000 | 0x0C00_6400 | 0x0C00_6C00
+    ) || (bank == 0x0C00_5000 && !(0x0C00_5028..=0x0C00_502F).contains(&phys))
+        || matches!(phys, 0x0C00_3000 | 0x0C00_3004);
+    if !safe {
+        return u64::MAX;
+    }
+    // SAFETY: `ctx_ptr` and `ctx.bus_ptr` are valid, exclusively borrowed for this
+    // synchronous native slice (`bus_ptr` is cleared immediately upon slice exit).
+    let ctx = unsafe { &mut *ctx_ptr };
+    if ctx.wgp_len != 0 && matches!(bank, 0x0C00_0000 | 0x0C00_1000 | 0x0C00_3000) {
+        return u64::MAX;
+    }
+    // SAFETY: `ctx.bus_ptr` points to the exclusively borrowed `&mut B` for this slice.
+    let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+    let val = ctx.mmio_val;
+    let cost = match size {
+        1 => bus.write8(phys, val as u8, now),
+        2 => bus.write16(phys, val as u16, now),
+        _ => bus.write32(phys, val, now),
+    };
+    if bus.external_irq_pending() {
+        ctx.irq_pending = 1;
+    }
+    let irq_now = u64::from(ctx.irq_pending != 0 && (ctx.msr & msr_bits::EE) != 0);
+    u64::from(cost) | (irq_now << 63)
+}
+
 /// CPU execution mode flags governing native code generation for a basic block.
 #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
 #[derive(Clone, Copy)]
@@ -312,6 +401,8 @@ pub struct GekkoJit {
     dbat_cache_ok: bool,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     dbat_wgp_ok: bool,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    dbat_l1_ok: bool,
     #[cfg(target_arch = "x86_64")]
     has_fma: bool,
     #[cfg(target_arch = "x86_64")]
@@ -328,6 +419,12 @@ pub struct GekkoJit {
     pending_unprotect: Vec<usize>,
     #[cfg(target_arch = "x86_64")]
     need_unprotect_all: bool,
+    #[cfg(target_arch = "x86_64")]
+    tb_anchor_cycle: u64,
+    #[cfg(target_arch = "x86_64")]
+    tb_anchor_val: u64,
+    #[cfg(target_arch = "x86_64")]
+    tb_anchor_valid: bool,
     stats: JitStats,
 }
 
@@ -384,6 +481,7 @@ impl GekkoJit {
                 dbat_cache_key: ([0; 17], 0),
                 dbat_cache_ok: false,
                 dbat_wgp_ok: false,
+                dbat_l1_ok: false,
                 #[cfg(target_arch = "x86_64")]
                 has_fma: std::is_x86_feature_detected!("fma"),
                 #[cfg(target_arch = "x86_64")]
@@ -402,11 +500,25 @@ impl GekkoJit {
                 pending_unprotect: Vec::new(),
                 #[cfg(target_arch = "x86_64")]
                 need_unprotect_all: false,
+                #[cfg(target_arch = "x86_64")]
+                tb_anchor_cycle: u64::MAX,
+                #[cfg(target_arch = "x86_64")]
+                tb_anchor_val: 0,
+                #[cfg(target_arch = "x86_64")]
+                tb_anchor_valid: false,
                 stats: JitStats::default(),
             };
             if let Ok(mut parts) = CodeParts::new(part_count, part_bytes) {
                 #[cfg(target_arch = "x86_64")]
-                let (bytes, exit_off, dispatch_off, uncomp_off) = emit_x64_trampolines();
+                let (
+                    bytes,
+                    exit_off,
+                    dispatch_off,
+                    uncomp_off,
+                    mmio_read_off,
+                    mmio_write_off,
+                    l2_smc_off,
+                ) = emit_x64_trampolines();
                 #[cfg(target_arch = "aarch64")]
                 let (bytes, exit_off, dispatch_off, uncomp_off) = emit_a64_trampolines();
 
@@ -424,6 +536,12 @@ impl GekkoJit {
                     jit.ctx.dispatch_ptr = jit.dispatch.as_ptr();
                     jit.ctx.code_pages_ptr = jit.smc.code_pages.as_ptr();
                     jit.ctx.word_bitmap_ptr = jit.smc.word_bitmap.as_ptr();
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        jit.ctx.mmio_read_tramp = base.wrapping_add(mmio_read_off);
+                        jit.ctx.mmio_write_tramp = base.wrapping_add(mmio_write_off);
+                        jit.ctx.l2_smc_tramp = base.wrapping_add(l2_smc_off);
+                    }
                     jit.trampolines = Some(tramp);
                     jit.code = Some(parts);
                 }
@@ -692,18 +810,24 @@ impl GekkoJit {
     /// mapping (`DBAT0` + `DBAT2` and `DBAT1` + `DBAT3`).
     fn dbat_maps_standard_mem1(&mut self, spr_regs: &[u32; 1024], mem1_len: u32) -> bool {
         let sbe = spr_regs[spr::HID4] & hid4_bits::SBE;
+        let bat0 = &spr_regs[spr::DBAT0U..spr::DBAT0U + 8];
+        if self.dbat_cache_key.1 == mem1_len
+            && self.dbat_cache_key.0[16] == sbe
+            && self.dbat_cache_key.0[0..8] == *bat0
+            && (sbe == 0 || self.dbat_cache_key.0[8..16] == spr_regs[spr::DBAT4U..spr::DBAT4U + 8])
+        {
+            return self.dbat_cache_ok;
+        }
         let mut key = [0u32; 17];
-        key[0..8].copy_from_slice(&spr_regs[spr::DBAT0U..spr::DBAT0U + 8]);
+        key[0..8].copy_from_slice(bat0);
         if sbe != 0 {
             key[8..16].copy_from_slice(&spr_regs[spr::DBAT4U..spr::DBAT4U + 8]);
         }
         key[16] = sbe;
-        if self.dbat_cache_key == (key, mem1_len) {
-            return self.dbat_cache_ok;
-        }
 
         let chunks = ((mem1_len as usize) + 0x1_FFFF) >> 17;
         let mut wgp_ok = false;
+        let mut l1_ok = false;
         let ok = if chunks == 0 || chunks > 192 {
             false
         } else {
@@ -728,6 +852,11 @@ impl GekkoJit {
                     let phys = brpn | (0x6600u32 & bl);
                     wgp_ok = rw_sup && phys == 0x0600;
                 }
+                // Check whether 0xE000_0000 (slot 0x7000) maps R/W 1:1 to physical 0xE000_0000.
+                if (0x7000u32 & !bl) == bepi {
+                    let phys = brpn | (0x7000u32 & bl);
+                    l1_ok = rw_sup && phys == 0x7000;
+                }
                 for slot in 0..chunks {
                     let s = slot as u32;
                     let vc = 0x4000 + s;
@@ -748,6 +877,7 @@ impl GekkoJit {
         self.dbat_cache_key = (key, mem1_len);
         self.dbat_cache_ok = ok;
         self.dbat_wgp_ok = wgp_ok;
+        self.dbat_l1_ok = l1_ok;
         ok
     }
 
@@ -808,11 +938,13 @@ impl GekkoJit {
         &self,
         start_pc: u32,
         insts: &[u32],
+        mode: u32,
         flags: ModeFlags,
     ) -> Option<NativeBlock> {
         #[cfg(target_arch = "x86_64")]
         {
             let cfg = CompileConfig {
+                mode,
                 fast_mem1_mode: flags.fast_mem1_mode,
                 mem1_len: flags.mem1_len,
                 use_fastmem: flags.use_fastmem,
@@ -833,7 +965,7 @@ impl GekkoJit {
                 let rel =
                     i32::from_le_bytes([rel_bytes[0], rel_bytes[1], rel_bytes[2], rel_bytes[3]]);
                 let fallback_off = ((p.offset + 5) as isize + rel as isize) as usize;
-                patches.push((p.offset, fallback_off, p.target_pc));
+                patches.push((p.offset, fallback_off, p.target_pc, p.is_call));
             }
             Some(NativeBlock {
                 code: c.code,
@@ -847,6 +979,7 @@ impl GekkoJit {
 
         #[cfg(target_arch = "aarch64")]
         {
+            let _ = mode;
             let c = compile_block_a64(
                 start_pc,
                 insts,
@@ -858,7 +991,7 @@ impl GekkoJit {
                 code: c.code,
                 insn_count: c.insn_count,
                 cycles: c.cycles,
-                patches: c.branch_patches,
+                patches: c.branch_patches.into_iter().map(|(o, f, t)| (o, f, t, false)).collect(),
                 is_self_spin: c.is_self_spin,
             })
         }
@@ -953,6 +1086,59 @@ impl GekkoJit {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    fn sync_tb_anchor(&mut self, cpu: &mut Gekko) {
+        let saved = cpu.cycles;
+        let tb0 = cpu.timebase();
+        if self.tb_anchor_valid && saved >= self.tb_anchor_cycle {
+            let diff = saved - self.tb_anchor_cycle;
+            if self.tb_anchor_val.wrapping_add(diff / 12) == tb0 {
+                let to_next = 12 - (diff % 12);
+                cpu.cycles = saved.saturating_add(to_next);
+                let tb_next = cpu.timebase();
+                cpu.cycles = saved.saturating_add(to_next - 1);
+                let tb_prev = cpu.timebase();
+                cpu.cycles = saved;
+                if tb_prev == tb0 && tb_next == tb0.wrapping_add(1) {
+                    return;
+                }
+            }
+        }
+        // Cold path (boot, savestate load, or `mtspr TL_W/TU_W`): find exact phase `r` in 0..12
+        // via 4-step binary search on pure `const fn Gekko::timebase()`.
+        cpu.cycles = saved.saturating_add(12);
+        let tb12 = cpu.timebase();
+        cpu.cycles = saved;
+        if tb12 != tb0.wrapping_add(1) {
+            self.tb_anchor_valid = false;
+            self.tb_anchor_cycle = u64::MAX;
+            self.tb_anchor_val = 0;
+            return;
+        }
+        let mut lo = 1u64;
+        let mut hi = 12u64;
+        while lo < hi {
+            let mid = (lo + hi) >> 1;
+            cpu.cycles = saved.saturating_add(mid);
+            if cpu.timebase() != tb0 {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        cpu.cycles = saved;
+        let r = 12 - lo;
+        if saved >= r {
+            self.tb_anchor_cycle = saved - r;
+            self.tb_anchor_val = tb0;
+            self.tb_anchor_valid = true;
+        } else {
+            self.tb_anchor_valid = false;
+            self.tb_anchor_cycle = u64::MAX;
+            self.tb_anchor_val = 0;
+        }
+    }
+
     fn run_slice_native<B: Bus>(&mut self, cpu: &mut Gekko, bus: &mut B, deadline: Cycle) -> Cycle {
         let start_cycles = cpu.cycles;
         let tramp = self.trampolines.expect("checked active");
@@ -1013,6 +1199,12 @@ impl GekkoJit {
         self.ctx.gpr_ptr = cpu.gpr.as_mut_ptr();
         self.ctx.fpr_ptr = cpu.fpr.as_mut_ptr();
         self.ctx.spr_ptr = cpu.spr.as_mut_ptr();
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.ctx.mmio_read_fn = jit_mmio_read::<B> as *const ();
+            self.ctx.mmio_write_fn = jit_mmio_write::<B> as *const ();
+            self.sync_tb_anchor(cpu);
+        }
         let mem1 = bus.mem1_mut();
         let mem1_ptr = mem1.as_mut_ptr();
         self.ctx.mem1_ptr = mem1_ptr;
@@ -1027,6 +1219,8 @@ impl GekkoJit {
             if cpu.exceptions != 0 || irq_ready || cpu.cycles >= limit {
                 let _ = cpu.step(bus);
                 self.stats.interp_steps += 1;
+                #[cfg(target_arch = "x86_64")]
+                self.sync_tb_anchor(cpu);
                 continue;
             }
 
@@ -1049,6 +1243,8 @@ impl GekkoJit {
                         None => {
                             let _ = cpu.step(bus);
                             self.stats.interp_steps += 1;
+                            #[cfg(target_arch = "x86_64")]
+                            self.sync_tb_anchor(cpu);
                             continue;
                         }
                     }
@@ -1110,7 +1306,29 @@ impl GekkoJit {
             self.ctx.limit = limit;
             self.ctx.wgp_fast_ea = wgp_fast_ea;
             self.ctx.wgp_len = 0;
-            self.ctx.wgp_limit = 32u32.saturating_sub(cpu.wgp_buffered_bytes() as u32).max(1);
+            self.ctx.wgp_limit =
+                (WGP_STAGING_CAP as u32).saturating_sub(cpu.wgp_buffered_bytes() as u32).max(1);
+            #[cfg(target_arch = "x86_64")]
+            {
+                self.ctx.tb_anchor_cycle = self.tb_anchor_cycle;
+                self.ctx.tb_anchor_val = self.tb_anchor_val;
+                self.ctx.mmio_fast_ok = if flags.fast_mem1_mode == 2 && self.dbat_wgp_ok {
+                    2
+                } else if flags.fast_mem1_mode == 1 {
+                    1
+                } else {
+                    0
+                };
+                let lce = (cpu.spr[spr::HID2] & hid2_bits::LCE) != 0;
+                self.ctx.locked_l1_ptr = if lce
+                    && (flags.fast_mem1_mode == 1 || (flags.fast_mem1_mode == 2 && self.dbat_l1_ok))
+                {
+                    cpu.locked_l1.as_mut_ptr()
+                } else {
+                    core::ptr::null_mut()
+                };
+                self.ctx.bus_ptr = (&raw mut *bus).cast::<()>();
+            }
 
             self.stats.entries += 1;
 
@@ -1125,7 +1343,10 @@ impl GekkoJit {
             }
 
             #[cfg(target_arch = "x86_64")]
-            self.handle_post_exit_fastmem_backpatch();
+            {
+                self.ctx.bus_ptr = core::ptr::null_mut();
+                self.handle_post_exit_fastmem_backpatch();
+            }
 
             // Copy updated state back to `Gekko`.
             #[cfg(target_arch = "x86_64")]
@@ -1151,13 +1372,35 @@ impl GekkoJit {
             self.stats.wait_skips += u64::from(self.ctx.wait_skips);
 
             // Drain any inline Write Gather Pipe bytes staged in `self.ctx.wgp_buf`
-            // directly into `Gekko::wgp_write` so CPU WGP state stays 100% bit-exact.
+            // (up to 4 KiB / 128 bursts per native slice) using `Bus::write_gather_pipe_bulk`
+            // so vertex submission loops drain GP FIFO once instead of 128 times.
             if self.ctx.wgp_len > 0 {
                 let len = (self.ctx.wgp_len as usize).min(self.ctx.wgp_buf.len());
-                let mut tmp = [0u8; 64];
-                tmp[..len].copy_from_slice(&self.ctx.wgp_buf[..len]);
                 self.ctx.wgp_len = 0;
-                cpu.wgp_write(bus, &tmp[..len]);
+                let mut offset = 0usize;
+                let existing = cpu.wgp_buffered_bytes();
+                if existing > 0 {
+                    let fill = (32 - existing).min(len);
+                    let mut head = [0u8; 32];
+                    head[..fill].copy_from_slice(&self.ctx.wgp_buf[..fill]);
+                    cpu.wgp_write(bus, &head[..fill]);
+                    offset = fill;
+                }
+                let rem = len - offset;
+                let bulk_len = rem & !31;
+                if bulk_len > 0 {
+                    bus.write_gather_pipe_bulk(
+                        &self.ctx.wgp_buf[offset..offset + bulk_len],
+                        cpu.cycles,
+                    );
+                    offset += bulk_len;
+                }
+                if offset < len {
+                    let tail_len = len - offset;
+                    let mut tail = [0u8; 32];
+                    tail[..tail_len].copy_from_slice(&self.ctx.wgp_buf[offset..len]);
+                    cpu.wgp_write(bus, &tail[..tail_len]);
+                }
             }
 
             match self.ctx.exit_reason {
@@ -1166,6 +1409,8 @@ impl GekkoJit {
                     if cpu.cycles < deadline {
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
+                        #[cfg(target_arch = "x86_64")]
+                        self.sync_tb_anchor(cpu);
                     }
                 }
                 exit_reason::SMC => {
@@ -1179,6 +1424,8 @@ impl GekkoJit {
                     if cpu.cycles < deadline {
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
+                        #[cfg(target_arch = "x86_64")]
+                        self.sync_tb_anchor(cpu);
                     }
                 }
                 _ => {}
@@ -1224,7 +1471,7 @@ impl GekkoJit {
             self.scratch_insts.push(word);
         }
 
-        let compiled = self.compile_native(start_pc, &self.scratch_insts, flags)?;
+        let compiled = self.compile_native(start_pc, &self.scratch_insts, mode, flags)?;
 
         // Ensure room in the ring-partitioned code cache, evicting & unlinking oldest partition if needed.
         if let Some(dropped) = self.code.as_mut()?.make_room() {
@@ -1236,11 +1483,11 @@ impl GekkoJit {
 
         let mut outgoing = Vec::with_capacity(compiled.patches.len());
         let mut target_keys = Vec::with_capacity(compiled.patches.len());
-        for &(patch_off, fallback_off, target_pc) in &compiled.patches {
+        for &(patch_off, fallback_off, target_pc, is_call) in &compiled.patches {
             let patch_addr = code_ptr.wrapping_add(patch_off);
             let fallback_addr = code_ptr.wrapping_add(fallback_off);
             let target_key = Self::block_key(mode, target_pc);
-            outgoing.push(OutgoingPatch { patch_addr, fallback_addr, target_key });
+            outgoing.push(OutgoingPatch { patch_addr, fallback_addr, target_key, is_call });
             target_keys.push(target_key);
         }
 
@@ -1293,9 +1540,10 @@ impl GekkoJit {
                 src_key: key,
                 patch_addr: out.patch_addr,
                 fallback_addr: out.fallback_addr,
+                is_call: out.is_call,
             });
             if let Some(target_meta) = self.blocks.get(&out.target_key) {
-                self.patch_direct_branch(out.patch_addr, target_meta.code, true);
+                self.patch_direct_branch(out.patch_addr, target_meta.code, out.is_call, true);
             }
         }
 
@@ -1303,7 +1551,7 @@ impl GekkoJit {
         if let Some(waiters) = self.incoming.get(&key).cloned() {
             for link in waiters {
                 if self.blocks.contains_key(&link.src_key) {
-                    self.patch_direct_branch(link.patch_addr, code_ptr, true);
+                    self.patch_direct_branch(link.patch_addr, code_ptr, link.is_call, true);
                 }
             }
         }
@@ -1326,18 +1574,32 @@ impl GekkoJit {
         Some((code_ptr, is_spin))
     }
 
-    fn patch_direct_branch(&mut self, at: *const u8, target: *const u8, count_link: bool) {
+    fn patch_direct_branch(
+        &mut self,
+        at: *const u8,
+        target: *const u8,
+        is_call: bool,
+        count_link: bool,
+    ) {
         let Some(code) = &mut self.code else {
             return;
         };
         #[cfg(target_arch = "x86_64")]
-        let patched = if let Some(bytes) = Asm::encode_jmp_rel32(at as usize, target as usize) {
+        let encoded = if is_call {
+            Asm::encode_call_rel32(at as usize, target as usize)
+        } else {
+            Asm::encode_jmp_rel32(at as usize, target as usize)
+        };
+        #[cfg(target_arch = "x86_64")]
+        let patched = if let Some(bytes) = encoded {
             // SAFETY: No compiled code runs during compilation/linking/unlinking, and `at` is
-            // a 5-byte `jmp rel32` slot inside an active block in `self.code`.
+            // a 5-byte `jmp rel32` or `call rel32` slot inside an active block in `self.code`.
             unsafe { code.patch(at, &bytes) }
         } else {
             false
         };
+        #[cfg(target_arch = "aarch64")]
+        let _ = is_call;
         #[cfg(target_arch = "aarch64")]
         let patched = if let Some(word) = Asm64::encode_b_rel26(at as usize, target as usize) {
             let bytes = word.to_le_bytes();
@@ -1411,7 +1673,12 @@ impl GekkoJit {
                     continue;
                 }
                 if self.blocks.contains_key(&link.src_key) {
-                    self.patch_direct_branch(link.patch_addr, link.fallback_addr, false);
+                    self.patch_direct_branch(
+                        link.patch_addr,
+                        link.fallback_addr,
+                        link.is_call,
+                        false,
+                    );
                 }
             }
         }

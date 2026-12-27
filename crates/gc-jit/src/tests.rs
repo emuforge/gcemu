@@ -1207,3 +1207,547 @@ fn regcache_pressure_cr_fusion_dead_fprf_mfspr_and_ni_ftz_match_interpreter() {
     assert_eq!(cpu.fpr[26].ps0, 0x8000_0000_0000_0000, "NI=1 subnormal -2^-127 must FTZ to -0.0");
     assert_eq!(cpu.fpr[26].ps1, 0x0000_0000_0000_0000, "NI=1 subnormal +2^-127 must FTZ to +0.0");
 }
+
+#[test]
+fn bulk_4kib_wgp_staging_and_sync_flush_match_interpreter() {
+    #[derive(Clone)]
+    struct BulkWgpBus {
+        mem1: Vec<u8>,
+        wgp_bytes: Vec<u8>,
+        bulk_calls: u32,
+        single_calls: u32,
+    }
+    impl BulkWgpBus {
+        fn new() -> Self {
+            Self { mem1: vec![0; 0x10000], wgp_bytes: Vec::new(), bulk_calls: 0, single_calls: 0 }
+        }
+        fn write_code(&mut self, addr: u32, words: &[u32]) {
+            for (i, &w) in words.iter().enumerate() {
+                let off = (addr as usize) + i * 4;
+                self.mem1[off..off + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+    impl Bus for BulkWgpBus {
+        fn read8(&mut self, addr: u32, _: Cycle) -> (u8, Cost) {
+            (self.mem1.get(addr as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, addr: u32, _: Cycle) -> (u16, Cost) {
+            let a = addr as usize;
+            let v = if a + 2 <= self.mem1.len() {
+                u16::from_be_bytes([self.mem1[a], self.mem1[a + 1]])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read32(&mut self, addr: u32, _: Cycle) -> (u32, Cost) {
+            let a = addr as usize;
+            let v = if a + 4 <= self.mem1.len() {
+                u32::from_be_bytes([
+                    self.mem1[a],
+                    self.mem1[a + 1],
+                    self.mem1[a + 2],
+                    self.mem1[a + 3],
+                ])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read64(&mut self, addr: u32, now: Cycle) -> (u64, Cost) {
+            let (hi, c0) = self.read32(addr, now);
+            let (lo, c1) = self.read32(addr.wrapping_add(4), now);
+            ((u64::from(hi) << 32) | u64::from(lo), c0 + c1)
+        }
+        fn write8(&mut self, addr: u32, value: u8, _: Cycle) -> Cost {
+            if let Some(slot) = self.mem1.get_mut(addr as usize) {
+                *slot = value;
+            }
+            0
+        }
+        fn write16(&mut self, addr: u32, value: u16, _: Cycle) -> Cost {
+            let a = addr as usize;
+            if a + 2 <= self.mem1.len() {
+                self.mem1[a..a + 2].copy_from_slice(&value.to_be_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, addr: u32, value: u32, _: Cycle) -> Cost {
+            let a = addr as usize;
+            if a + 4 <= self.mem1.len() {
+                self.mem1[a..a + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, addr: u32, value: u64, now: Cycle) -> Cost {
+            self.write32(addr, (value >> 32) as u32, now)
+                + self.write32(addr.wrapping_add(4), value as u32, now)
+        }
+        fn external_irq_pending(&self) -> bool {
+            false
+        }
+        fn write_gather_pipe(&mut self, burst: &[u8; 32], _: Cycle) {
+            self.single_calls += 1;
+            self.wgp_bytes.extend_from_slice(burst);
+        }
+        fn write_gather_pipe_bulk(&mut self, bytes: &[u8], _: Cycle) {
+            let aligned = bytes.len() & !31;
+            if aligned > 0 {
+                self.bulk_calls += 1;
+                self.wgp_bytes.extend_from_slice(&bytes[..aligned]);
+            }
+        }
+        fn mem1(&self) -> &[u8] {
+            &self.mem1
+        }
+        fn mem1_mut(&mut self) -> &mut [u8] {
+            &mut self.mem1
+        }
+    }
+
+    let mut jit = GekkoJit::new();
+    let mut bus = BulkWgpBus::new();
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    cpu.spr[spr::HID2] = hid2_bits::WPE | hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.spr[spr::WPAR] = 0x0C00_8000;
+    cpu.gpr[3] = 0x0C00_8000; // WGP real-mode address
+    cpu.gpr[4] = 0x1122_3344;
+    cpu.gpr[5] = 0x5566;
+    cpu.gpr[6] = 0x77;
+    cpu.gpr[7] = 16; // loop 16 times -> 16 * 11 = 176 bytes (5 bursts + 16B tail)
+    cpu.fpr[1].set_both_f32(2.5, -1.25);
+
+    // Pre-seed 5 partial bytes in Gekko's WGP buffer so head-alignment + bulk + tail
+    // paths are ALL exercised together (`5 + 176 = 181` bytes = 5 bursts + 21B tail).
+    cpu.wgp_write(&mut bus, &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+
+    let code = [
+        // loop (0x1000): write 1 + 2 + 4 + 4 = 11 bytes per iteration
+        d_form(38, 6, 3, 0),             // stb r6, 0(r3)
+        d_form(44, 5, 3, 0),             // sth r5, 0(r3)
+        d_form(36, 4, 3, 0),             // stw r4, 0(r3)
+        d_form(52, 1, 3, 0),             // stfs f1, 0(r3)
+        d_form(14, 4, 4, 1),             // addi r4, r4, 1
+        d_form(14, 7, 7, u16::MAX),      // addi r7, r7, -1
+        d_form(11, 0, 7, 0),             // cmpwi r7, 0
+        b_form(4, 2, -28, false, false), // bne loop
+        // `sync` MUST flush all 5 staged bursts out of the 4 KiB buffer immediately!
+        x_form(31, 0, 0, 0, 598, false), // sync
+        i_form(0, false, false),         // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    jit.run_checked(&mut cpu, &mut bus, 300)
+        .expect("4 KiB bulk WGP staging + sync flush must match interpreter bit-for-bit");
+    ref_cpu.run_slice(&mut ref_bus, 300);
+
+    assert_eq!(bus.wgp_bytes, ref_bus.wgp_bytes);
+    assert_eq!(bus.wgp_bytes.len(), 5 * 32);
+    assert_eq!(cpu.wgp_buffered_bytes(), 21);
+    assert_eq!(ref_cpu.wgp_buffered_bytes(), 21);
+    #[cfg(target_arch = "x86_64")]
+    {
+        assert!(bus.bulk_calls >= 1, "expected multi-burst write_gather_pipe_bulk call");
+        assert_eq!(bus.single_calls, 1, "only the 1 partial head burst should use single write");
+        assert_eq!(jit.stats().interp_steps, 0);
+    }
+}
+
+#[test]
+fn blr_hardware_rsb_deep_recursion_and_extended_rc_fusion_match_interpreter() {
+    let mut jit = GekkoJit::new();
+    let mut bus = JitTestBus::new(0x10000);
+    let mut cpu = cpu_at(0x1000);
+    cpu.gpr[1] = 0x0000_F000; // stack pointer in MEM1
+    cpu.gpr[3] = 75; // > 64 recursion depth to exercise `min_rsp` plain-jmp cap!
+    cpu.gpr[10] = 0x7FFF_FFFF; // signed overflow edge case for `add.` + `blt` fusion!
+    cpu.gpr[11] = 1;
+    cpu.gpr[12] = 0x0000_00F0;
+
+    let mflr = |rd: u32| -> u32 { (31 << 26) | (rd << 21) | (8 << 16) | (339 << 1) };
+    let mtlr = |rs: u32| -> u32 { (31 << 26) | (rs << 21) | (8 << 16) | (467 << 1) };
+    let mtctr = |rs: u32| -> u32 { (31 << 26) | (rs << 21) | (9 << 16) | (467 << 1) };
+    let blr = x_form(19, 20, 0, 0, 16, false);
+    let bctr = x_form(19, 20, 0, 0, 528, false);
+
+    // Main block at 0x1000:
+    // 1. Call deep recursive sum `rec(75)` at 0x1200 (tests nested RSB + >64 cap!)
+    // 2. Execute `bl +4` PIC trick (must not pollute RSB)
+    // 3. Test extended `Rc=1` fusions: `add.` overflow (`0x7FFF_FFFF + 1 = 0x8000_0000 < 0`),
+    //    `mr.` (`or.`), `and.`, `xor.`, `rlwinm.`, `subf.` + `bc`/`bclr`
+    // 4. Test `mtctr` + `bctr` indirect dispatch and mismatched `mtlr` + `blr`!
+    let main_code = [
+        i_form(0x200, false, true), // 0x1000: bl 0x1200 -> r4 = sum(1..=75) = 2850
+        i_form(4, false, true),     // 0x1004: bl +4 (PIC trick!)
+        mflr(20),                   // 0x1008: r20 = 0x1008
+        // Signed overflow fusion check: 0x7FFF_FFFF + 1 = 0x8000_0000 (< 0, NOT > 0!)
+        x_form(31, 13, 10, 11, 266, true), // 0x100C: add. r13, r10, r11
+        b_form(12, 0, 8, false, false),    // 0x1010: blt +8 (MUST be taken!)
+        d_form(14, 21, 0, 999),            // 0x1014: skipped
+        // `mr.` (`or.` r14, r12, r12) + `bgt`
+        x_form(31, 12, 14, 12, 444, true), // 0x1018: mr. r14, r12 (0xF0 > 0)
+        b_form(12, 1, 8, false, false),    // 0x101C: bgt +8 (taken!)
+        d_form(14, 21, 0, 888),            // 0x1020: skipped
+        // `and.` + `beq` (0xF0 & 1 == 0)
+        x_form(31, 12, 15, 11, 28, true), // 0x1024: and. r15, r12, r11 (0 == 0)
+        b_form(12, 2, 8, false, false),   // 0x1028: beq +8 (taken!)
+        d_form(14, 21, 0, 777),           // 0x102C: skipped
+        // `subf.` (1 - 0xF0 = -239 < 0) + `blt`
+        x_form(31, 16, 12, 11, 40, true), // 0x1030: subf. r16, r12, r11
+        b_form(12, 0, 8, false, false),   // 0x1034: blt +8 (taken!)
+        d_form(14, 21, 0, 666),           // 0x1038: skipped
+        // `xor.` + `bne`, then call via `bctr` to 0x1300 (which overrides LR to 0x1054!)
+        x_form(31, 12, 17, 11, 316, true), // 0x103C: xor. r17, r12, r11 (0xF1 != 0)
+        b_form(4, 2, 8, false, false),     // 0x1040: bne +8 (taken!)
+        d_form(14, 21, 0, 555),            // 0x1044: skipped
+        d_form(14, 18, 0, 0x1300),         // 0x1048: li r18, 0x1300
+        mtctr(18),                         // 0x104C: mtctr r18
+        bctr,                              // 0x1050: bctr -> 0x1300
+        d_form(14, 22, 0, 42),             // 0x1054: landed via mismatched LR `blr`!
+        i_form(0, false, false),           // 0x1058: b .
+    ];
+    bus.write_code(0x1000, &main_code);
+
+    // Recursive `rec(r3)` at 0x1200: returns `r4 = sum(1..=r3)` preserving LR on stack.
+    let rec_code = [
+        d_form(11, 0, 3, 0),               // 0x1200: cmpwi r3, 0
+        b_form(4, 2, 12, false, false),    // 0x1204: bne +12 (0x1210)
+        d_form(14, 4, 0, 0),               // 0x1208: li r4, 0
+        blr,                               // 0x120C: blr
+        d_form(37, 1, 1, (-16i16) as u16), // 0x1210: stwu r1, -16(r1)
+        mflr(0),                           // 0x1214: mflr r0
+        d_form(36, 0, 1, 8),               // 0x1218: stw r0, 8(r1)
+        d_form(36, 3, 1, 12),              // 0x121C: stw r3, 12(r1)
+        d_form(14, 3, 3, u16::MAX),        // 0x1220: addi r3, r3, -1
+        i_form(-0x24, false, true),        // 0x1224: bl 0x1200
+        d_form(32, 3, 1, 12),              // 0x1228: lwz r3, 12(r1)
+        x_form(31, 4, 4, 3, 266, false),   // 0x122C: add r4, r4, r3
+        d_form(32, 0, 1, 8),               // 0x1230: lwz r0, 8(r1)
+        mtlr(0),                           // 0x1234: mtlr r0
+        d_form(14, 1, 1, 16),              // 0x1238: addi r1, r1, 16
+        blr,                               // 0x123C: blr
+    ];
+    bus.write_code(0x1200, &rec_code);
+
+    // Mismatched-LR target at 0x1300: sets `LR = 0x1054` and executes `blr`.
+    let mismatch_code = [d_form(14, 19, 0, 0x1054), mtlr(19), blr];
+    bus.write_code(0x1300, &mismatch_code);
+
+    jit.run_checked(&mut cpu, &mut bus, 3000)
+        .expect("BLR RSB, >64 recursion cap, mismatched LR, and extended Rc=1 fusion must match");
+    assert_eq!(cpu.gpr[4], 75 * 76 / 2);
+    assert_eq!(cpu.gpr[20], 0x1008);
+    assert_eq!(cpu.gpr[21], 0);
+    assert_eq!(cpu.gpr[22], 42);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(jit.stats().interp_steps, 0);
+}
+
+#[test]
+fn inline_mftb_rfi_hid0_mmio_trampoline_and_locked_l1_match_interpreter() {
+    #[cfg(target_arch = "x86_64")]
+    use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
+    use gc_types::map::MEM1_SIZE;
+
+    struct R2HwBus {
+        #[cfg(target_arch = "x86_64")]
+        fastmem: Option<(FastmemRegion, FastmemControl)>,
+        mem1_fallback: Vec<u8>,
+        dsp_reg: u16,
+        vi_reg: u32,
+        di_reg: u32,
+        irq_asserted: bool,
+    }
+    impl R2HwBus {
+        fn new() -> Self {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let aliases = [
+                    ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: 0x8000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: 0xC000_0000, region_index: 0 },
+                ];
+                if let Ok(arena) = FastmemArena::new(&[MEM1_SIZE], &aliases) {
+                    let (ctrl, mut regions) = arena.into_parts();
+                    if ctrl.page_size() == 4096
+                        && let Some(region) = regions.pop()
+                    {
+                        return Self {
+                            fastmem: Some((region, ctrl)),
+                            mem1_fallback: Vec::new(),
+                            dsp_reg: 0x8001,
+                            vi_reg: 0x1234_5678,
+                            di_reg: 0xDEAD_BEEF,
+                            irq_asserted: false,
+                        };
+                    }
+                }
+            }
+            Self {
+                #[cfg(target_arch = "x86_64")]
+                fastmem: None,
+                mem1_fallback: vec![0; MEM1_SIZE],
+                dsp_reg: 0x8001,
+                vi_reg: 0x1234_5678,
+                di_reg: 0xDEAD_BEEF,
+                irq_asserted: false,
+            }
+        }
+        fn write_code(&mut self, phys: u32, words: &[u32]) {
+            let mem = self.mem1_mut();
+            for (i, &w) in words.iter().enumerate() {
+                let off = (phys as usize) + i * 4;
+                mem[off..off + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+    impl Clone for R2HwBus {
+        fn clone(&self) -> Self {
+            let mut copy = Self::new();
+            copy.mem1_mut().copy_from_slice(self.mem1());
+            copy.dsp_reg = self.dsp_reg;
+            copy.vi_reg = self.vi_reg;
+            copy.di_reg = self.di_reg;
+            copy.irq_asserted = self.irq_asserted;
+            copy
+        }
+    }
+    impl Bus for R2HwBus {
+        fn read8(&mut self, addr: u32, _: Cycle) -> (u8, Cost) {
+            if addr == 0x0C00_2000 {
+                return (((self.vi_reg >> 24) & 0xFF) as u8, 2);
+            }
+            (self.mem1().get(addr as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, addr: u32, _: Cycle) -> (u16, Cost) {
+            if addr == 0x0C00_5000 {
+                // Non-zero bus cost + mutating state to verify cycle & value parity!
+                self.dsp_reg = self.dsp_reg.wrapping_add(1);
+                return (self.dsp_reg, 3);
+            }
+            if addr == 0x0C00_5002 {
+                // Triggers immediate external IRQ on read!
+                self.irq_asserted = true;
+                return (0xCAFE, 1);
+            }
+            let m = self.mem1();
+            let a = addr as usize;
+            let v = if a + 2 <= m.len() { u16::from_be_bytes([m[a], m[a + 1]]) } else { 0 };
+            (v, 0)
+        }
+        fn read32(&mut self, addr: u32, _: Cycle) -> (u32, Cost) {
+            if addr == 0x0C00_2000 {
+                return (self.vi_reg, 2);
+            }
+            if addr == 0x0C00_6000 {
+                return (self.di_reg, 0);
+            }
+            let m = self.mem1();
+            let a = addr as usize;
+            let v = if a + 4 <= m.len() {
+                u32::from_be_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read64(&mut self, addr: u32, now: Cycle) -> (u64, Cost) {
+            let (hi, c0) = self.read32(addr, now);
+            let (lo, c1) = self.read32(addr.wrapping_add(4), now);
+            ((u64::from(hi) << 32) | u64::from(lo), c0 + c1)
+        }
+        fn write8(&mut self, addr: u32, val: u8, _: Cycle) -> Cost {
+            if let Some(slot) = self.mem1_mut().get_mut(addr as usize) {
+                *slot = val;
+            }
+            0
+        }
+        fn write16(&mut self, addr: u32, val: u16, _: Cycle) -> Cost {
+            if addr == 0x0C00_5000 {
+                self.dsp_reg = val;
+                return 2;
+            }
+            let m = self.mem1_mut();
+            let a = addr as usize;
+            if a + 2 <= m.len() {
+                m[a..a + 2].copy_from_slice(&val.to_be_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, addr: u32, val: u32, _: Cycle) -> Cost {
+            if addr == 0x0C00_2000 {
+                self.vi_reg = val;
+                return 2;
+            }
+            if addr == 0x0C00_6000 {
+                // Unsafe DMA bank (must fall back cleanly to interpreter!).
+                self.di_reg = val;
+                return 0;
+            }
+            if addr == 0x0C00_3000 {
+                // PI_INTSR ack clears external IRQ.
+                self.irq_asserted = false;
+                return 0;
+            }
+            let m = self.mem1_mut();
+            let a = addr as usize;
+            if a + 4 <= m.len() {
+                m[a..a + 4].copy_from_slice(&val.to_be_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, addr: u32, value: u64, now: Cycle) -> Cost {
+            self.write32(addr, (value >> 32) as u32, now)
+                + self.write32(addr.wrapping_add(4), value as u32, now)
+        }
+        fn external_irq_pending(&self) -> bool {
+            self.irq_asserted
+        }
+        fn write_gather_pipe(&mut self, _burst: &[u8; 32], _: Cycle) {}
+        fn mem1(&self) -> &[u8] {
+            #[cfg(target_arch = "x86_64")]
+            if let Some((region, _)) = &self.fastmem {
+                return region;
+            }
+            &self.mem1_fallback
+        }
+        fn mem1_mut(&mut self) -> &mut [u8] {
+            #[cfg(target_arch = "x86_64")]
+            if let Some((region, _)) = &mut self.fastmem {
+                return region;
+            }
+            &mut self.mem1_fallback
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+            self.fastmem.as_ref().map(|(_, ctrl)| ctrl.arena_base())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn fastmem_page_size(&self) -> usize {
+            self.fastmem.as_ref().map_or(0, |(_, ctrl)| ctrl.page_size())
+        }
+        #[cfg(target_arch = "x86_64")]
+        fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+            if let Some((_, ctrl)) = &self.fastmem {
+                let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
+                let _ = ctrl.protect_region_aliases(0, phys_page_4k * 4096, 4096, prot);
+            }
+        }
+    }
+
+    let mut jit = GekkoJit::new();
+    let mut bus = R2HwBus::new();
+    let mut cpu = cpu_at(0x8000_1000);
+    cpu.cycles = 7; // non-zero cycle phase (`7 % 12 != 0`)!
+    cpu.set_timebase(0x0000_0002_0000_0100);
+    cpu.cycles = 23; // elapsed = 16 cycles -> `tb_rem = 4`!
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP | msr_bits::EE;
+    cpu.spr[spr::HID2] = hid2_bits::LCE | hid2_bits::PSE;
+    // Standard 24 MiB DBATs + 0xCC00_0000 MMIO + 0xE000_0000 Locked L1!
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT2U] = 0x8100_00FE;
+    cpu.spr[spr::DBAT2L] = 0x0100_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.spr[spr::DBAT3U] = 0xC100_00FE;
+    cpu.spr[spr::DBAT3L] = 0x0100_002A;
+    cpu.spr[spr::HID4] = gc_cpu::regs::hid4_bits::SBE;
+    cpu.spr[spr::DBAT4U] = 0xCC00_001E;
+    cpu.spr[spr::DBAT4L] = 0x0C00_002A;
+    cpu.spr[spr::DBAT5U] = 0xE000_0002;
+    cpu.spr[spr::DBAT5L] = 0xE000_0002;
+    cpu.rebuild_bats();
+
+    bus.mem1_mut()[0x4000..0x4004].copy_from_slice(&0xABCD_1234u32.to_be_bytes());
+    cpu.gpr[3] = 0xCC00_5000; // DSP MMIO
+    cpu.gpr[4] = 0xCC00_2000; // VI MMIO
+    cpu.gpr[5] = 0xCC00_6000; // DI MMIO (unsafe DMA bank -> interp fallback)
+    cpu.gpr[6] = 0xE000_0100; // Locked L1 cache!
+    cpu.gpr[7] = 0x8000_4000; // MEM1 for polymorphic load test!
+    cpu.gpr[8] = gc_cpu::regs::hid0_bits::DCE
+        | gc_cpu::regs::hid0_bits::ICE
+        | gc_cpu::regs::hid0_bits::ICFI
+        | gc_cpu::regs::hid0_bits::DCFI;
+
+    let mftb = |rd: u32, tb_spr: usize| -> u32 {
+        let lo = (tb_spr as u32) & 0x1F;
+        let hi = ((tb_spr as u32) >> 5) & 0x1F;
+        (31 << 26) | (rd << 21) | (lo << 16) | (hi << 11) | (371 << 1)
+    };
+    let mtspr = |rs: u32, spr_num: usize| -> u32 {
+        let lo = (spr_num as u32) & 0x1F;
+        let hi = ((spr_num as u32) >> 5) & 0x1F;
+        (31 << 26) | (rs << 21) | (lo << 16) | (hi << 11) | (467 << 1)
+    };
+    let rfi = x_form(19, 0, 0, 0, 50, false);
+
+    // External IRQ vector at 0x0500 (runs in real mode `DR=0, IR=0`!):
+    // Acknowledge PI_INTSR at physical 0x0C00_3000, increment r29, and `rfi` back!
+    let irq_handler = [
+        d_form(15, 28, 0, 0x0C00),  // lis r28, 0x0C00
+        d_form(36, 28, 28, 0x3000), // stw r28, 0x3000(r28) -> clears irq_asserted!
+        d_form(14, 29, 29, 1),      // addi r29, r29, 1
+        rfi,                        // rfi back to virtual `DR=1, IR=1, EE=1`!
+    ];
+    bus.write_code(0x0500, &irq_handler);
+
+    // Helper subroutine at 0x8000_2000: `lwz r25, 0(r9); blr` (polymorphic MMIO + MEM1!)
+    let poly_fn = [d_form(32, 25, 9, 0), x_form(19, 20, 0, 0, 16, false)];
+    bus.write_code(0x2000, &poly_fn);
+
+    let main_code = [
+        // 1. Inline `mftb` TBL & TBU across cycle ticks + `mtspr HID0` (self-clearing ICFI/DCFI)
+        mftb(10, spr::TL),
+        mftb(11, spr::TU),
+        mtspr(8, spr::HID0),
+        // 2. Direct C-ABI MMIO reads & writes (DSP 16-bit, VI 32-bit, DI fallback)
+        d_form(40, 12, 3, 0), // lhz r12, 0(r3) -> DSP (0x8002, cost=3)
+        d_form(42, 13, 3, 0), // lha r13, 0(r3) -> DSP sign-extended (0xFFFF8003, cost=3)
+        d_form(44, 10, 3, 0), // sth r10, 0(r3) -> DSP write
+        d_form(32, 14, 4, 0), // lwz r14, 0(r4) -> VI read (0x12345678, cost=2)
+        d_form(36, 10, 4, 0), // stw r10, 0(r4) -> VI write
+        d_form(36, 14, 5, 0), // stw r14, 0(r5) -> DI write (unsafe bank -> interp fallback)
+        // 3. Locked L1 Data Cache (`0xE000_0100`) 32-bit + 16-bit + 8-bit roundtrip
+        d_form(36, 14, 6, 0), // stw r14, 0(r6)
+        d_form(32, 15, 6, 0), // lwz r15, 0(r6) -> 0x12345678
+        d_form(40, 16, 6, 2), // lhz r16, 2(r6) -> 0x5678
+        d_form(34, 17, 6, 1), // lbz r17, 1(r6) -> 0x34
+        // 4. Polymorphic backpatched load: call 0x8000_2000 with MMIO (r4), then MEM1 (r7)!
+        d_form(14, 9, 4, 0),                  // mr r9, r4 (VI MMIO)
+        i_form(0x1000 - 14 * 4, false, true), // bl 0x8000_2000 -> r25 = vi_reg
+        d_form(14, 26, 25, 0),                // mr r26, r25
+        d_form(14, 9, 7, 0),                  // mr r9, r7 (MEM1!)
+        i_form(0x1000 - 17 * 4, false, true), // bl 0x8000_2000 -> r25 = 0xABCD_1234
+        // 5. MMIO read that asserts immediate External IRQ (`0xCC00_5002`) -> jumps to 0x0500 -> `rfi`!
+        d_form(40, 18, 3, 2), // lhz r18, 2(r3) -> 0xCAFE + asserts IRQ -> 0x0500 -> rfi!
+        // 6. Verify `mftb` after `rfi` and loop forever.
+        mftb(19, spr::TL),
+        i_form(0, false, false), // b .
+    ];
+    bus.write_code(0x1000, &main_code);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    jit.run_checked(&mut cpu, &mut bus, 350)
+        .expect("mftb, rfi, HID0, direct MMIO trampoline, IRQ exit, and Locked L1 must match");
+    ref_cpu.run_slice(&mut ref_bus, 350);
+
+    assert_eq!(cpu.spr[spr::HID0], gc_cpu::regs::hid0_bits::DCE | gc_cpu::regs::hid0_bits::ICE);
+    assert_eq!(cpu.gpr[12], 0x8002);
+    assert_eq!(cpu.gpr[13], 0xFFFF_8003);
+    assert_eq!(cpu.gpr[14], 0x1234_5678);
+    assert_eq!(cpu.gpr[15], 0x1234_5678);
+    assert_eq!(cpu.gpr[16], 0x5678);
+    assert_eq!(cpu.gpr[17], 0x34);
+    assert_eq!(cpu.gpr[25], 0xABCD_1234);
+    assert_eq!(cpu.gpr[18], 0xCAFE);
+    assert_eq!(cpu.gpr[29], 1, "external IRQ triggered by MMIO read must run handler and rfi");
+    assert_eq!(bus.di_reg, 0x1234_5678);
+}

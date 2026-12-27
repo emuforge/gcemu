@@ -318,6 +318,7 @@ impl BlockCompiler {
             });
             self.a.bind(resume_lbl);
 
+            let can_be_mmio_or_wgp = !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
             self.fastmem_store_stubs.push(FastmemStoreStub {
                 stub_label: fault_stub_lbl,
                 resume_label: resume_lbl,
@@ -328,6 +329,7 @@ impl BlockCompiler {
                 cost,
                 update,
                 ra,
+                can_be_mmio_or_wgp,
                 kind: stub_kind,
                 snap,
             });
@@ -737,6 +739,7 @@ impl BlockCompiler {
                 is_store: true,
             });
 
+            let can_be_mmio_or_wgp = !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
             self.fastmem_store_stubs.push(FastmemStoreStub {
                 stub_label: fault_stub_lbl,
                 resume_label: resume_lbl,
@@ -747,6 +750,7 @@ impl BlockCompiler {
                 cost,
                 update,
                 ra,
+                can_be_mmio_or_wgp,
                 kind: stub_kind,
                 snap,
             });

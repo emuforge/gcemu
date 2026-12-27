@@ -274,6 +274,13 @@ pub static FP_CONSTS: FpConsts = FpConsts {
     half_29bit: [0x0000_0000_1000_0000; 2],
 };
 
+/// Target capacity (in bytes) of the inline Write Gather Pipe staging buffer
+/// (`128 x 32-byte` GX vertex bursts = 4 KiB) before flushing out to `Bus`.
+pub const WGP_STAGING_CAP: usize = 4096;
+/// Backing size of [`JitContext::wgp_buf`] (includes 32-byte tail headroom so an
+/// 8-byte store right below `wgp_limit` never overflows).
+pub const WGP_STAGING_BUF_LEN: usize = WGP_STAGING_CAP + 32;
+
 /// Tagged direct-mapped dispatch table entry (`16` bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -382,8 +389,34 @@ pub struct JitContext {
     pub frsqrte_table_ptr: *const [i32; 2],
     /// Pointer to 16-byte aligned [`FP_CONSTS`] SSE2 constant table.
     pub fp_consts_ptr: *const FpConsts,
-    /// Inline 64-byte Write Gather Pipe staging buffer (drained into `Gekko::wgp_write`).
-    pub wgp_buf: [u8; 64],
+    /// Saved host `RSP` on native entry for instant unwinding of `bl`/`blr` host call frames.
+    pub saved_rsp: u64,
+    /// Lower bound (`saved_rsp - 1024`) capping nested `bl` host stack depth at 64 frames.
+    pub min_rsp: u64,
+    /// Anchored Gekko cycle matching `tb_base_cycle (mod 12)` (`u64::MAX` when unavailable).
+    pub tb_anchor_cycle: u64,
+    /// 64-bit Timebase value at [`Self::tb_anchor_cycle`].
+    pub tb_anchor_val: u64,
+    /// Non-zero when `0xCC00_0000..=0xCC00_7FFF` maps 1:1 R/W to physical `0x0C00_0000..=0x0C00_7FFF`.
+    pub mmio_fast_ok: u32,
+    /// Host-endian payload value passed to [`Self::mmio_write_fn`].
+    pub mmio_val: u32,
+    /// Type-erased `&mut B` (`B: Bus`) pointer valid during `run_slice_native`.
+    pub bus_ptr: *mut (),
+    /// Permanent ABI trampoline saving/restoring cached host regs around `mmio_read_fn`.
+    pub mmio_read_tramp: *const u8,
+    /// Permanent ABI trampoline saving/restoring cached host regs around `mmio_write_fn`.
+    pub mmio_write_tramp: *const u8,
+    /// Permanent helper trampoline performing Level-2 `word_bitmap` SMC check.
+    pub l2_smc_tramp: *const u8,
+    /// Pointer to `Gekko::locked_l1[0]` (16 KiB) when `HID2.LCE == 1` and mapped, else null.
+    pub locked_l1_ptr: *mut u8,
+    /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMIO read helper.
+    pub mmio_read_fn: *const (),
+    /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMIO write helper.
+    pub mmio_write_fn: *const (),
+    /// Inline 4 KiB (+32B headroom) Write Gather Pipe staging buffer (drained into `Bus`).
+    pub wgp_buf: [u8; WGP_STAGING_BUF_LEN],
 }
 
 impl Default for JitContext {
@@ -427,7 +460,20 @@ impl Default for JitContext {
             fres_table_ptr: FRES_TABLE.as_ptr(),
             frsqrte_table_ptr: FRSQRTE_TABLE.as_ptr(),
             fp_consts_ptr: &raw const FP_CONSTS,
-            wgp_buf: [0; 64],
+            saved_rsp: 0,
+            min_rsp: 0,
+            tb_anchor_cycle: u64::MAX,
+            tb_anchor_val: 0,
+            mmio_fast_ok: 0,
+            mmio_val: 0,
+            bus_ptr: core::ptr::null_mut(),
+            mmio_read_tramp: core::ptr::null(),
+            mmio_write_tramp: core::ptr::null(),
+            l2_smc_tramp: core::ptr::null(),
+            locked_l1_ptr: core::ptr::null_mut(),
+            mmio_read_fn: core::ptr::null(),
+            mmio_write_fn: core::ptr::null(),
+            wgp_buf: [0; WGP_STAGING_BUF_LEN],
         }
     }
 }

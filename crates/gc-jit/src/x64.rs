@@ -143,13 +143,15 @@ pub enum Cc {
 #[derive(Clone, Copy, Debug)]
 pub struct Label(usize);
 
-/// Byte offset of a 5-byte `jmp rel32` instruction eligible for block-link patching.
+/// Byte offset of a 5-byte `jmp rel32` or `call rel32` instruction eligible for block-link patching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JmpPatch {
-    /// Offset of the `0xE9` opcode byte relative to the start of the block.
+    /// Offset of the `0xE9` (`jmp`) or `0xE8` (`call`) opcode byte relative to the start of the block.
     pub offset: usize,
     /// Target guest PC for this branch exit.
     pub target_pc: u32,
+    /// `true` for a 5-byte `call rel32` (`0xE8`), `false` for a 5-byte `jmp rel32` (`0xE9`).
+    pub is_call: bool,
 }
 
 /// `x86_64` machine-code byte emitter with label fixups.
@@ -225,11 +227,23 @@ impl Asm {
     /// Returns `None` if `to - (from + 5)` does not fit in an `i32`.
     #[must_use]
     pub fn encode_jmp_rel32(from: usize, to: usize) -> Option<[u8; 5]> {
+        Self::encode_rel32_op(0xE9, from, to)
+    }
+
+    /// Encodes a 5-byte `call rel32` instruction calling `to` from `from`.
+    ///
+    /// Returns `None` if `to - (from + 5)` does not fit in an `i32`.
+    #[must_use]
+    pub fn encode_call_rel32(from: usize, to: usize) -> Option<[u8; 5]> {
+        Self::encode_rel32_op(0xE8, from, to)
+    }
+
+    fn encode_rel32_op(op: u8, from: usize, to: usize) -> Option<[u8; 5]> {
         let next_rip = from.checked_add(5)?;
         let diff = (to as isize).checked_sub(next_rip as isize)?;
         let rel = i32::try_from(diff).ok()?;
         let b = rel.to_le_bytes();
-        Some([0xE9, b[0], b[1], b[2], b[3]])
+        Some([op, b[0], b[1], b[2], b[3]])
     }
 
     #[inline(always)]
@@ -327,6 +341,13 @@ impl Asm {
         self.push(0xC3);
     }
 
+    /// `ret imm16` (pops return RIP via hardware RSB and adds `imm` bytes to RSP).
+    pub fn ret_imm16(&mut self, imm: u16) {
+        self.push(0xC2);
+        self.push((imm & 0xFF) as u8);
+        self.push((imm >> 8) as u8);
+    }
+
     pub fn nop(&mut self) {
         self.push(0x90);
     }
@@ -353,6 +374,17 @@ impl Asm {
         start
     }
 
+    /// Emits a 5-byte `call rel32` placeholder targeting `label` and returns the
+    /// byte offset of the `0xE8` opcode for later patching via [`Self::encode_call_rel32`].
+    pub fn call_patchable(&mut self, fallback: Label) -> usize {
+        let start = self.code.len();
+        self.push(0xE8);
+        let pos = self.code.len();
+        self.push_u32(0);
+        self.fixups.push((pos, fallback.0));
+        start
+    }
+
     pub fn jcc(&mut self, cc: Cc, label: Label) {
         self.push(0x0F);
         self.push(0x80 | (cc as u8));
@@ -371,6 +403,13 @@ impl Asm {
         self.rex(0, 0, 0, base.hi());
         self.push(0xFF);
         self.modrm_mem(4, base, disp);
+    }
+
+    /// `call qword ptr [base + disp]`
+    pub fn call_m(&mut self, base: Reg, disp: i32) {
+        self.rex(0, 0, 0, base.hi());
+        self.push(0xFF);
+        self.modrm_mem(2, base, disp);
     }
 
     // --- Data movement ---
@@ -786,7 +825,28 @@ impl Asm {
         self.modrm_rr(src.lo(), dst.lo());
     }
 
+    /// `add r64, qword ptr [base + disp]`
+    pub fn add64_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(1, dst.hi(), 0, base.hi());
+        self.push(0x03);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
+    /// `sub r64, qword ptr [base + disp]`
+    pub fn sub64_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(1, dst.hi(), 0, base.hi());
+        self.push(0x2B);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
     /// Unsigned 128-by-64 division `rdx:rax / src` -> quotient in `rax`, remainder in `rdx`.
+    /// Unsigned 64-bit multiply: `rdx:rax = rax * src`.
+    pub fn mul64_rdx_rax(&mut self, src: Reg) {
+        self.rex(1, 0, 0, src.hi());
+        self.push(0xF7);
+        self.modrm_rr(4, src.lo());
+    }
+
     pub fn div64_rdx_rax(&mut self, src: Reg) {
         self.rex(1, 0, 0, src.hi());
         self.push(0xF7);
@@ -1082,10 +1142,52 @@ impl Asm {
         self.modrm_mem(r.lo(), base, disp);
     }
 
+    /// `cmp qword ptr [base + disp], r64`
+    pub fn cmp64_mr(&mut self, base: Reg, disp: i32, r: Reg) {
+        self.rex(1, r.hi(), 0, base.hi());
+        self.push(0x39);
+        self.modrm_mem(r.lo(), base, disp);
+    }
+
+    /// `cmp r64, qword ptr [base + disp]`
+    pub fn cmp64_rm(&mut self, r: Reg, base: Reg, disp: i32) {
+        self.rex(1, r.hi(), 0, base.hi());
+        self.push(0x3B);
+        self.modrm_mem(r.lo(), base, disp);
+    }
+
     pub fn cmp64_rr(&mut self, a: Reg, b: Reg) {
         self.rex(1, b.hi(), 0, a.hi());
         self.push(0x39);
         self.modrm_rr(b.lo(), a.lo());
+    }
+
+    /// `cmp r64, sign_ext(imm32)`
+    pub fn cmp64_ri(&mut self, r: Reg, imm: i32) {
+        self.rex(1, 0, 0, r.hi());
+        if (-128..=127).contains(&imm) {
+            self.push(0x83);
+            self.modrm_rr(7, r.lo());
+            self.push(imm as i8 as u8);
+        } else {
+            self.push(0x81);
+            self.modrm_rr(7, r.lo());
+            self.push_u32(imm as u32);
+        }
+    }
+
+    /// `cmp dword ptr [base + disp], imm32`
+    pub fn cmp32_mi(&mut self, base: Reg, disp: i32, imm: i32) {
+        self.rex(0, 0, 0, base.hi());
+        if (-128..=127).contains(&imm) {
+            self.push(0x83);
+            self.modrm_mem(7, base, disp);
+            self.push(imm as i8 as u8);
+        } else {
+            self.push(0x81);
+            self.modrm_mem(7, base, disp);
+            self.push_u32(imm as u32);
+        }
     }
 
     pub fn test32_rr(&mut self, a: Reg, b: Reg) {

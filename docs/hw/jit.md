@@ -14,10 +14,13 @@ and registering the async-signal-safe `FastmemGuard` fault callback), with
 ## Ring-Partitioned Code Cache (`code_parts.rs`)
 
 Executable memory is allocated once via `forge_jit_memory::CodeMemory` and divided into **8 ring
-partitions of 2 MiB each** (16 MiB total, configurable via `GekkoJit::with_partitions`):
+partitions of 4 MiB each** (32 MiB total, configurable via `GekkoJit::with_partitions`):
 
 - Partition 0 reserves its prefix for permanent ABI trampolines (`enter`, `exit`, `dispatch`,
-  `uncompiled`).
+  `uncompiled`, `mmio_read`, `mmio_write`, and `l2_smc`).
+- Keeping MMIO/Locked-L1 dispatch and Level-2 SMC checks in shared permanent trampolines (plus
+  omitting MMIO/WGP stub code on stack/SDA `r1`/`r2`/`r13` accesses) keeps compiled blocks compact
+  and eliminates mid-race ring-partition evictions on retail titles.
 - When the active partition has fewer than `MAX_BLOCK_BYTES` (32 KiB) left, the allocator advances
   to the next partition. On wrap-around, only the oldest partition is reclaimed (`Dropped`): every
   block inside it is removed from the dispatch table, its per-partition fastmem fault slice is
@@ -39,23 +42,34 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
   BAT region (or loaded from a high constant), subsequent D-form loads (`lwz`, `lbz`, `lhz`,
   `lha`, `lfs`, `lfd`) emit a single `[r13 + r_a + simm]` instruction with zero bounds checks
   and zero `lea`.
-- **Per-Partition O(1) Fault Table & Backpatching:** Each ring partition maintains a strictly
-  monotonically sorted `Vec<FastmemFaultEntry>` (zero sorting ever required). On `SIGSEGV`
-  (MMIO, Write Gather Pipe `0xCC00_8000`, EFB, Locked L1, or `mprotect` ReadOnly MEM1 code
-  pages), the async-signal-safe `fastmem_fault_callback` locates the owning partition,
-  binary-searches its sorted fault slice, buffers up to 64 fault events per slice, and redirects
-  `RIP` directly to the block's out-of-line recovery stub. After native exit, non-MEM1 sites
-  (MMIO and WGP bursts) are backpatched in-place with a 5-byte `jmp rel32` to their stub on
-  first fault, and mixed-page MEM1 store sites are backpatched after 4 hits.
+- **Per-Partition O(1) Fault Table, Backpatching, & Direct MMIO / Locked-L1 Trampolines:** Each
+  ring partition maintains a strictly monotonically sorted `Vec<FastmemFaultEntry>` (zero sorting
+  ever required). On `SIGSEGV` (MMIO, Write Gather Pipe `0xCC00_8000`, EFB, Locked L1
+  `0xE000_0000..=0xE000_3FFF`, or `mprotect` ReadOnly MEM1 code pages), the async-signal-safe
+  `fastmem_fault_callback` locates the owning partition, binary-searches its sorted fault slice,
+  buffers up to 64 fault events per slice, and redirects `RIP` directly to the block's compact
+  out-of-line stub. After native exit, non-MEM1 sites (MMIO, Locked L1, and WGP bursts) are
+  backpatched in-place with a 5-byte `jmp rel32` to their stub on first fault, and mixed-page
+  MEM1 store sites are backpatched after 4 hits.
+  - **Direct C-ABI MMIO & Locked-L1 Dispatch:** Backpatched integer load/store stubs call the
+    permanent `mmio_read` / `mmio_write` ABI trampolines in partition 0 (preserving all cached
+    GPRs and XMMs on both System V and Win64). Aligned MMIO reads (`0xCC00_0000..=0xCC00_7FFF`
+    and real-mode `0x0C00_0000..=0x0C00_7FFF`) and non-DMA MMIO writes (`CP`, `PE`, `VI`, `MI`,
+    `SI`, `AI`, `PI_INTSR`/`PI_INTMR`, and `DSP` mailbox/CSR) execute directly on `Bus` without
+    exiting `run_slice_native` (exiting cleanly with `LIMIT` if an access asserts an immediate
+    external IRQ while `MSR.EE == 1`, and deferring `CP`/`PE`/`PI` accesses while WGP bytes are
+    staged). `HID2.LCE == 1` Locked L1 Data Cache accesses (`0xE000_0000..=0xE000_3FFF`) and
+    polymorphic MEM1 reloads execute inline inside the trampoline with zero Rust call.
 - **Hardware `mprotect` + Two-Level SMC Bitmap:** Compiled MEM1 4 KiB pages are write-protected
   across all arena aliases (`fastmem_protect_mem1_page`). Store faults on ReadOnly code pages
-  consult Level-2 `word_bitmap` (`98,304` x `u64`, 1 bit per 32-bit word): harmless data writes
-  on mixed code+data pages write directly through canonical RW `mem1_ptr` and resume natively,
-  while genuine instruction overwrites exit with `exit_reason::SMC`, invalidate and unprotect
-  the page, and step via `gc-cpu`.
+  call the permanent `l2_smc` trampoline to check Level-2 `word_bitmap` (`98,304` x `u64`, 1 bit
+  per 32-bit word): harmless data writes on mixed code+data pages write directly through
+  canonical RW `mem1_ptr` and resume natively, while genuine instruction overwrites exit with
+  `exit_reason::SMC`, invalidate and unprotect the page, and step via `gc-cpu`.
 - **Software Fastmem Fallback:** On Windows, real mode (`MSR.DR == 0`), or non-arena buses,
   `R13` holds `mem1_ptr` and compiled loads/stores use masked bounds checks plus the Level-1
-  `code_pages[6145]` / Level-2 `word_bitmap` inline SMC guard and out-of-line WGP staging.
+  `code_pages[6145]` / `l2_smc` inline SMC guard, direct MMIO/Locked-L1 load trampolines, and
+  out-of-line 4 KiB WGP staging.
 
 ## Native Lowering, Register Cache, and Block Chaining
 
@@ -79,10 +93,12 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
     `{ps0, ps1}` pairs with single-precision `fpr_is_single` tracking (eliding redundant 25-bit
     `frC` mantissa checks inside basic blocks) and batched single-pointer flushes.
 - **Compare-Branch Fusion, Dead-CR, & Deferred `FPRF`:**
-  - Fuses `cmp`/`cmpl`/`cmpi`/`cmpli`/`andi.`/`andis.` with an immediately following conditional
-    branch (`bc`/`bclr`/`bcctr`) directly off host EFLAGS (updating `cr_fields` and flushing
-    registers via EFLAGS-preserving `lea`/`cmov`/`mov`/`movupd`, or constant-folding both when
-    operands are known immediates).
+  - Fuses `cmp`/`cmpl`/`cmpi`/`cmpli`/`andi.`/`andis.` as well as `or.` (incl. `mr.`), `and.`,
+    `xor.`, `rlwinm.`, `add.`, and `subf.` with an immediately following conditional branch
+    (`bc`/`bclr`/`bcctr`) directly off host EFLAGS (updating `cr_fields` and flushing registers
+    via EFLAGS-preserving `lea`/`cmov`/`mov`/`movupd`, or constant-folding both when operands are
+    known immediates; `add.`/`subf.` emit `test32_rr` so `OF=0` matches PowerPC signed-zero CR0
+    semantics on overflow).
   - Elides dead `CR[0..7]` writes overwritten later in the same block before any read or slow
     exit, and defers `FPSCR.FPRF` updates until the last FP writer (recovering exact `FPRF` in
     cold slow-exit stubs if an intervening instruction exits early).
@@ -92,15 +108,21 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
     `mullw[.]`, `mulhw[.]`, `mulhwu[.]`, `divw[.]`, `divwu[.]`, logical ops, `cntlzw[.]`,
     `extsb[.]`, `extsh[.]`, `slw[.]`, `srw[.]`, `sraw[.]`, `srawi[.]`, `cmp`, `cmpl`, `cmpi`,
     `cmpli`) and rotates/masks (`rlwimi[.]`, `rlwinm[.]`, `rlwnm[.]`).
-  - Condition Register, MSR, cache, and fast SPRs (`crand`..`crxor`, `mcrf`, `mfcr`, `mtcrf`,
-    `mfmsr`, inline `mtmsr` fast path for `MSR.EE`/`MSR.RI`, `mfspr` for `LR`/`CTR`/`XER`,
+  - Condition Register, MSR, Timebase, Interrupt Return, cache, and fast SPRs (`crand`..`crxor`,
+    `mcrf`, `mfcr`, `mtcrf`, `mfmsr`, inline `mtmsr` fast path for `MSR.EE`/`MSR.RI`, inline
+    `rfi` restoring `MSR` from `SRR1` and jumping directly to `SRR0 & !3` or exiting cleanly with
+    `LIMIT` on mode/IRQ change, inline `mftb`/`mfspr` for `TBL(268)`/`TBU(269)` via exact 64-bit
+    unsigned division by 12 (`mulhi(x, 0xAAAA_AAAA_AAAA_AAAB) >> 3`), `mfspr` for `LR`/`CTR`/`XER`,
     user perf aliases, and all static supervisor SPRs including `IBAT*`/`DBAT*`/`HID*`/`GQR*`/
-    `WPAR`/`IABR`, `mtspr` for `LR`/`CTR`/`XER`/`SRR*`/`SPRG*`/`GQR*`/`DAR`/`DSISR`, cache
-    no-ops, and inline `dcbz` 32-byte MEM1 zeroing).
+    `WPAR`/`IABR`, `mtspr` for `LR`/`CTR`/`XER`/`HID0` (self-clearing `ICFI`/`DCFI`)/`SRR*`/
+    `SPRG*`/`GQR*`/`DAR`/`DSISR`, cache no-ops, `sync`/`eieio` flushing any staged WGP bytes, and
+    inline `dcbz` 32-byte MEM1 zeroing).
   - Inline big-endian MEM1 loads/stores (`lbz*`, `lhz*`, `lha*`, `lwz*`, `stb*`, `sth*`, `stw*`,
     `lhbrx`, `lwbrx`, `sthbrx`, `stwbrx`, `lmw`, `stmw`, `lfs*`, `lfd*`, `stfs*`, `stfd*`,
     `stfiwx`, and quantized `psq_l*`/`psq_lx*`/`psq_st*`/`psq_stx*` across all valid GQR types
-    `f32`/`u8`/`u16`/`i8`/`i16`) with inline 32-byte Write Gather Pipe (`0xCC00_8000`) staging.
+    `f32`/`u8`/`u16`/`i8`/`i16`) with **bulk 4 KiB (128-burst) inline Write Gather Pipe
+    (`0xCC00_8000`) staging** drained via `Bus::write_gather_pipe_bulk` (preserving exact partial
+    head/tail alignment and flushing immediately on `sync`/`eieio`).
   - Vectorized SSE2 + runtime-detected VEX-128 FMA3 scalar FPU (`fadd[s]`, `fsub[s]`, `fmul[s]`,
     `fdiv[s]`, `fmadd[s]`, `fmsub[s]`, `fnmadd[s]`, `fnmsub[s]`, exact 32-entry table
     `fres`/`frsqrte`, `frsp`, `fctiwz`, `fcmpu`, `fcmpo` preserving `FPSCR.C`, `fsel`, `fmr`,
@@ -109,10 +131,17 @@ arena base and emit direct big-endian `[r13 + reg + disp]` accesses using runtim
     `ps_res`/`ps_rsqrte`, `ps_cmpu0/1`, `ps_cmpo0/1` preserving `FPSCR.C`, `ps_sel`, `ps_mr`,
     `ps_neg`, `ps_abs`, `ps_nabs`, `ps_merge00/01/10/11`) using 16-byte aligned `FP_CONSTS`
     vector guards and branchless SSE2 flush-to-zero when `FPSCR.NI == 1`.
-  - **2-Way Static Block Chaining, Page-Boundary Chaining, & O(1) Idle Wait-Loop Fast-Forwarding:**
+  - **2-Way Static Block Chaining, Dolphin `BLR` Hardware RSB Optimization, Inline Direct-Mapped
+    Indirect Dispatch, & O(1) Idle Wait-Loop Fast-Forwarding:**
     `b`, `bc`, and page-boundary/block-end exits emit 5-byte patchable `jmp rel32` slots patched
-    in-place once targets compile. Unconditional `b .` and general 1..=8 instruction idempotent
-    polling loops advance `downcount` to `0` in O(1) with exact cycle alignment.
+    in-place once targets compile. Subroutine calls (`bl`, excluding `bl +4` PIC idioms and
+    self-recursion) push a `(mode << 32) | fallthrough` tag and emit a patchable `call rel32`
+    (capped at 64 nested frames via `min_rsp`), allowing `bclr` (`LK=0`) to validate `[rsp + 8]`
+    and execute `ret 8` through the host CPU's hardware Return Stack Buffer directly into the
+    caller's fallthrough jump; mismatched returns and `bcctr` fall through to an inline
+    single-compare 64-bit `(mode << 32) | pc` `DispatchEntry` lookup. Unconditional `b .` and
+    general 1..=8 instruction idempotent polling loops advance `downcount` to `0` in O(1) with
+    exact cycle alignment.
 
 ### `AArch64` + NEON Backend (`a64.rs`, `backend_a64.rs`)
 
