@@ -1,0 +1,1416 @@
+//! Isolated Vulkan 1.1+ FFI wrapper (`ash 0.38`) with MoltenVK portability,
+//! disk-backed `VkPipelineCache`, Flipper graphics/compute pipelines, texture
+//! upload, and Unix external-memory FD / DMA-BUF export.
+//!
+//! All `unsafe` Vulkan calls in `gc-gx-vk` are isolated in this module behind
+//! safe RAII methods with explicit `// SAFETY:` justifications.
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::ffi::{CStr, CString};
+#[cfg(unix)]
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::path::Path;
+use std::ptr::NonNull;
+
+use ash::vk;
+use gc_types::TextureFilter;
+
+use crate::cache::{PipelineKey, load_pipeline_cache_bytes, save_pipeline_cache_bytes};
+use crate::shaders::{
+    build_deinterlace_blit_spirv, build_fxaa_compute_spirv, build_specialized_fragment_spirv,
+    build_uber_fragment_spirv, build_uber_vertex_spirv,
+};
+
+/// Dynamic UBO stride in bytes (aligned to 256 bytes, exceeding `sizeof(TevUniforms)` = 976).
+pub const UBO_SLOT_STRIDE: u64 = 1024;
+
+/// Physical Vulkan device classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// Dedicated discrete GPU.
+    Discrete,
+    /// Integrated GPU sharing system memory.
+    Integrated,
+    /// Virtualized GPU.
+    Virtual,
+    /// Software CPU Vulkan driver (e.g. llvmpipe).
+    Cpu,
+    /// Other or unclassified Vulkan adapter.
+    Other,
+}
+
+/// Summary of an available Vulkan 1.1+ physical device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// Device index in Vulkan enumeration order.
+    pub index: usize,
+    /// Human-readable adapter name.
+    pub name: String,
+    /// Adapter classification.
+    pub kind: DeviceKind,
+}
+
+/// Memory placement for a Vulkan buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferMem {
+    /// GPU device-local memory.
+    DeviceLocal,
+    /// Host-visible coherent upload staging memory.
+    HostUpload,
+    /// Host-visible coherent (prefer cached) readback memory.
+    HostReadback,
+}
+
+/// Owned Vulkan buffer with optional persistent host mapping.
+pub struct Buffer {
+    /// Vulkan buffer handle.
+    pub handle: vk::Buffer,
+    /// Backing device memory handle.
+    pub memory: vk::DeviceMemory,
+    /// Logical byte size requested.
+    pub size: u64,
+    /// Underlying device memory allocation size (for external memory export).
+    #[cfg(unix)]
+    pub allocation_size: u64,
+    /// Whether this allocation uses a dedicated `VkMemoryDedicatedAllocateInfo`.
+    #[cfg(unix)]
+    pub dedicated: bool,
+    mapped: Option<NonNull<u8>>,
+}
+
+// SAFETY: `Buffer` exclusively owns its Vulkan handle, memory, and mapped pointer
+// and is only accessed via `&mut self` or synchronized GPU work on the worker thread.
+unsafe impl Send for Buffer {}
+
+impl Buffer {
+    /// Returns a readable byte slice into a persistently mapped host buffer.
+    #[must_use]
+    pub fn as_slice(&self) -> Option<&[u8]> {
+        let ptr = self.mapped?;
+        // SAFETY: `ptr` is mapped for `self.size` bytes and `&self` prevents aliasing writes.
+        Some(unsafe { std::slice::from_raw_parts(ptr.as_ptr(), self.size as usize) })
+    }
+
+    /// Copies bytes into a persistently mapped host buffer at `byte_offset`.
+    pub fn write_bytes(&mut self, byte_offset: usize, src: &[u8]) {
+        let Some(ptr) = self.mapped else {
+            return;
+        };
+        if src.is_empty() || (byte_offset + src.len()) as u64 > self.size {
+            return;
+        }
+        // SAFETY: `ptr` is persistently mapped for `self.size` bytes, bounds are checked,
+        // `&mut self` ensures exclusive access, and `src` does not overlap GPU memory.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.as_ptr().add(byte_offset), src.len());
+        }
+    }
+
+    /// Copies a `#[repr(C)]` slice into a persistently mapped host buffer at `byte_offset`.
+    pub fn write_slice<T: Copy>(&mut self, byte_offset: usize, src: &[T]) {
+        let byte_len = std::mem::size_of_val(src);
+        let Some(ptr) = self.mapped else {
+            return;
+        };
+        if byte_len == 0 || (byte_offset + byte_len) as u64 > self.size {
+            return;
+        }
+        // SAFETY: `ptr` is mapped for at least `byte_offset + byte_len` bytes, `&mut self`
+        // prevents aliasing, and `T: Copy` has a valid byte representation for GPU upload.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr().cast::<u8>(),
+                ptr.as_ptr().add(byte_offset),
+                byte_len,
+            );
+        }
+    }
+}
+
+/// Exported opaque-FD handles for a shared external-memory buffer and its semaphores.
+#[cfg(unix)]
+pub struct ExportedHandles {
+    /// Exported opaque memory FD.
+    pub memory_fd: OwnedFd,
+    /// Binary semaphore signaled by Vulkan when frame is ready.
+    pub ready_sem: vk::Semaphore,
+    /// Exported opaque FD for `ready_sem`.
+    pub ready_fd: OwnedFd,
+    /// Binary semaphore signaled by host when frame is released.
+    pub released_sem: vk::Semaphore,
+    /// Exported opaque FD for `released_sem`.
+    pub released_fd: OwnedFd,
+}
+
+/// Owned 2D Vulkan image + view + memory + current layout.
+pub struct Image2D {
+    /// Image handle.
+    pub handle: vk::Image,
+    /// Image view handle.
+    pub view: vk::ImageView,
+    /// Backing memory handle.
+    pub memory: vk::DeviceMemory,
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Image aspect flags (`COLOR` or `DEPTH`).
+    pub aspect: vk::ImageAspectFlags,
+    /// Last recorded image layout.
+    pub layout: vk::ImageLayout,
+}
+
+/// Owned Vulkan compute pipeline + layout + descriptor set layout.
+pub struct ComputePipeline {
+    /// Descriptor set layout.
+    pub ds_layout: vk::DescriptorSetLayout,
+    /// Pipeline layout.
+    pub layout: vk::PipelineLayout,
+    /// Compute pipeline handle.
+    pub pipeline: vk::Pipeline,
+}
+
+fn load_entry() -> Result<ash::Entry, String> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            #[cfg(target_os = "macos")]
+            if let Some(contents) = exe.parent().and_then(Path::parent) {
+                candidates.push(contents.join("Frameworks/libMoltenVK.dylib"));
+            }
+            #[cfg(target_os = "ios")]
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("Frameworks/MoltenVK.framework/MoltenVK"));
+                candidates.push(dir.join("Frameworks/libMoltenVK.dylib"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        candidates.extend(
+            [
+                "libvulkan.1.dylib",
+                "libvulkan.dylib",
+                "/opt/homebrew/lib/libvulkan.1.dylib",
+                "/opt/homebrew/opt/molten-vk/lib/libMoltenVK.dylib",
+                "/usr/local/lib/libvulkan.1.dylib",
+                "/usr/local/lib/libMoltenVK.dylib",
+            ]
+            .map(std::path::PathBuf::from),
+        );
+        for path in &candidates {
+            // SAFETY: Loading a platform Vulkan/MoltenVK loader dynamic library from a known path.
+            if let Ok(entry) = unsafe { ash::Entry::load_from(path) } {
+                return Ok(entry);
+            }
+        }
+    }
+    // SAFETY: Loading the system Vulkan loader shared library has no preconditions.
+    unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader unavailable: {e}"))
+}
+
+fn create_instance(entry: &ash::Entry) -> Result<ash::Instance, String> {
+    let app_name = CString::new("gcemu").map_err(|e| e.to_string())?;
+    let app_info = vk::ApplicationInfo::default()
+        .application_name(&app_name)
+        .application_version(vk::make_api_version(0, 0, 1, 0))
+        .engine_name(&app_name)
+        .engine_version(vk::make_api_version(0, 0, 1, 0))
+        .api_version(vk::API_VERSION_1_1);
+
+    #[allow(unused_mut)]
+    let mut exts: Vec<*const std::ffi::c_char> = Vec::new();
+    #[allow(unused_mut)]
+    let mut flags = vk::InstanceCreateFlags::empty();
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // SAFETY: Querying available instance extensions before instance creation.
+        if let Ok(avail) = unsafe { entry.enumerate_instance_extension_properties(None) } {
+            let port = ash::khr::portability_enumeration::NAME;
+            if avail.iter().any(|p| {
+                // SAFETY: `extension_name` is a NUL-terminated fixed-size C string from Vulkan.
+                unsafe { CStr::from_ptr(p.extension_name.as_ptr()) == port }
+            }) {
+                exts.push(port.as_ptr());
+                flags |= vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR;
+            }
+        }
+    }
+
+    let create_info = vk::InstanceCreateInfo::default()
+        .application_info(&app_info)
+        .enabled_extension_names(&exts)
+        .flags(flags);
+    // SAFETY: `create_info`, `app_info`, and `exts` borrow live data for the call duration.
+    unsafe { entry.create_instance(&create_info, None) }
+        .map_err(|e| format!("vkCreateInstance failed: {e}"))
+}
+
+/// Enumerates Vulkan 1.1+ physical devices supporting both graphics and compute queues.
+///
+/// # Errors
+/// Returns an error if no Vulkan loader is installed or device enumeration fails.
+pub fn enumerate_devices() -> Result<Vec<DeviceInfo>, String> {
+    let entry = load_entry()?;
+    let instance = create_instance(&entry)?;
+    // SAFETY: `instance` is valid and destroyed before returning.
+    let phys = unsafe { instance.enumerate_physical_devices() }
+        .map_err(|e| format!("vkEnumeratePhysicalDevices failed: {e}"))?;
+    let mut out = Vec::new();
+    for (index, pd) in phys.into_iter().enumerate() {
+        // SAFETY: `pd` is a valid physical device returned by `instance`.
+        let props = unsafe { instance.get_physical_device_properties(pd) };
+        if props.api_version < vk::API_VERSION_1_1 {
+            continue;
+        }
+        // SAFETY: `pd` is valid.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let ok = families.iter().any(|q| {
+            q.queue_count > 0
+                && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+        });
+        if !ok {
+            continue;
+        }
+        // SAFETY: `device_name` is a NUL-terminated fixed-size C string from Vulkan.
+        let name =
+            unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy().into_owned();
+        let kind = match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => DeviceKind::Discrete,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => DeviceKind::Integrated,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => DeviceKind::Virtual,
+            vk::PhysicalDeviceType::CPU => DeviceKind::Cpu,
+            _ => DeviceKind::Other,
+        };
+        out.push(DeviceInfo { index, name, kind });
+    }
+    // SAFETY: No child Vulkan objects remain alive on `instance`.
+    unsafe { instance.destroy_instance(None) };
+    Ok(out)
+}
+
+/// Complete Vulkan 1.1+ device context owned by the dedicated `"gc-gx-vk"` render thread.
+pub struct VkContext {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    _physical: vk::PhysicalDevice,
+    /// Logical Vulkan device handle.
+    pub device: ash::Device,
+    /// Graphics + compute queue handle.
+    pub queue: vk::Queue,
+    /// Queue family index.
+    pub queue_family: u32,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    /// Maximum supported sampler anisotropy (`>= 1.0`).
+    pub max_anisotropy: f32,
+    /// Selected adapter metadata.
+    pub device_info: DeviceInfo,
+    /// Physical device UUID (for zero-copy GL/Vulkan sharing match).
+    pub device_uuid: [u8; 16],
+    /// Driver UUID (for zero-copy GL/Vulkan sharing match).
+    pub driver_uuid: [u8; 16],
+    /// Whether Unix opaque external memory/semaphore FD export is enabled.
+    pub supports_sharing: bool,
+    /// Whether Linux DMA-BUF external memory FD export is enabled.
+    pub supports_dmabuf: bool,
+    #[cfg(unix)]
+    ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
+    #[cfg(unix)]
+    ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
+
+    /// Command pool for the render thread.
+    pub cmd_pool: vk::CommandPool,
+    /// Descriptor pool for graphics and compute descriptor sets.
+    pub desc_pool: vk::DescriptorPool,
+    /// Disk-persisted `VkPipelineCache`.
+    pub pipeline_cache: vk::PipelineCache,
+    /// Main EFB render pass (`R8G8B8A8_UNORM` color + `D32_SFLOAT` depth, `LOAD_OP_LOAD`).
+    pub render_pass: vk::RenderPass,
+    /// Graphics descriptor set layout (`binding 0 = SSBO`, `1 = UBO_DYNAMIC`, `2 = sampler2D[8]`).
+    pub ds_layout_gfx: vk::DescriptorSetLayout,
+    /// Graphics pipeline layout.
+    pub pipe_layout_gfx: vk::PipelineLayout,
+    /// Precompiled Uber-Vertex shader module.
+    pub vert_uber_mod: vk::ShaderModule,
+    /// Precompiled Uber-Fragment shader module (16-stage TEV).
+    pub frag_uber_mod: vk::ShaderModule,
+    /// Compute pipeline for Bob/Blend/Weave deinterlace + EFB-to-XFB blit.
+    pub cp_deint: ComputePipeline,
+    /// Compute pipeline for FXAA post-processing.
+    pub cp_fxaa: ComputePipeline,
+}
+
+impl VkContext {
+    /// Initializes a Vulkan 1.1+ context on the best available physical device,
+    /// loading an existing `VkPipelineCache` from `cache_dir` if provided.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string when no suitable Vulkan 1.1+ GPU is found.
+    pub fn new(cache_dir: Option<&Path>) -> Result<Self, String> {
+        let entry = load_entry()?;
+        let instance = create_instance(&entry)?;
+
+        // SAFETY: `instance` is valid.
+        let phys_list = unsafe { instance.enumerate_physical_devices() }
+            .map_err(|e| format!("vkEnumeratePhysicalDevices failed: {e}"))?;
+
+        let mut best: Option<(u32, usize, vk::PhysicalDevice, u32, DeviceInfo)> = None;
+        for (idx, pd) in phys_list.into_iter().enumerate() {
+            // SAFETY: `pd` belongs to `instance`.
+            let props = unsafe { instance.get_physical_device_properties(pd) };
+            if props.api_version < vk::API_VERSION_1_1 {
+                continue;
+            }
+            // SAFETY: `pd` is valid.
+            let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+            let Some(qf) = families.iter().position(|q| {
+                q.queue_count > 0
+                    && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            }) else {
+                continue;
+            };
+            let (score, kind) = match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => (4, DeviceKind::Discrete),
+                vk::PhysicalDeviceType::INTEGRATED_GPU => (3, DeviceKind::Integrated),
+                vk::PhysicalDeviceType::VIRTUAL_GPU => (2, DeviceKind::Virtual),
+                vk::PhysicalDeviceType::CPU => (1, DeviceKind::Cpu),
+                _ => (0, DeviceKind::Other),
+            };
+            // SAFETY: `device_name` is a NUL-terminated C string from Vulkan.
+            let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            if best.as_ref().is_none_or(|b| score > b.0) {
+                best = Some((score, idx, pd, qf as u32, DeviceInfo { index: idx, name, kind }));
+            }
+        }
+
+        let Some((_, _, physical, queue_family, device_info)) = best else {
+            // SAFETY: Destroying instance before returning error.
+            unsafe { instance.destroy_instance(None) };
+            return Err("No Vulkan 1.1+ device with graphics and compute queue found".into());
+        };
+
+        // SAFETY: `physical` is valid.
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        // SAFETY: `physical` is valid.
+        let feats = unsafe { instance.get_physical_device_features(physical) };
+        // SAFETY: `physical` is valid.
+        let mem_props = unsafe { instance.get_physical_device_memory_properties(physical) };
+
+        let mut id_props = vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        // SAFETY: `physical` is valid and `props2` has a valid pNext chain (`id_props`).
+        unsafe { instance.get_physical_device_properties2(physical, &mut props2) };
+        let device_uuid = id_props.device_uuid;
+        let driver_uuid = id_props.driver_uuid;
+
+        // SAFETY: `physical` is valid.
+        let avail_exts =
+            unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+        let has_ext = |target: &CStr| -> bool {
+            avail_exts.iter().any(|p| {
+                // SAFETY: `extension_name` is a NUL-terminated fixed-size C string from Vulkan.
+                unsafe { CStr::from_ptr(p.extension_name.as_ptr()) == target }
+            })
+        };
+
+        let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let port_sub = ash::khr::portability_subset::NAME;
+            if has_ext(port_sub) {
+                dev_exts.push(port_sub.as_ptr());
+            }
+        }
+
+        #[cfg(unix)]
+        let (supports_sharing, supports_dmabuf) = {
+            let mem_fd = ash::khr::external_memory_fd::NAME;
+            let sem_fd = ash::khr::external_semaphore_fd::NAME;
+            let dma_buf = ash::ext::external_memory_dma_buf::NAME;
+            let sharing = has_ext(mem_fd) && has_ext(sem_fd);
+            if sharing {
+                dev_exts.push(mem_fd.as_ptr());
+                dev_exts.push(sem_fd.as_ptr());
+            }
+            let dmabuf = has_ext(mem_fd) && has_ext(dma_buf);
+            if dmabuf {
+                if !sharing {
+                    dev_exts.push(mem_fd.as_ptr());
+                }
+                dev_exts.push(dma_buf.as_ptr());
+            }
+            (sharing, dmabuf)
+        };
+        #[cfg(not(unix))]
+        let (supports_sharing, supports_dmabuf) = {
+            let _ = &has_ext;
+            (false, false)
+        };
+
+        let mut enabled_feats = vk::PhysicalDeviceFeatures::default();
+        let max_anisotropy = if feats.sampler_anisotropy != 0 {
+            enabled_feats.sampler_anisotropy = vk::TRUE;
+            props.limits.max_sampler_anisotropy.max(1.0)
+        } else {
+            1.0
+        };
+
+        let priorities = [1.0f32];
+        let q_info = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(queue_family)
+            .queue_priorities(&priorities);
+        let d_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(std::slice::from_ref(&q_info))
+            .enabled_extension_names(&dev_exts)
+            .enabled_features(&enabled_feats);
+
+        // SAFETY: `physical` and `d_info` are valid for logical device creation.
+        let device = unsafe { instance.create_device(physical, &d_info, None) }.map_err(|e| {
+            // SAFETY: Clean up instance on failure.
+            unsafe { instance.destroy_instance(None) };
+            format!("vkCreateDevice failed: {e}")
+        })?;
+
+        // SAFETY: `queue_family` was requested with 1 queue in `d_info`.
+        let queue = unsafe { device.get_device_queue(queue_family, 0) };
+
+        #[cfg(unix)]
+        let ext_mem_fd = (supports_sharing || supports_dmabuf)
+            .then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
+        #[cfg(unix)]
+        let ext_sem_fd = supports_sharing
+            .then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(queue_family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: `device` is valid.
+        let cmd_pool = unsafe { device.create_command_pool(&pool_info, None) }
+            .map_err(|e| format!("vkCreateCommandPool failed: {e}"))?;
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 128,
+            },
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 64 },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                descriptor_count: 64,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: 256,
+            },
+        ];
+        let dp_info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(64)
+            .pool_sizes(&pool_sizes)
+            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+        // SAFETY: `device` is valid.
+        let desc_pool = unsafe { device.create_descriptor_pool(&dp_info, None) }
+            .map_err(|e| format!("vkCreateDescriptorPool failed: {e}"))?;
+
+        let init_cache_bytes = cache_dir.map(load_pipeline_cache_bytes).unwrap_or_default();
+        let pc_info = vk::PipelineCacheCreateInfo::default().initial_data(&init_cache_bytes);
+        // SAFETY: `device` is valid and `init_cache_bytes` stays alive for the call.
+        let pipeline_cache = unsafe { device.create_pipeline_cache(&pc_info, None) }
+            .map_err(|e| format!("vkCreatePipelineCache failed: {e}"))?;
+
+        let render_pass = create_efb_render_pass(&device)?;
+        let (ds_layout_gfx, pipe_layout_gfx) = create_gfx_layouts(&device)?;
+        let vert_uber_mod = create_shader_module(&device, &build_uber_vertex_spirv())?;
+        let frag_uber_mod = create_shader_module(&device, &build_uber_fragment_spirv())?;
+        let cp_deint =
+            create_compute_pipeline(&device, pipeline_cache, &build_deinterlace_blit_spirv(), 4)?;
+        let cp_fxaa =
+            create_compute_pipeline(&device, pipeline_cache, &build_fxaa_compute_spirv(), 3)?;
+
+        Ok(Self {
+            _entry: entry,
+            instance,
+            _physical: physical,
+            device,
+            queue,
+            queue_family,
+            mem_props,
+            max_anisotropy,
+            device_info,
+            device_uuid,
+            driver_uuid,
+            supports_sharing,
+            supports_dmabuf,
+            #[cfg(unix)]
+            ext_mem_fd,
+            #[cfg(unix)]
+            ext_sem_fd,
+            cmd_pool,
+            desc_pool,
+            pipeline_cache,
+            render_pass,
+            ds_layout_gfx,
+            pipe_layout_gfx,
+            vert_uber_mod,
+            frag_uber_mod,
+            cp_deint,
+            cp_fxaa,
+        })
+    }
+
+    /// Persists the `VkPipelineCache` binary blob into `<cache_dir>/vk-pipeline-cache.bin`.
+    pub fn persist_pipeline_cache(&self, cache_dir: &Path) -> Result<(), String> {
+        // SAFETY: `device` and `pipeline_cache` are valid.
+        let data = unsafe { self.device.get_pipeline_cache_data(self.pipeline_cache) }
+            .map_err(|e| format!("vkGetPipelineCacheData failed: {e}"))?;
+        save_pipeline_cache_bytes(cache_dir, &data)
+    }
+
+    /// Waits for all queued GPU commands on this device to complete.
+    pub fn wait_idle(&self) {
+        // SAFETY: `device` is valid.
+        let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    fn find_memory_type(
+        &self,
+        type_bits: u32,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+    ) -> Result<u32, String> {
+        for pass in 0..2 {
+            let want = if pass == 0 { required | preferred } else { required };
+            for i in 0..self.mem_props.memory_type_count {
+                if (type_bits & (1 << i)) != 0
+                    && self.mem_props.memory_types[i as usize].property_flags.contains(want)
+                {
+                    return Ok(i);
+                }
+            }
+        }
+        Err("No compatible Vulkan memory type found".into())
+    }
+
+    /// Allocates a Vulkan buffer with optional persistent host mapping.
+    pub fn create_buffer(
+        &self,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        mem: BufferMem,
+    ) -> Result<Buffer, String> {
+        let size = size.max(256);
+        let b_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: `device` is valid.
+        let handle = unsafe { self.device.create_buffer(&b_info, None) }
+            .map_err(|e| format!("vkCreateBuffer failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
+        let (required, preferred) = match mem {
+            BufferMem::DeviceLocal => {
+                (vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::empty())
+            }
+            BufferMem::HostUpload => (
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            ),
+            BufferMem::HostReadback => (
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                vk::MemoryPropertyFlags::HOST_CACHED,
+            ),
+        };
+        let mem_type = self.find_memory_type(req.memory_type_bits, required, preferred)?;
+        let alloc_info =
+            vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
+        // SAFETY: `alloc_info` uses valid size and memory type index from `req`.
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            // SAFETY: Clean up buffer on allocation failure.
+            unsafe { self.device.destroy_buffer(handle, None) };
+            format!("vkAllocateMemory failed: {e}")
+        })?;
+        // SAFETY: `handle` and `memory` were just created with matching requirements.
+        unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
+            .map_err(|e| format!("vkBindBufferMemory failed: {e}"))?;
+
+        let mapped = if matches!(mem, BufferMem::HostUpload | BufferMem::HostReadback) {
+            // SAFETY: `memory` is host-visible and mapped exclusively for `size` bytes.
+            let raw =
+                unsafe { self.device.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }
+                    .map_err(|e| format!("vkMapMemory failed: {e}"))?;
+            NonNull::new(raw.cast::<u8>())
+        } else {
+            None
+        };
+
+        Ok(Buffer {
+            handle,
+            memory,
+            size,
+            #[cfg(unix)]
+            allocation_size: req.size,
+            #[cfg(unix)]
+            dedicated: false,
+            mapped,
+        })
+    }
+
+    /// Destroys an owned [`Buffer`] and frees its memory.
+    pub fn destroy_buffer(&self, buf: Buffer) {
+        if buf.mapped.is_some() {
+            // SAFETY: `buf.memory` is currently mapped.
+            unsafe { self.device.unmap_memory(buf.memory) };
+        }
+        // SAFETY: `buf` is owned exclusively and not in use by GPU commands.
+        unsafe {
+            self.device.destroy_buffer(buf.handle, None);
+            self.device.free_memory(buf.memory, None);
+        }
+    }
+
+    /// Destroys a Vulkan semaphore.
+    #[cfg(unix)]
+    pub fn destroy_semaphore(&self, sem: vk::Semaphore) {
+        // SAFETY: `sem` is no longer referenced by pending submissions.
+        unsafe { self.device.destroy_semaphore(sem, None) };
+    }
+
+    /// Allocates an exportable opaque-FD buffer + binary semaphores on Unix.
+    #[cfg(unix)]
+    pub fn create_exportable_buffer(&self, size: u64) -> Result<(Buffer, ExportedHandles), String> {
+        let Some(ext_mem) = &self.ext_mem_fd else {
+            return Err("VK_KHR_external_memory_fd not enabled".into());
+        };
+        let Some(ext_sem) = &self.ext_sem_fd else {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        };
+        let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let b_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext_buf_info);
+        // SAFETY: `device` is valid and `ext_buf_info` stays live for the call.
+        let handle = unsafe { self.device.create_buffer(&b_info, None) }
+            .map_err(|e| format!("create exportable buffer failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
+        let mem_type = self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )?;
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        let mut ded_info = vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut export_info)
+            .push_next(&mut ded_info);
+        // SAFETY: `alloc_info` pNext structs stay live for the call.
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }.map_err(|e| {
+            // SAFETY: Clean up handle on failure.
+            unsafe { self.device.destroy_buffer(handle, None) };
+            format!("allocate exportable memory failed: {e}")
+        })?;
+        // SAFETY: `handle` and `memory` match requirements.
+        unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
+            .map_err(|e| format!("bind exportable buffer failed: {e}"))?;
+
+        let fd_info = vk::MemoryGetFdInfoKHR::default()
+            .memory(memory)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD);
+        // SAFETY: `memory` was allocated with `OPAQUE_FD` export flag.
+        let raw_mem_fd = unsafe { ext_mem.get_memory_fd(&fd_info) }
+            .map_err(|e| format!("vkGetMemoryFdKHR failed: {e}"))?;
+        // SAFETY: Vulkan transfers ownership of the newly duplicated FD to us.
+        let memory_fd = unsafe { OwnedFd::from_raw_fd(raw_mem_fd) };
+
+        let create_exp_sem = || -> Result<(vk::Semaphore, OwnedFd), String> {
+            let mut exp = vk::ExportSemaphoreCreateInfo::default()
+                .handle_types(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let s_info = vk::SemaphoreCreateInfo::default().push_next(&mut exp);
+            // SAFETY: `device` is valid.
+            let sem = unsafe { self.device.create_semaphore(&s_info, None) }
+                .map_err(|e| format!("create exportable semaphore failed: {e}"))?;
+            let g_info = vk::SemaphoreGetFdInfoKHR::default()
+                .semaphore(sem)
+                .handle_type(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            // SAFETY: `sem` was created with `OPAQUE_FD` export flag.
+            let raw_fd = unsafe { ext_sem.get_semaphore_fd(&g_info) }
+                .map_err(|e| format!("vkGetSemaphoreFdKHR failed: {e}"))?;
+            // SAFETY: Vulkan transfers ownership of the new FD to us.
+            Ok((sem, unsafe { OwnedFd::from_raw_fd(raw_fd) }))
+        };
+
+        let (ready_sem, ready_fd) = create_exp_sem()?;
+        let (released_sem, released_fd) = create_exp_sem()?;
+        let buf = Buffer {
+            handle,
+            memory,
+            size,
+            allocation_size: req.size,
+            dedicated: true,
+            mapped: None,
+        };
+        Ok((buf, ExportedHandles { memory_fd, ready_sem, ready_fd, released_sem, released_fd }))
+    }
+
+    /// Allocates a Linux DRM PRIME DMA-BUF exportable buffer.
+    #[cfg(unix)]
+    pub fn create_dmabuf_buffer(&self, size: u64) -> Result<(Buffer, OwnedFd), String> {
+        let Some(ext_mem) = &self.ext_mem_fd else {
+            return Err("VK_KHR_external_memory_fd not enabled".into());
+        };
+        let mut ext_buf_info = vk::ExternalMemoryBufferCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let b_info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .push_next(&mut ext_buf_info);
+        // SAFETY: `device` is valid.
+        let handle = unsafe { self.device.create_buffer(&b_info, None) }
+            .map_err(|e| format!("create dmabuf buffer failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_buffer_memory_requirements(handle) };
+        let mem_type = self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )?;
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut export_info);
+        // SAFETY: `alloc_info` is valid.
+        let memory = unsafe { self.device.allocate_memory(&alloc_info, None) }
+            .map_err(|e| format!("allocate dmabuf memory failed: {e}"))?;
+        // SAFETY: `handle` and `memory` match.
+        unsafe { self.device.bind_buffer_memory(handle, memory, 0) }
+            .map_err(|e| format!("bind dmabuf buffer failed: {e}"))?;
+
+        let fd_info = vk::MemoryGetFdInfoKHR::default()
+            .memory(memory)
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        // SAFETY: `memory` was allocated with `DMA_BUF_EXT` export flag.
+        let raw_fd = unsafe { ext_mem.get_memory_fd(&fd_info) }
+            .map_err(|e| format!("vkGetMemoryFdKHR(DMA_BUF) failed: {e}"))?;
+        // SAFETY: Vulkan transfers ownership of the DMA-BUF FD to us.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let buf = Buffer {
+            handle,
+            memory,
+            size,
+            allocation_size: req.size,
+            dedicated: false,
+            mapped: None,
+        };
+        Ok((buf, fd))
+    }
+
+    /// Creates a 2D Vulkan image and image view.
+    pub fn create_image_2d(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Image2D, String> {
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: width.max(1), height: height.max(1), depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: `device` is valid.
+        let handle = unsafe { self.device.create_image(&info, None) }
+            .map_err(|e| format!("vkCreateImage failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_image_memory_requirements(handle) };
+        let mem_type = self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        )?;
+        let alloc =
+            vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
+        // SAFETY: `alloc` uses valid requirements.
+        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(|e| {
+            // SAFETY: Clean up image handle on error.
+            unsafe { self.device.destroy_image(handle, None) };
+            format!("vkAllocateMemory(image) failed: {e}")
+        })?;
+        // SAFETY: `handle` and `memory` match requirements.
+        unsafe { self.device.bind_image_memory(handle, memory, 0) }
+            .map_err(|e| format!("vkBindImageMemory failed: {e}"))?;
+
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(handle)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `handle` is bound to memory and `view_info` matches its format/aspect.
+        let view = unsafe { self.device.create_image_view(&view_info, None) }
+            .map_err(|e| format!("vkCreateImageView failed: {e}"))?;
+
+        Ok(Image2D {
+            handle,
+            view,
+            memory,
+            width: width.max(1),
+            height: height.max(1),
+            aspect,
+            layout: vk::ImageLayout::UNDEFINED,
+        })
+    }
+
+    /// Destroys an owned [`Image2D`].
+    pub fn destroy_image_2d(&self, img: Image2D) {
+        // SAFETY: `img` is owned exclusively and idle on the GPU.
+        unsafe {
+            self.device.destroy_image_view(img.view, None);
+            self.device.destroy_image(img.handle, None);
+            self.device.free_memory(img.memory, None);
+        }
+    }
+
+    /// Creates a framebuffer attaching `color` and `depth` to `self.render_pass`.
+    pub fn create_framebuffer(
+        &self,
+        color: &Image2D,
+        depth: &Image2D,
+    ) -> Result<vk::Framebuffer, String> {
+        let attachments = [color.view, depth.view];
+        let info = vk::FramebufferCreateInfo::default()
+            .render_pass(self.render_pass)
+            .attachments(&attachments)
+            .width(color.width)
+            .height(color.height)
+            .layers(1);
+        // SAFETY: `color.view` and `depth.view` match `self.render_pass` attachments.
+        unsafe { self.device.create_framebuffer(&info, None) }
+            .map_err(|e| format!("vkCreateFramebuffer failed: {e}"))
+    }
+
+    /// Creates a texture sampler honoring `filter` and `anisotropy` (`1..=16`).
+    pub fn create_sampler(
+        &self,
+        filter: TextureFilter,
+        anisotropy: u32,
+    ) -> Result<vk::Sampler, String> {
+        let vk_filter = match filter {
+            TextureFilter::Nearest => vk::Filter::NEAREST,
+            TextureFilter::Native | TextureFilter::Bilinear => vk::Filter::LINEAR,
+        };
+        let aniso_level = (anisotropy.clamp(1, 16) as f32).min(self.max_anisotropy);
+        let enable_aniso = aniso_level > 1.0 && self.max_anisotropy > 1.0;
+        let info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk_filter)
+            .min_filter(vk_filter)
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::REPEAT)
+            .address_mode_v(vk::SamplerAddressMode::REPEAT)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .anisotropy_enable(enable_aniso)
+            .max_anisotropy(aniso_level)
+            .max_lod(vk::LOD_CLAMP_NONE);
+        // SAFETY: `device` is valid.
+        unsafe { self.device.create_sampler(&info, None) }
+            .map_err(|e| format!("vkCreateSampler failed: {e}"))
+    }
+
+    /// Compiles a Vulkan graphics pipeline for `key` (using either the precompiled
+    /// ubershader or a freshly emitted specialized TEV SPIR-V fragment shader).
+    pub fn create_graphics_pipeline(&self, key: &PipelineKey) -> Result<vk::Pipeline, String> {
+        let spec_frag = if key.is_uber {
+            None
+        } else {
+            Some(create_shader_module(&self.device, &build_specialized_fragment_spirv(key))?)
+        };
+        let frag_mod = spec_frag.unwrap_or(self.frag_uber_mod);
+        let entry = c"main";
+
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(self.vert_uber_mod)
+                .name(entry),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(frag_mod)
+                .name(entry),
+        ];
+
+        let vtx_in = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_asm = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vp_state =
+            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+
+        let cull = match key.cull_mode & 3 {
+            1 => vk::CullModeFlags::FRONT,
+            2 => vk::CullModeFlags::BACK,
+            3 => vk::CullModeFlags::FRONT_AND_BACK,
+            _ => vk::CullModeFlags::NONE,
+        };
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(cull)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let ms = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+
+        let depth_op = map_compare_op(key.depth_func);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(key.depth_test)
+            .depth_write_enable(key.depth_write)
+            .depth_compare_op(depth_op);
+
+        let mut write_mask = vk::ColorComponentFlags::empty();
+        if key.color_write {
+            write_mask |= vk::ColorComponentFlags::R
+                | vk::ColorComponentFlags::G
+                | vk::ColorComponentFlags::B;
+        }
+        if key.alpha_write {
+            write_mask |= vk::ColorComponentFlags::A;
+        }
+        let blend_att = vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(key.blend_enable)
+            .src_color_blend_factor(if key.blend_subtract {
+                vk::BlendFactor::ONE
+            } else {
+                map_src_blend(key.src_factor)
+            })
+            .dst_color_blend_factor(if key.blend_subtract {
+                vk::BlendFactor::ONE
+            } else {
+                map_dst_blend(key.dst_factor)
+            })
+            .color_blend_op(if key.blend_subtract {
+                vk::BlendOp::REVERSE_SUBTRACT
+            } else {
+                vk::BlendOp::ADD
+            })
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(write_mask);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default()
+            .attachments(std::slice::from_ref(&blend_att));
+
+        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dyn_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+
+        let gp_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vtx_in)
+            .input_assembly_state(&input_asm)
+            .viewport_state(&vp_state)
+            .rasterization_state(&raster)
+            .multisample_state(&ms)
+            .depth_stencil_state(&depth)
+            .color_blend_state(&blend)
+            .dynamic_state(&dyn_info)
+            .layout(self.pipe_layout_gfx)
+            .render_pass(self.render_pass)
+            .subpass(0);
+
+        // SAFETY: All pipeline create info references and shader modules are valid.
+        let res =
+            unsafe { self.device.create_graphics_pipelines(self.pipeline_cache, &[gp_info], None) };
+        if let Some(m) = spec_frag {
+            // SAFETY: Temporary shader module is no longer needed after pipeline creation.
+            unsafe { self.device.destroy_shader_module(m, None) };
+        }
+        match res {
+            Ok(mut list) => Ok(list.remove(0)),
+            Err((_, e)) => Err(format!("vkCreateGraphicsPipelines failed: {e}")),
+        }
+    }
+
+    /// Allocates a primary command buffer from `self.cmd_pool`.
+    pub fn alloc_cmd_buf(&self) -> Result<vk::CommandBuffer, String> {
+        let info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: `cmd_pool` is valid.
+        let mut list = unsafe { self.device.allocate_command_buffers(&info) }
+            .map_err(|e| format!("vkAllocateCommandBuffers failed: {e}"))?;
+        Ok(list.remove(0))
+    }
+
+    /// Creates a fence (optionally pre-signaled).
+    pub fn create_fence(&self, signaled: bool) -> Result<vk::Fence, String> {
+        let flags =
+            if signaled { vk::FenceCreateFlags::SIGNALED } else { vk::FenceCreateFlags::empty() };
+        let info = vk::FenceCreateInfo::default().flags(flags);
+        // SAFETY: `device` is valid.
+        unsafe { self.device.create_fence(&info, None) }
+            .map_err(|e| format!("vkCreateFence failed: {e}"))
+    }
+
+    /// Allocates one descriptor set matching `layout`.
+    pub fn alloc_desc_set(
+        &self,
+        layout: vk::DescriptorSetLayout,
+    ) -> Result<vk::DescriptorSet, String> {
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.desc_pool)
+            .set_layouts(std::slice::from_ref(&layout));
+        // SAFETY: `desc_pool` and `layout` are valid.
+        let mut list = unsafe { self.device.allocate_descriptor_sets(&info) }
+            .map_err(|e| format!("vkAllocateDescriptorSets failed: {e}"))?;
+        Ok(list.remove(0))
+    }
+
+    /// Transitions `img` from `img.layout` to `new_layout` using a pipeline barrier on `cmd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_image(
+        &self,
+        cmd: vk::CommandBuffer,
+        img: &mut Image2D,
+        new_layout: vk::ImageLayout,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+    ) {
+        if img.layout == new_layout {
+            return;
+        }
+        let barrier = vk::ImageMemoryBarrier::default()
+            .old_layout(img.layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(img.handle)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: img.aspect,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
+        // SAFETY: `cmd` is recording and `img.handle` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
+        img.layout = new_layout;
+    }
+
+    /// Uploads RGBA8888 pixels via a transient staging buffer into a newly created `Image2D`
+    /// in `SHADER_READ_ONLY_OPTIMAL` layout.
+    pub fn upload_rgba_texture(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Image2D, String> {
+        let mut img = self.create_image_2d(
+            width,
+            height,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        let mut staging = self.create_buffer(
+            rgba.len().max(4) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+            BufferMem::HostUpload,
+        )?;
+        staging.write_bytes(0, rgba);
+
+        let cmd = self.alloc_cmd_buf()?;
+        let fence = self.create_fence(false)?;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is newly allocated and not in use.
+        unsafe {
+            self.device
+                .begin_command_buffer(cmd, &begin)
+                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+        }
+        self.transition_image(
+            cmd,
+            &mut img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::AccessFlags::empty(),
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D { width: img.width, height: img.height, depth: 1 });
+        // SAFETY: `staging.handle` holds at least `width * height * 4` bytes and `img` is in `TRANSFER_DST_OPTIMAL`.
+        unsafe {
+            self.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.handle,
+                img.handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        self.transition_image(
+            cmd,
+            &mut img,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_READ,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+        );
+        // SAFETY: Finishing recording, submitting, waiting on fence, and freeing transient resources.
+        unsafe {
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("end_command_buffer failed: {e}"))?;
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+            self.device
+                .queue_submit(self.queue, &[submit], fence)
+                .map_err(|e| format!("queue_submit(texture) failed: {e}"))?;
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| format!("wait_for_fences(texture) failed: {e}"))?;
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(self.cmd_pool, &[cmd]);
+        }
+        self.destroy_buffer(staging);
+        Ok(img)
+    }
+}
+
+impl Drop for VkContext {
+    fn drop(&mut self) {
+        self.wait_idle();
+        // SAFETY: All GPU work has completed and `VkContext` owns all listed handles exclusively.
+        unsafe {
+            self.device.destroy_pipeline(self.cp_fxaa.pipeline, None);
+            self.device.destroy_pipeline_layout(self.cp_fxaa.layout, None);
+            self.device.destroy_descriptor_set_layout(self.cp_fxaa.ds_layout, None);
+            self.device.destroy_pipeline(self.cp_deint.pipeline, None);
+            self.device.destroy_pipeline_layout(self.cp_deint.layout, None);
+            self.device.destroy_descriptor_set_layout(self.cp_deint.ds_layout, None);
+            self.device.destroy_shader_module(self.vert_uber_mod, None);
+            self.device.destroy_shader_module(self.frag_uber_mod, None);
+            self.device.destroy_pipeline_layout(self.pipe_layout_gfx, None);
+            self.device.destroy_descriptor_set_layout(self.ds_layout_gfx, None);
+            self.device.destroy_render_pass(self.render_pass, None);
+            self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            self.device.destroy_descriptor_pool(self.desc_pool, None);
+            self.device.destroy_command_pool(self.cmd_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+fn create_shader_module(device: &ash::Device, words: &[u32]) -> Result<vk::ShaderModule, String> {
+    let info = vk::ShaderModuleCreateInfo::default().code(words);
+    // SAFETY: `words` is a valid aligned slice of SPIR-V u32 words.
+    unsafe { device.create_shader_module(&info, None) }
+        .map_err(|e| format!("vkCreateShaderModule failed: {e}"))
+}
+
+fn create_efb_render_pass(device: &ash::Device) -> Result<vk::RenderPass, String> {
+    let attachments = [
+        vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        vk::AttachmentDescription::default()
+            .format(vk::Format::D32_SFLOAT)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+    ];
+    let color_ref = vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    };
+    let depth_ref = vk::AttachmentReference {
+        attachment: 1,
+        layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(std::slice::from_ref(&color_ref))
+        .depth_stencil_attachment(&depth_ref);
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(std::slice::from_ref(&subpass));
+    // SAFETY: `device` and `info` are valid.
+    unsafe { device.create_render_pass(&info, None) }
+        .map_err(|e| format!("vkCreateRenderPass failed: {e}"))
+}
+
+fn create_gfx_layouts(
+    device: &ash::Device,
+) -> Result<(vk::DescriptorSetLayout, vk::PipelineLayout), String> {
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(8)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+    ];
+    let ds_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: `device` is valid.
+    let ds_layout = unsafe { device.create_descriptor_set_layout(&ds_info, None) }
+        .map_err(|e| format!("create_descriptor_set_layout(gfx) failed: {e}"))?;
+    let pl_info =
+        vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&ds_layout));
+    // SAFETY: `ds_layout` is valid.
+    let pipe_layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .map_err(|e| format!("create_pipeline_layout(gfx) failed: {e}"))?;
+    Ok((ds_layout, pipe_layout))
+}
+
+fn create_compute_pipeline(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    spirv: &[u32],
+    binding_count: u32,
+) -> Result<ComputePipeline, String> {
+    let mut bindings = Vec::with_capacity(binding_count as usize);
+    bindings.push(
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    );
+    for b in 1..binding_count {
+        bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(b)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        );
+    }
+    let ds_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: `device` is valid.
+    let ds_layout = unsafe { device.create_descriptor_set_layout(&ds_info, None) }
+        .map_err(|e| format!("create_descriptor_set_layout(compute) failed: {e}"))?;
+    let pl_info =
+        vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&ds_layout));
+    // SAFETY: `ds_layout` is valid.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .map_err(|e| format!("create_pipeline_layout(compute) failed: {e}"))?;
+    let module = create_shader_module(device, spirv)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module)
+        .name(c"main");
+    let cp_info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `module` and `layout` are valid for pipeline creation.
+    let res = unsafe { device.create_compute_pipelines(cache, &[cp_info], None) };
+    // SAFETY: Temporary shader module can be destroyed after pipeline compilation.
+    unsafe { device.destroy_shader_module(module, None) };
+    let pipeline = match res {
+        Ok(mut list) => list.remove(0),
+        Err((_, e)) => return Err(format!("vkCreateComputePipelines failed: {e}")),
+    };
+    Ok(ComputePipeline { ds_layout, layout, pipeline })
+}
+
+const fn map_compare_op(func: u8) -> vk::CompareOp {
+    match func & 7 {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+const fn map_src_blend(f: u8) -> vk::BlendFactor {
+    match f & 7 {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 => vk::BlendFactor::DST_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_ALPHA,
+        _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+    }
+}
+
+const fn map_dst_blend(f: u8) -> vk::BlendFactor {
+    match f & 7 {
+        0 => vk::BlendFactor::ZERO,
+        1 => vk::BlendFactor::ONE,
+        2 => vk::BlendFactor::SRC_COLOR,
+        3 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        4 => vk::BlendFactor::SRC_ALPHA,
+        5 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        6 => vk::BlendFactor::DST_ALPHA,
+        _ => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+    }
+}
