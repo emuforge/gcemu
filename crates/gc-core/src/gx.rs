@@ -167,17 +167,26 @@ impl ActiveGx {
         self.gx_state_mut().pe.write_mmio16(offset, value);
     }
 
-    /// Performs a 32-bit EFB CPU peek (`0x0800_0000` / `0xC800_0000`).
+    /// Performs a 32-bit EFB CPU peek (`0x0800_0000` / `0xC800_0000`), syncing
+    /// dirty Vulkan EFB color/depth attachments on demand when Vulkan is active.
     #[must_use]
-    pub fn read_efb32(&self, addr: u32) -> u32 {
-        let state = self.gx_state();
-        state.pe.read_efb32(addr, &state.bp)
+    pub fn read_efb32(&mut self, addr: u32) -> u32 {
+        match self {
+            Self::Software(sw) => sw.frontend.state.pe.read_efb32(addr, &sw.frontend.state.bp),
+            Self::Vulkan(vk) => vk.read_efb32(addr),
+        }
     }
 
-    /// Performs a 32-bit EFB CPU poke (`0x0800_0000` / `0xC800_0000`).
+    /// Performs a 32-bit EFB CPU poke (`0x0800_0000` / `0xC800_0000`), forwarding
+    /// directly to Vulkan EFB state when Vulkan is active.
     pub fn write_efb32(&mut self, addr: u32, value: u32) {
-        let state = self.gx_state_mut();
-        state.pe.write_efb32(addr, value, &state.bp);
+        match self {
+            Self::Software(sw) => {
+                let state = &mut sw.frontend.state;
+                state.pe.write_efb32(addr, value, &state.bp);
+            }
+            Self::Vulkan(vk) => vk.write_efb32(addr, value),
+        }
     }
 
     /// Returns currently asserted PI interrupt mask (`CP`, `PE_TOKEN`, `PE_FINISH`).

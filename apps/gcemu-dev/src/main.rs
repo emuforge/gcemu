@@ -21,6 +21,7 @@ enum Command {
     Info,
     Run,
     Verify,
+    Hwtest,
 }
 
 #[derive(Debug)]
@@ -41,6 +42,8 @@ struct CliOptions {
     trace: bool,
     osreport: bool,
     state_roundtrip: bool,
+    expect_pass: Option<String>,
+    fail_pattern: Option<String>,
     json: bool,
 }
 
@@ -63,6 +66,8 @@ impl Default for CliOptions {
             trace: false,
             osreport: false,
             state_roundtrip: false,
+            expect_pass: None,
+            fail_pattern: None,
             json: false,
         }
     }
@@ -70,10 +75,13 @@ impl Default for CliOptions {
 
 fn print_usage() {
     eprintln!(
-        "Usage: gcemu-dev [info|run|verify] <game_path> [options]\n\
+        "Usage: gcemu-dev [info|run|verify|hwtest] <path> [options]\n\
          \n\
          Options:\n\
          \x20 --frames N                       Number of frames to step (default: 10)\n\
+         \x20 --max-frames N                   Maximum frames per hwtest binary (default: 10)\n\
+         \x20 --expect-pass <text>             Substring required in hwtest UART output\n\
+         \x20 --fail-pattern <text>            Substring marking hwtest failure in UART output\n\
          \x20 --cpu auto|jit|interpreter       CPU backend (default: auto)\n\
          \x20 --dsp lle|hle                    DSP backend (default: lle)\n\
          \x20 --gpu auto|vulkan|software       GX backend (default: auto)\n\
@@ -119,6 +127,10 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 opts.state_roundtrip = true;
                 i = 1;
             }
+            "hwtest" => {
+                opts.command = Command::Hwtest;
+                i = 1;
+            }
             _ => {}
         }
     }
@@ -130,10 +142,20 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
                 print_usage();
                 return Ok(None);
             }
-            "--frames" => {
+            "--frames" | "--max-frames" => {
                 i += 1;
-                let v = args.get(i).ok_or("--frames requires a number")?;
-                opts.frames = v.parse().map_err(|_| format!("invalid --frames value: {v}"))?;
+                let v = args.get(i).ok_or("--frames/--max-frames requires a number")?;
+                opts.frames = v.parse().map_err(|_| format!("invalid {arg} value: {v}"))?;
+            }
+            "--expect-pass" => {
+                i += 1;
+                let v = args.get(i).ok_or("--expect-pass requires a substring")?;
+                opts.expect_pass = Some(v.clone());
+            }
+            "--fail-pattern" => {
+                i += 1;
+                let v = args.get(i).ok_or("--fail-pattern requires a substring")?;
+                opts.fail_pattern = Some(v.clone());
             }
             "--cpu" => {
                 i += 1;
@@ -738,6 +760,281 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+struct HwtestResult {
+    name: String,
+    path: PathBuf,
+    passed: bool,
+    frames: u32,
+    elapsed_ms: f64,
+    summary: String,
+    check_jit_ok: bool,
+    error: Option<String>,
+    lines: Vec<String>,
+}
+
+fn hwtest_line_is_fail(line: &str, fail_pattern: Option<&str>) -> bool {
+    if let Some(pat) = fail_pattern {
+        return line.contains(pat);
+    }
+    line.contains("[SUMMARY] FAIL") || line.contains("[FAIL]")
+}
+
+fn hwtest_line_is_pass(line: &str, expect_pass: Option<&str>) -> bool {
+    if let Some(pat) = expect_pass {
+        return line.contains(pat);
+    }
+    line.contains("[SUMMARY] PASS") || line.contains("All tests passed")
+}
+
+fn hwtest_line_is_summary(line: &str) -> bool {
+    line.contains("[SUMMARY]")
+}
+
+fn evaluate_hwtest_lines(
+    lines: &[String],
+    expect_pass: Option<&str>,
+    fail_pattern: Option<&str>,
+    check_jit_diff: Option<&str>,
+) -> (bool, String, Option<String>) {
+    let summary = lines
+        .iter()
+        .rev()
+        .find(|l| hwtest_line_is_summary(l))
+        .or_else(|| lines.last())
+        .cloned()
+        .unwrap_or_default();
+
+    if let Some(diff) = check_jit_diff {
+        return (false, summary, Some(format!("--check-jit failed: {diff}")));
+    }
+    if let Some(fail_line) = lines.iter().find(|l| hwtest_line_is_fail(l, fail_pattern)) {
+        return (false, summary, Some(format!("matched failure line: {fail_line}")));
+    }
+    let has_pass = if let Some(pat) = expect_pass {
+        lines.iter().any(|l| l.contains(pat))
+    } else {
+        lines.iter().any(|l| hwtest_line_is_pass(l, None))
+            || lines.iter().any(|l| l.contains("PASS"))
+    };
+    if !has_pass {
+        let reason = match expect_pass {
+            Some(pat) => format!("expected pass pattern `{pat}` not seen in UART output"),
+            None => "no PASS summary seen in UART output before max frames".to_owned(),
+        };
+        return (false, summary, Some(reason));
+    }
+    (true, summary, None)
+}
+
+fn collect_hwtest_targets(target: &Path) -> Result<Vec<PathBuf>, String> {
+    if target.is_file() {
+        return Ok(vec![target.to_path_buf()]);
+    }
+    if !target.is_dir() {
+        return Err(format!("hwtest path does not exist: {}", target.display()));
+    }
+    let mut files = Vec::new();
+    let entries = std::fs::read_dir(target)
+        .map_err(|e| format!("failed to read directory {}: {e}", target.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dol"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    if files.is_empty() {
+        return Err(format!("no .dol test binaries found in {}", target.display()));
+    }
+    Ok(files)
+}
+
+fn run_single_hwtest(
+    path: &Path,
+    opts: &CliOptions,
+) -> Result<(HwtestResult, String, String), String> {
+    let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, opts.dsp_mode);
+    machine.set_cpu_mode(opts.cpu_mode);
+    machine.set_disc_speed(opts.disc_speed);
+    machine
+        .init_gpu(opts.gpu_mode, opts.render_config, opts.cache_dir.clone())
+        .map_err(|e| format!("GPU initialization failed: {e}"))?;
+
+    let mut ref_machine = if opts.check_jit {
+        let mut r = Machine::new(PowerOn::default(), VideoStandard::Ntsc, opts.dsp_mode);
+        r.set_cpu_mode(CpuMode::Interpreter);
+        r.set_disc_speed(opts.disc_speed);
+        r.init_gpu(GpuMode::Software, GxRenderConfig::default(), None)
+            .map_err(|e| format!("reference GPU init failed: {e}"))?;
+        Some(r)
+    } else {
+        None
+    };
+
+    let cpu_label = if machine.using_jit() { "JIT" } else { "Interpreter" }.to_owned();
+    let gpu_label = machine.gx.renderer_name();
+
+    machine.load_path(path).map_err(|e| format!("boot failed for {}: {e}", path.display()))?;
+    if let Some(ref_m) = &mut ref_machine {
+        let _ = ref_m
+            .load_path(path)
+            .map_err(|e| format!("reference boot failed for {}: {e}", path.display()))?;
+    }
+
+    let pads =
+        [PadInput::connected(), PadInput::default(), PadInput::default(), PadInput::default()];
+    let max_frames = opts.frames.max(1);
+    let expect_pass = opts.expect_pass.as_deref();
+    let fail_pattern = opts.fail_pattern.as_deref();
+
+    let start = Instant::now();
+    let mut lines = Vec::new();
+    let mut frames_run = 0u32;
+    let mut check_jit_ok = true;
+    let mut check_jit_diff: Option<String> = None;
+
+    for frame_idx in 1..=max_frames {
+        let _ = machine.step_frame(&pads);
+        frames_run = frame_idx;
+        let prev_len = lines.len();
+        machine.drain_osreport_lines(&mut lines);
+
+        if let Some(ref_m) = &mut ref_machine {
+            let _ = ref_m.step_frame(&pads);
+            if check_jit_ok && let Err(diff) = machine.compare_against(ref_m) {
+                check_jit_ok = false;
+                check_jit_diff = Some(format!("frame {frame_idx}: {diff}"));
+                break;
+            }
+        }
+
+        let new_lines = &lines[prev_len..];
+        let saw_terminal = new_lines.iter().any(|l| {
+            hwtest_line_is_summary(l)
+                || hwtest_line_is_fail(l, fail_pattern)
+                || hwtest_line_is_pass(l, expect_pass)
+        });
+        if saw_terminal {
+            break;
+        }
+    }
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    let (passed, summary, error) =
+        evaluate_hwtest_lines(&lines, expect_pass, fail_pattern, check_jit_diff.as_deref());
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or_else(|| path.display().to_string(), ToOwned::to_owned);
+
+    Ok((
+        HwtestResult {
+            name,
+            path: path.to_path_buf(),
+            passed,
+            frames: frames_run,
+            elapsed_ms,
+            summary,
+            check_jit_ok,
+            error,
+            lines,
+        },
+        cpu_label,
+        gpu_label,
+    ))
+}
+
+fn run_hwtest(opts: &CliOptions) -> Result<(), String> {
+    let target =
+        opts.game_path.as_deref().ok_or_else(|| "hwtest command requires <path|dir>".to_owned())?;
+    let targets = collect_hwtest_targets(target)?;
+
+    let mut results = Vec::with_capacity(targets.len());
+    let mut cpu_label = String::new();
+    let mut gpu_label = String::new();
+
+    for path in &targets {
+        let (res, cpu, gpu) = run_single_hwtest(path, opts)?;
+        cpu_label = cpu;
+        gpu_label = gpu;
+        results.push(res);
+    }
+
+    let passed_count = results.iter().filter(|r| r.passed).count();
+    let total_count = results.len();
+    let failed_count = total_count - passed_count;
+
+    if opts.json {
+        let mut items = String::new();
+        for (idx, r) in results.iter().enumerate() {
+            if idx > 0 {
+                items.push(',');
+            }
+            let err_json = r
+                .error
+                .as_deref()
+                .map_or_else(|| "null".to_owned(), |e| format!("\"{}\"", json_escape(e)));
+            let lines_json: Vec<String> =
+                r.lines.iter().map(|l| format!("\"{}\"", json_escape(l))).collect();
+            items.push_str(&format!(
+                "{{\"name\":\"{}\",\"path\":\"{}\",\"passed\":{},\"frames\":{},\"elapsed_ms\":{:.2},\"summary\":\"{}\",\"check_jit_ok\":{},\"error\":{},\"lines\":[{}]}}",
+                json_escape(&r.name),
+                json_escape(&r.path.display().to_string()),
+                r.passed,
+                r.frames,
+                r.elapsed_ms,
+                json_escape(&r.summary),
+                r.check_jit_ok,
+                err_json,
+                lines_json.join(","),
+            ));
+        }
+        println!(
+            "{{\"command\":\"hwtest\",\"cpu\":\"{}\",\"gpu\":\"{}\",\"passed\":{},\"failed\":{},\"total\":{},\"results\":[{}]}}",
+            json_escape(&cpu_label),
+            json_escape(&gpu_label),
+            passed_count,
+            failed_count,
+            total_count,
+            items,
+        );
+    } else {
+        println!(
+            "HWTEST ({} binary(s), cpu={}, gpu={}, scale={}x, check_jit={}):",
+            total_count, cpu_label, gpu_label, opts.render_config.render_scale, opts.check_jit
+        );
+        for r in &results {
+            let status = if r.passed { "PASS" } else { "FAIL" };
+            let detail = if r.summary.is_empty() {
+                r.error.as_deref().unwrap_or("(no UART output)")
+            } else {
+                r.summary.as_str()
+            };
+            println!("  [{status}] {} ({}f, {:.1}ms) {detail}", r.name, r.frames, r.elapsed_ms);
+            if let Some(err) = &r.error {
+                println!("         error: {err}");
+            }
+            if opts.osreport || !r.passed {
+                for line in &r.lines {
+                    println!("         | {line}");
+                }
+            }
+        }
+        println!("HWTEST SUMMARY: {passed_count}/{total_count} passed");
+    }
+
+    if failed_count > 0 {
+        return Err(format!("hwtest failed: {failed_count}/{total_count} test(s) failed"));
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let opts = match parse_args(&args) {
@@ -756,6 +1053,7 @@ fn main() -> ExitCode {
             None => Err("info command requires <game_path>".to_owned()),
         },
         Command::Run | Command::Verify => run_session(&opts),
+        Command::Hwtest => run_hwtest(&opts),
     };
 
     match res {
@@ -826,5 +1124,60 @@ mod tests {
         let ppm = image::encode_rgba_ppm(&rgba, 2, 2);
         assert!(ppm.starts_with(b"P6\n2 2\n255\n"));
         assert_eq!(ppm.len(), "P6\n2 2\n255\n".len() + 12);
+    }
+
+    #[test]
+    fn parse_cli_hwtest_flags_and_evaluate_summary_lines() {
+        let args: Vec<String> = [
+            "hwtest",
+            "tools/hwtests/build",
+            "--max-frames",
+            "5",
+            "--cpu",
+            "interp",
+            "--gpu",
+            "vulkan",
+            "--expect-pass",
+            "[SUMMARY] PASS",
+            "--fail-pattern",
+            "[FAIL]",
+            "--check-jit",
+            "--json",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let opts = parse_args(&args).expect("parse").expect("some");
+        assert_eq!(opts.command, Command::Hwtest);
+        assert_eq!(opts.frames, 5);
+        assert_eq!(opts.cpu_mode, CpuMode::Interpreter);
+        assert_eq!(opts.gpu_mode, GpuMode::Vulkan);
+        assert_eq!(opts.expect_pass.as_deref(), Some("[SUMMARY] PASS"));
+        assert_eq!(opts.fail_pattern.as_deref(), Some("[FAIL]"));
+        assert!(opts.check_jit);
+        assert!(opts.json);
+
+        let pass_lines = vec![
+            "[hwtest] gx_tev_efb".to_owned(),
+            "[PASS] pe_bounding_box (4 checks)".to_owned(),
+            "[SUMMARY] PASS 4/4 (gx_tev_efb)".to_owned(),
+        ];
+        let (ok, summary, err) = evaluate_hwtest_lines(&pass_lines, None, None, None);
+        assert!(ok);
+        assert_eq!(summary, "[SUMMARY] PASS 4/4 (gx_tev_efb)");
+        assert!(err.is_none());
+
+        let fail_lines = vec![
+            "[FAIL] fprf_arith (9/54 failed)".to_owned(),
+            "[SUMMARY] FAIL 6/7 (cpu_fpu_fprf)".to_owned(),
+        ];
+        let (ok, _, err) = evaluate_hwtest_lines(&fail_lines, None, None, None);
+        assert!(!ok);
+        assert!(err.is_some());
+
+        let (ok, _, err) =
+            evaluate_hwtest_lines(&pass_lines, None, None, Some("frame 1: PC mismatch"));
+        assert!(!ok);
+        assert!(err.is_some_and(|e| e.contains("check-jit")));
     }
 }
