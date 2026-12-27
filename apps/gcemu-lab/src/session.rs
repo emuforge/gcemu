@@ -14,6 +14,7 @@ use std::path::Path;
 use forge_lab::picture::Control;
 use forge_lab::picture::Print;
 use gc_core::Machine;
+#[cfg(any(unix, test))]
 use gc_types::map::MEMCARD_16MB_BYTES;
 use gc_types::{
     CpuMode, DiscSpeed, DspMode, GpuMode, GxRenderConfig, PadInput, PowerOn, VideoStandard,

@@ -1,0 +1,64 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9].*', 'v[0-9].*']
+  pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+permissions:
+  contents: read
+jobs:
+  # Standard emuforge checks (tools/check.sh format, clippy, tests, markdown, licenses).
+  # Note: during local bring-up Cargo.toml references the sibling ../gcemu-forge checkout;
+  # switch workspace forge deps to upstream emuforge/forge before pushing to GitHub.
+  emulator:
+    uses: emuforge/forge/.github/workflows/emulator.yml@main
+
+  # Catch macOS (Apple Silicon), Windows (MSVC), and Linux ARM64 compile regressions on PRs
+  # before the full multi-platform release matrix runs.
+  cross-check:
+    name: Cross-target check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            args: --workspace
+          - target: x86_64-pc-windows-msvc
+            args: --workspace
+          - target: aarch64-unknown-linux-musl
+            args: -p gc-core -p gc-jit -p gc-dsp-jit -p gc-gx-vk -p gcemu-dev -p gcemu-lab
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust target
+        run: rustup target add ${{ matrix.target }}
+      - name: Check target
+        run: cargo check --locked --target ${{ matrix.target }} ${{ matrix.args }}
+
+  # Names each build, makes its Linux (x86_64 and arm64, glibc and musl), Android (arm64-v8a),
+  # macOS (arm64, with MoltenVK), and Windows (x86_64 MSVC +crt-static) packages (plus forge-c
+  # core libraries and gcemu-lab on Linux; Wasm is skipped while apps/gcemu-wasm is absent), and
+  # publishes a pre-release for each commit to main or a stable release (with clean filenames)
+  # for each version tag.
+  release:
+    needs: [emulator, cross-check]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: emuforge/forge/.github/workflows/emulator-release.yml@main
+    with:
+      linux_arm64: true
+      linux_musl: true
+      macos: true
+      macos_archs: arm64
+      macos_moltenvk: true
+      windows: true
+      windows_archs: x86_64
+    # emuforge's key for the Android app, used for pushes to main and version tags.
+    secrets: inherit

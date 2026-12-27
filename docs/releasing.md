@@ -31,13 +31,15 @@ Verify exported `forge-c` symbols on Linux:
 nm -D target/release/libgcemu_core.so | grep ' T emuforge_'
 ```
 
-### Local macOS (`.app`) and Android (`.apk`) packaging
+### Local macOS (`.app`), Windows (`.zip`), and Android (`.apk`) packaging
 
-Packaging assets live under `packaging/`:
+Packaging assets live under `packaging/` (see `packaging/README.md`):
 
 - `packaging/macos/gcemu.entitlements`: `com.apple.security.cs.allow-jit` for hardened-runtime
   signing of `MAP_JIT` code memory (`forge-jit-memory`) as the native AArch64 JIT backends come
   online.
+- `packaging/windows/gcemu.ico`: multi-resolution Windows icon (16, 32, 48, and 256 px PNG-in-ICO
+  entries from `assets/logo/gcemu-icon.svg`) embedded by `release/build-windows.sh`.
 - `packaging/android/icon.png` and `packaging/android/background`: adaptive indigo launcher icon
   (`#0D0E1B`, generated from `assets/logo/gcemu-icon.svg` via
   `../gcemu-forge/tools/android-icon.sh`).
@@ -48,15 +50,20 @@ Build signed local packages with the `../gcemu-forge/release/` scripts:
 # On Apple Silicon macOS (bundles Homebrew libMoltenVK.dylib + gcemu-core .dylib zip)
 ARCHS=arm64 MOLTENVK=brew ../gcemu-forge/release/build-macos.sh . maclocal
 
+# On Windows Git Bash with MSVC Build Tools + LLVM (links +crt-static, verifies system-only DLL imports)
+ARCHS=x86_64 ../gcemu-forge/release/build-windows.sh . winlocal
+
 # On Linux with Android SDK/NDK installed (produces arm64-v8a APK + libgcemu_core.so zip)
 ANDROID_HOME=~/Android/Sdk ../gcemu-forge/release/build-android.sh . androidlocal
 ```
 
-## Planned CI workflows and published targets
+## CI workflows and published targets
 
-Once `gcemu` moves to upstream `emuforge/forge` and launches on GitHub, `.github/workflows/ci.yml`
-and `.github/workflows/report.yml` will call `emuforge/forge`'s shared `emulator.yml`,
-`emulator-release.yml`, and `build-report.yml` workflows:
+`.github/workflows/ci.yml` and `.github/workflows/report.yml` call `emuforge/forge`'s shared
+`emulator.yml`, `emulator-release.yml`, and `build-report.yml` workflows (plus a cross-target
+`cargo check` matrix for `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`, and
+`aarch64-unknown-linux-musl`). Before pushing `gcemu` to GitHub, switch the local `../gcemu-forge`
+workspace paths in `Cargo.toml` to upstream `emuforge/forge`:
 
 - **Linux (`x86_64`, `aarch64`; glibc and musl):** standalone AppImage + tarball, `-core.zip`
   (`libgcemu_core.so`), and `-lab.tar.gz`.
