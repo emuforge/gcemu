@@ -286,3 +286,139 @@ impl DmabufRing {
         None
     }
 }
+
+/// RGBA8 picture backed by a macOS `IOSurfaceRef` exported from MoltenVK via
+/// `VK_EXT_metal_objects`, for zero-copy Metal presentation or hardware video encoding.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+pub struct IosurfaceFrame {
+    /// Non-zero slot identifier unique across ring reallocations.
+    pub id: u32,
+    /// Borrowed `IOSurfaceRef` owned by the `IosurfaceRing` slot while presented.
+    pub iosurface: *mut std::ffi::c_void,
+    /// Global `IOSurfaceID` (`IOSurfaceGetID`).
+    pub iosurface_id: u32,
+    /// Output width and height in pixels.
+    pub size: (u32, u32),
+    /// Row stride in bytes (`IOSurfaceGetBytesPerRow`).
+    pub bytes_per_row: u32,
+}
+
+// SAFETY: `IOSurfaceRef` is a kernel-backed, reference-counted Apple handle safe to pass across
+// threads; its lifetime is kept alive by `IosurfaceRing` until `destroy_all` after host release.
+#[cfg(target_os = "macos")]
+unsafe impl Send for IosurfaceFrame {}
+
+#[cfg(target_os = "macos")]
+struct IosurfaceSlot {
+    id: u32,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    layout: vk::ImageLayout,
+    iosurface: *mut std::ffi::c_void,
+    iosurface_id: u32,
+    bytes_per_row: u32,
+    in_use: bool,
+}
+
+/// Four-slot macOS `IOSurface` ring for zero-copy Metal presentation and streaming encoders.
+#[cfg(target_os = "macos")]
+pub(crate) struct IosurfaceRing {
+    slots: Vec<IosurfaceSlot>,
+    dims: (u32, u32),
+    next_id: u32,
+    cursor: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl IosurfaceRing {
+    pub(crate) fn new() -> Self {
+        Self { slots: Vec::new(), dims: (0, 0), next_id: 1, cursor: 0 }
+    }
+
+    pub(crate) fn destroy_all(&mut self, vk: &VkContext) {
+        if self.slots.is_empty() {
+            return;
+        }
+        vk.wait_idle();
+        for slot in self.slots.drain(..) {
+            vk.destroy_raw_image(slot.image, slot.memory);
+        }
+        self.dims = (0, 0);
+        self.cursor = 0;
+    }
+
+    pub(crate) fn ensure_dimensions(
+        &mut self,
+        vk: &VkContext,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let target = (width.max(1), height.max(1));
+        if !self.slots.is_empty() && self.dims == target {
+            return Ok(());
+        }
+        self.destroy_all(vk);
+        for _ in 0..RING_SLOTS {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let (image, memory, iosurface, iosurface_id, bytes_per_row) =
+                match vk.create_iosurface_image(target.0, target.1) {
+                    Ok(res) => res,
+                    Err(e) => {
+                        self.destroy_all(vk);
+                        return Err(e);
+                    }
+                };
+            self.slots.push(IosurfaceSlot {
+                id,
+                image,
+                memory,
+                layout: vk::ImageLayout::UNDEFINED,
+                iosurface,
+                iosurface_id,
+                bytes_per_row,
+                in_use: false,
+            });
+        }
+        self.dims = target;
+        self.cursor = 0;
+        Ok(())
+    }
+
+    pub(crate) fn mark_released(&mut self, id: u32) {
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id) {
+            slot.in_use = false;
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn acquire_free_slot(
+        &mut self,
+    ) -> Option<(u32, vk::Image, vk::ImageLayout, *mut std::ffi::c_void, u32, u32)> {
+        let n = self.slots.len();
+        if n == 0 {
+            return None;
+        }
+        for offset in 0..n {
+            let idx = (self.cursor + offset) % n;
+            let slot = &mut self.slots[idx];
+            if slot.in_use {
+                continue;
+            }
+            slot.in_use = true;
+            let old_layout = slot.layout;
+            slot.layout = vk::ImageLayout::GENERAL;
+            self.cursor = (idx + 1) % n;
+            return Some((
+                slot.id,
+                slot.image,
+                old_layout,
+                slot.iosurface,
+                slot.iosurface_id,
+                slot.bytes_per_row,
+            ));
+        }
+        None
+    }
+}

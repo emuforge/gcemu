@@ -1,6 +1,11 @@
-//! Nintendo GameCube shared library exporting emuforge's C API (`forge-c` v0.2).
+//! Nintendo GameCube dual-export core library: `forge-c` (`emuforge_*`, v0.6
+//! with zero-copy DMA-BUF and macOS `IOSurface` streaming) and `forge-libretro`
+//! (`retro_*`).
 //!
-//! Exports only `emuforge_*` symbols via [`forge_c::export!`] (GameCube is a
-//! live core). All emulation logic and assets live in [`gcemu`].
+//! All emulation logic and assets live in [`gcemu`].
 
 forge_c::export!(gcemu::CORE, gcemu::ASSETS);
+forge_libretro::export!(gcemu::CORE);
+
+#[cfg(test)]
+mod tests;

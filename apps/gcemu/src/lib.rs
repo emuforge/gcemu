@@ -24,6 +24,8 @@ use forge_app::screen::Screen;
 use forge_app::screen::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, DmabufPicture, SharedBuffer, SharedPicture,
 };
+#[cfg(target_os = "macos")]
+use forge_app::screen::{IOSURFACE_FORMAT_RGBA8, IosurfacePicture};
 use forge_app::standalone::{
     Axis, Button, Console, Core, Emulator, Input, Memory, Opens, PLAYERS, Pace, Setting, SoundFeed,
     Start, Values, Waker,
@@ -675,7 +677,18 @@ struct LiveInput {
     overscan_crop: bool,
 }
 
-/// Triple-buffered RGBA8888 mailbox plus Unix external-memory GPU sharing handoff.
+/// Pending zero-copy macOS `IOSurface` frame handed from worker to host.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug)]
+struct PendingIosurface {
+    id: u32,
+    iosurface: usize,
+    iosurface_id: u32,
+    size: (u32, u32),
+    bytes_per_row: u32,
+}
+
+/// Triple-buffered RGBA8888 mailbox plus Unix/macOS zero-copy GPU sharing handoff.
 #[derive(Debug)]
 struct SharedFrame {
     rgba: Vec<u8>,
@@ -692,6 +705,10 @@ struct SharedFrame {
     pending_dmabuf: VecDeque<gc_core::DmabufFrame>,
     #[cfg(unix)]
     dmabuf_released_ids: Vec<u32>,
+    #[cfg(target_os = "macos")]
+    pending_iosurface: VecDeque<PendingIosurface>,
+    #[cfg(target_os = "macos")]
+    iosurface_released_ids: Vec<u32>,
 }
 
 /// Debounced 16 MiB Memory Card snapshot mailbox passed from worker to host via
@@ -717,6 +734,8 @@ struct Shared {
     sharing_enabled: AtomicBool,
     #[cfg(unix)]
     dmabuf_enabled: AtomicBool,
+    #[cfg(target_os = "macos")]
+    iosurface_enabled: AtomicBool,
     waker: Waker,
 }
 
@@ -763,6 +782,12 @@ pub struct GcConsole {
     dmabuf_probed: bool,
     #[cfg(unix)]
     dmabuf_in_flight: VecDeque<(u32, Arc<OwnedFd>)>,
+    #[cfg(target_os = "macos")]
+    iosurface_supported: bool,
+    #[cfg(target_os = "macos")]
+    iosurface_probed: bool,
+    #[cfg(target_os = "macos")]
+    iosurface_in_flight: VecDeque<u32>,
     card_snapshots: [Option<Vec<u8>>; 2],
     card_generations: [u64; 2],
 }
@@ -851,6 +876,9 @@ impl GcConsole {
         } else {
             (None, false)
         };
+        #[cfg(target_os = "macos")]
+        let iosurface_supported =
+            machine.gx.as_vulkan().is_some_and(|vk| vk.info.supports_iosurface);
 
         for (slot, snap) in card_snapshots.iter().enumerate() {
             if let Some(data) = snap {
@@ -919,6 +947,10 @@ impl GcConsole {
                 pending_dmabuf: VecDeque::new(),
                 #[cfg(unix)]
                 dmabuf_released_ids: Vec::new(),
+                #[cfg(target_os = "macos")]
+                pending_iosurface: VecDeque::new(),
+                #[cfg(target_os = "macos")]
+                iosurface_released_ids: Vec::new(),
             }),
             cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
             card_snapshot_ready: AtomicBool::new(false),
@@ -929,6 +961,8 @@ impl GcConsole {
             sharing_enabled: AtomicBool::new(false),
             #[cfg(unix)]
             dmabuf_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            iosurface_enabled: AtomicBool::new(false),
             waker: start.waker(),
         });
 
@@ -959,6 +993,12 @@ impl GcConsole {
             dmabuf_probed: false,
             #[cfg(unix)]
             dmabuf_in_flight: VecDeque::with_capacity(4),
+            #[cfg(target_os = "macos")]
+            iosurface_supported,
+            #[cfg(target_os = "macos")]
+            iosurface_probed: false,
+            #[cfg(target_os = "macos")]
+            iosurface_in_flight: VecDeque::with_capacity(4),
             card_snapshots,
             card_generations: [0, 0],
         })
@@ -1203,9 +1243,14 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
 
             let mc_before = [machine.card_generation(0), machine.card_generation(1)];
 
+            #[cfg(target_os = "macos")]
+            let iosurface_active = shared.iosurface_enabled.load(Ordering::Acquire);
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let iosurface_active = false;
             #[cfg(unix)]
             let skip_cpu_scanout = machine.using_vulkan()
-                && (shared.dmabuf_enabled.load(Ordering::Acquire)
+                && (iosurface_active
+                    || shared.dmabuf_enabled.load(Ordering::Acquire)
                     || shared.sharing_enabled.load(Ordering::Acquire));
             #[cfg(not(unix))]
             let skip_cpu_scanout = false;
@@ -1255,10 +1300,45 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             let mut shared_present: Option<gc_core::SharedPresent> = None;
             #[cfg(unix)]
             let mut dmabuf_present: Option<gc_core::DmabufFrame> = None;
+            #[cfg(target_os = "macos")]
+            let mut iosurface_present: Option<PendingIosurface> = None;
 
             #[cfg(unix)]
             if machine.using_vulkan() {
-                if shared.dmabuf_enabled.load(Ordering::Acquire) {
+                if iosurface_active {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let released = {
+                            let mut frame =
+                                shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                            std::mem::take(&mut frame.iosurface_released_ids)
+                        };
+                        let (dw, dh) = machine.active_display_dims();
+                        let res = if let Some(vk) = machine.gx.as_vulkan_mut() {
+                            vk.present_iosurface(dw, dh, released)
+                        } else {
+                            Ok(None)
+                        };
+                        match res {
+                            Ok(present) => {
+                                used_shared = true;
+                                iosurface_present = present.map(|f| PendingIosurface {
+                                    id: f.id,
+                                    iosurface: f.iosurface as usize,
+                                    iosurface_id: f.iosurface_id,
+                                    size: f.size,
+                                    bytes_per_row: f.bytes_per_row,
+                                });
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "macOS IOSurface zero-copy unavailable ({e}), falling back to copy"
+                                );
+                                shared.iosurface_enabled.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                } else if shared.dmabuf_enabled.load(Ordering::Acquire) {
                     let released = {
                         let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
                         std::mem::take(&mut frame.dmabuf_released_ids)
@@ -1294,6 +1374,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             let shared_present: Option<()> = None;
             #[cfg(not(unix))]
             let dmabuf_present: Option<()> = None;
+            #[cfg(not(target_os = "macos"))]
+            let iosurface_present: Option<()> = None;
 
             let (w, h, has_cpu) = if used_shared {
                 (0, 0, false)
@@ -1355,14 +1437,28 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 shared.card_snapshot_ready.store(true, Ordering::Release);
             }
 
-            (has_cpu, (used_shared, shared_present, dmabuf_present), w, h, pushed_stereo_frames)
+            (
+                has_cpu,
+                (used_shared, shared_present, dmabuf_present, iosurface_present),
+                w,
+                h,
+                pushed_stereo_frames,
+            )
         };
 
-        let (_used_shared, shared_present, dmabuf_present) = published_shared;
+        let (_used_shared, shared_present, dmabuf_present, iosurface_present) = published_shared;
         #[cfg(unix)]
         let mut produced_shared = false;
         #[cfg(not(unix))]
         let produced_shared = false;
+        #[cfg(target_os = "macos")]
+        if let Some(present) = iosurface_present {
+            let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            frame.pending_iosurface.push_back(present);
+            produced_shared = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = iosurface_present;
         #[cfg(unix)]
         if let Some(present) = dmabuf_present {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1463,6 +1559,10 @@ fn clear_pending_shared_frames(frame: &mut SharedFrame) {
         for pic in frame.pending_dmabuf.drain(..) {
             frame.dmabuf_released_ids.push(pic.id);
         }
+    }
+    #[cfg(target_os = "macos")]
+    for pic in frame.pending_iosurface.drain(..) {
+        frame.iosurface_released_ids.push(pic.id);
     }
     #[cfg(not(unix))]
     let _ = frame;
@@ -1607,6 +1707,20 @@ impl Console for GcConsole {
     }
 
     fn present(&mut self, screen: &mut Screen<'_>) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if screen.accepts_iosurface() {
+            if !self.iosurface_probed {
+                self.iosurface_probed = true;
+                if self.iosurface_supported {
+                    self.shared.iosurface_enabled.store(true, Ordering::Release);
+                }
+            }
+        } else if self.shared.iosurface_enabled.load(Ordering::Acquire) {
+            self.iosurface_probed = false;
+            self.shared.iosurface_enabled.store(false, Ordering::Release);
+            self.iosurface_in_flight.clear();
+        }
+
         #[cfg(unix)]
         if screen.accepts_dmabuf() {
             if !self.dmabuf_probed {
@@ -1640,11 +1754,15 @@ impl Console for GcConsole {
         }
 
         #[cfg(unix)]
-        let (new_bufs, shared_q, dmabuf_q, shown_cpu) = {
+        let (new_bufs, shared_q, dmabuf_q, iosurface_q, shown_cpu) = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             let new_bufs = std::mem::take(&mut frame.new_buffers);
             let shared_q = std::mem::take(&mut frame.pending_shared);
             let dmabuf_q = std::mem::take(&mut frame.pending_dmabuf);
+            #[cfg(target_os = "macos")]
+            let iosurface_q = std::mem::take(&mut frame.pending_iosurface);
+            #[cfg(not(target_os = "macos"))]
+            let iosurface_q: VecDeque<()> = VecDeque::new();
             let shown_cpu = if !frame.ready {
                 None
             } else {
@@ -1653,8 +1771,10 @@ impl Console for GcConsole {
                 frame.ready = false;
                 Some(size)
             };
-            (new_bufs, shared_q, dmabuf_q, shown_cpu)
+            (new_bufs, shared_q, dmabuf_q, iosurface_q, shown_cpu)
         };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let _ = iosurface_q;
         #[cfg(not(unix))]
         let shown_cpu = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1667,6 +1787,65 @@ impl Console for GcConsole {
                 Some(size)
             }
         };
+
+        #[cfg(target_os = "macos")]
+        if !iosurface_q.is_empty() {
+            if !screen.accepts_iosurface() {
+                let released: Vec<u32> = iosurface_q.into_iter().map(|p| p.id).collect();
+                let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                frame.iosurface_released_ids.extend(released);
+            } else {
+                let async_ring = screen.accepts_iosurface_ring();
+                let mut newly_released = Vec::new();
+                let mut ok = Ok(());
+                for pic in iosurface_q {
+                    let surface_pic = IosurfacePicture {
+                        iosurface: pic.iosurface as *mut std::ffi::c_void,
+                        iosurface_id: pic.iosurface_id,
+                        size: pic.size,
+                        bytes_per_row: pic.bytes_per_row,
+                        pixel_format: IOSURFACE_FORMAT_RGBA8,
+                    };
+                    if async_ring {
+                        ok = screen.iosurface_push(u64::from(pic.id), surface_pic);
+                        if ok.is_ok() {
+                            self.last_size = pic.size;
+                            self.iosurface_in_flight.push_back(pic.id);
+                            while self.iosurface_in_flight.len() > 2 {
+                                if let Some(old_id) = self.iosurface_in_flight.pop_front() {
+                                    screen.iosurface_wait(u64::from(old_id));
+                                    newly_released.push(old_id);
+                                }
+                            }
+                        } else {
+                            newly_released.push(pic.id);
+                            break;
+                        }
+                    } else {
+                        ok = screen.iosurface(surface_pic);
+                        if ok.is_ok() {
+                            self.last_size = pic.size;
+                        }
+                        newly_released.push(pic.id);
+                        if ok.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if !newly_released.is_empty() {
+                    let mut frame =
+                        self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+                    frame.iosurface_released_ids.extend(newly_released);
+                }
+                if ok.is_err() {
+                    if async_ring {
+                        screen.iosurface_wait(0);
+                    }
+                    self.iosurface_in_flight.clear();
+                    self.shared.iosurface_enabled.store(false, Ordering::Release);
+                }
+            }
+        }
 
         #[cfg(unix)]
         if !dmabuf_q.is_empty() {
@@ -2156,6 +2335,10 @@ mod tests {
                 pending_dmabuf: VecDeque::new(),
                 #[cfg(unix)]
                 dmabuf_released_ids: Vec::new(),
+                #[cfg(target_os = "macos")]
+                pending_iosurface: VecDeque::new(),
+                #[cfg(target_os = "macos")]
+                iosurface_released_ids: Vec::new(),
             }),
             cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
             card_snapshot_ready: AtomicBool::new(false),
@@ -2166,6 +2349,8 @@ mod tests {
             sharing_enabled: AtomicBool::new(false),
             #[cfg(unix)]
             dmabuf_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            iosurface_enabled: AtomicBool::new(false),
             waker: Waker::none(),
         });
         let weak_shared = Arc::downgrade(&shared);

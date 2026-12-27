@@ -20,6 +20,8 @@ use crate::cache::{FxHashMap, FxHashSet, PipelineKey, TextureKey};
 use crate::shaders::{EfbCopyParams, GpuVertex, PostParams, TevUniforms};
 #[cfg(unix)]
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
+#[cfg(target_os = "macos")]
+use crate::share::{IosurfaceFrame, IosurfaceRing};
 use crate::vulkan::{Buffer, BufferMem, DeviceInfo, Image2D, UBO_SLOT_STRIDE, VkContext};
 
 /// Number of direct-mapped GPU batch slabs (`2` in-flight `FrameSlot`s + `1`
@@ -356,6 +358,8 @@ pub struct WorkerInitInfo {
     pub supports_sharing: bool,
     /// Whether Linux DMA-BUF export is supported.
     pub supports_dmabuf: bool,
+    /// Whether macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` export is supported.
+    pub supports_iosurface: bool,
 }
 
 /// Readback result `(width, height, rgba8888)`.
@@ -436,6 +440,18 @@ pub(crate) enum GxCmd {
         released_ids: Vec<u32>,
         reply: mpsc::SyncSender<Result<Option<DmabufFrame>, String>>,
     },
+    /// Zero-copy macOS MoltenVK `IOSurface` presentation into 4-slot ring.
+    #[cfg(target_os = "macos")]
+    PresentIosurface {
+        batch: GxFrameBatch,
+        src_left: u16,
+        src_top: u16,
+        src_width: u16,
+        src_height: u16,
+        odd_field: bool,
+        released_ids: Vec<u32>,
+        reply: mpsc::SyncSender<Result<Option<IosurfaceFrame>, String>>,
+    },
     /// Resets EFB attachments and clears GPU texture cache.
     Reset { reply: mpsc::SyncSender<()> },
     /// Saves `VkPipelineCache` to `cache_dir` (if configured), drains all
@@ -478,6 +494,7 @@ pub(crate) fn spawn_worker(
                         driver_uuid: w.ctx.driver_uuid,
                         supports_sharing: w.ctx.supports_sharing,
                         supports_dmabuf: w.ctx.supports_dmabuf,
+                        supports_iosurface: w.ctx.supports_iosurface,
                     };
                     let _ = init_tx.send(Ok((info, initial_batch)));
                     w
@@ -555,6 +572,8 @@ struct GpuWorker {
     shared_ring: SharedRing,
     #[cfg(unix)]
     dmabuf_ring: DmabufRing,
+    #[cfg(target_os = "macos")]
+    iosurface_ring: IosurfaceRing,
 }
 
 impl GpuWorker {
@@ -699,6 +718,8 @@ impl GpuWorker {
                 shared_ring: SharedRing::new(),
                 #[cfg(unix)]
                 dmabuf_ring: DmabufRing::new(),
+                #[cfg(target_os = "macos")]
+                iosurface_ring: IosurfaceRing::new(),
             },
             initial_batch,
         ))
@@ -834,6 +855,26 @@ impl GpuWorker {
                         self.dmabuf_ring.mark_released(id);
                     }
                     let res = self.execute_present_dmabuf(
+                        &batch, src_left, src_top, src_width, src_height, odd_field,
+                    );
+                    self.recycle_batch(batch);
+                    let _ = reply.send(res);
+                }
+                #[cfg(target_os = "macos")]
+                GxCmd::PresentIosurface {
+                    batch,
+                    src_left,
+                    src_top,
+                    src_width,
+                    src_height,
+                    odd_field,
+                    released_ids,
+                    reply,
+                } => {
+                    for id in released_ids {
+                        self.iosurface_ring.mark_released(id);
+                    }
+                    let res = self.execute_present_iosurface(
                         &batch, src_left, src_top, src_width, src_height, odd_field,
                     );
                     self.recycle_batch(batch);
@@ -2678,6 +2719,148 @@ impl GpuWorker {
         Ok(Some(DmabufFrame { id, fd, size: (out_w, out_h), offset: 0, stride: out_w * 4 }))
     }
 
+    #[cfg(target_os = "macos")]
+    fn execute_present_iosurface(
+        &mut self,
+        batch: &GxFrameBatch,
+        src_left: u16,
+        src_top: u16,
+        src_width: u16,
+        src_height: u16,
+        odd_field: bool,
+    ) -> Result<Option<IosurfaceFrame>, String> {
+        if !self.ctx.supports_iosurface {
+            return Err("macOS IOSurface export not supported on this GPU".into());
+        }
+        let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
+        let scale = self.config.render_scale.clamp(1, 8);
+        let (target_w, target_h) = if use_snapshot {
+            self.xfb_snapshot_dims
+        } else {
+            (u32::from(src_width) * scale, u32::from(src_height) * scale)
+        };
+        self.iosurface_ring.ensure_dimensions(&self.ctx, target_w, target_h)?;
+        let Some((id, dst_img, old_layout, iosurface, iosurface_id, bytes_per_row)) =
+            self.iosurface_ring.acquire_free_slot()
+        else {
+            return Ok(None);
+        };
+
+        let slot_idx = self.next_slot_ready()?;
+        let cmd = self.slots[slot_idx].cmd;
+        let fence = self.slots[slot_idx].fence;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is idle after fence wait.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
+            self.ctx
+                .device
+                .begin_command_buffer(cmd, &begin)
+                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+        }
+
+        let (out_w, out_h, final_buf) = if use_snapshot {
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                self.xfb_snapshot_buf.handle,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            (target_w, target_h, self.xfb_snapshot_buf.handle)
+        } else {
+            self.record_batch_ops(slot_idx, batch)?;
+            self.record_postprocess_copy(
+                slot_idx, src_left, src_top, src_width, src_height, odd_field,
+            )
+        };
+
+        let (src_access, src_stage) = if old_layout == vk::ImageLayout::UNDEFINED {
+            (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
+        } else {
+            (
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::TRANSFER_WRITE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+            )
+        };
+        self.ctx.transition_raw_image(
+            cmd,
+            dst_img,
+            old_layout,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            src_access,
+            vk::AccessFlags::TRANSFER_WRITE,
+            src_stage,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(0)
+            .buffer_row_length(out_w)
+            .buffer_image_height(out_h)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: out_w.min(target_w),
+                height: out_h.min(target_h),
+                depth: 1,
+            });
+        // SAFETY: Copying RGBA output directly into the IOSurface-backed `VkImage`.
+        unsafe {
+            self.ctx.device.cmd_copy_buffer_to_image(
+                cmd,
+                final_buf,
+                dst_img,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        self.ctx.transition_raw_image(
+            cmd,
+            dst_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::MEMORY_READ,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+        );
+        // SAFETY: Submitting command buffer and waiting so the IOSurface pixels are GPU-ready
+        // before Metal or a streaming encoder samples it.
+        unsafe {
+            self.ctx
+                .device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("end_command_buffer(iosurface) failed: {e}"))?;
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], fence)
+                .map_err(|e| format!("queue_submit(iosurface) failed: {e}"))?;
+            self.ctx
+                .device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| format!("wait_for_fences(iosurface) failed: {e}"))?;
+        }
+
+        Ok(Some(IosurfaceFrame {
+            id,
+            iosurface,
+            iosurface_id,
+            size: (out_w.min(target_w), out_h.min(target_h)),
+            bytes_per_row,
+        }))
+    }
+
     fn destroy(
         mut self,
         returned_batches: Vec<GxFrameBatch>,
@@ -2699,6 +2882,8 @@ impl GpuWorker {
             self.shared_ring.destroy_all(&self.ctx);
             self.dmabuf_ring.destroy_all(&self.ctx);
         }
+        #[cfg(target_os = "macos")]
+        self.iosurface_ring.destroy_all(&self.ctx);
         for (_, pipe) in self.pipelines.drain() {
             // SAFETY: Device is idle and worker owns all cached pipelines.
             unsafe { self.ctx.device.destroy_pipeline(pipe, None) };

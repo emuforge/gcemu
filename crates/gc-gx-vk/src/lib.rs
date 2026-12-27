@@ -31,6 +31,8 @@ use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
 
 use crate::cache::{PipelineKey, TextureCache};
 use crate::shaders::{GpuVertex, TevUniforms, XF_HDR_WORDS};
+#[cfg(target_os = "macos")]
+pub use crate::share::IosurfaceFrame;
 #[cfg(unix)]
 pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
@@ -700,6 +702,39 @@ impl VulkanGxBackend {
         self.odd_field = !self.odd_field;
         self.cmd_tx
             .send(GxCmd::PresentDmabuf {
+                batch,
+                src_left: 0,
+                src_top: 0,
+                src_width: width.clamp(1, EFB_WIDTH),
+                src_height: height.clamp(1, EFB_HEIGHT),
+                odd_field: self.odd_field,
+                released_ids,
+                reply: tx,
+            })
+            .map_err(|_| "gc-gx-vk worker channel closed".to_string())?;
+        let res = rx.recv().map_err(|_| "gc-gx-vk worker terminated".to_string())??;
+        if res.is_some() {
+            self.used_shared_present = true;
+        }
+        Ok(res)
+    }
+
+    /// Renders the latest EFB rectangle into an exported macOS MoltenVK `IOSurface` ring slot
+    /// for zero-copy Metal presentation (`video_metal.rs`) or hardware video encoding.
+    #[cfg(target_os = "macos")]
+    pub fn present_iosurface(
+        &mut self,
+        width: u16,
+        height: u16,
+        released_ids: Vec<u32>,
+    ) -> Result<Option<IosurfaceFrame>, String> {
+        let batch = self
+            .take_active_batch()
+            .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.odd_field = !self.odd_field;
+        self.cmd_tx
+            .send(GxCmd::PresentIosurface {
                 batch,
                 src_left: 0,
                 src_top: 0,

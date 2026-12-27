@@ -651,6 +651,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-game-controller",
+ "objc2-io-surface",
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "objc2-ui-kit 0.3.2",
@@ -707,6 +708,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "forge-libretro"
+version = "0.1.0"
+dependencies = [
+ "forge-app",
+ "forge-disc",
+ "gilrs",
+ "libloading",
+ "log",
+ "png",
 ]
 
 [[package]]
@@ -834,6 +847,7 @@ dependencies = [
 name = "gc-core"
 version = "0.1.0"
 dependencies = [
+ "forge-disc",
  "forge-state",
  "gc-bus",
  "gc-cpu",
@@ -845,6 +859,8 @@ dependencies = [
  "gc-ipl",
  "gc-jit",
  "gc-types",
+ "ruzstd",
+ "sha1",
 ]
 
 [[package]]
@@ -878,6 +894,7 @@ version = "0.1.0"
 dependencies = [
  "bzip2-rs",
  "flate2",
+ "forge-disc",
  "forge-state",
  "gc-types",
  "lzma-rust2",
@@ -941,8 +958,14 @@ dependencies = [
 name = "gcemu-core"
 version = "0.1.0"
 dependencies = [
+ "forge-app",
  "forge-c",
+ "forge-libretro",
+ "gc-core",
+ "gc-gx-vk",
+ "gc-types",
  "gcemu",
+ "serde_json",
 ]
 
 [[package]]
@@ -1817,6 +1840,7 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
+ "objc2-io-surface",
 ]
 
 [[package]]

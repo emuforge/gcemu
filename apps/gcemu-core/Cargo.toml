@@ -17,4 +17,12 @@ workspace = true
 
 [dependencies]
 forge-c.workspace = true
+forge-libretro = { path = "../../../gcemu-forge/crates/forge-libretro" }
 gcemu = { path = "../gcemu", default-features = false }
+
+[dev-dependencies]
+forge-app.workspace = true
+gc-core.workspace = true
+gc-gx-vk.workspace = true
+gc-types.workspace = true
+serde_json = "1"

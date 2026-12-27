@@ -385,10 +385,14 @@ pub struct VkContext {
     pub supports_sharing: bool,
     /// Whether Linux DMA-BUF external memory FD export is enabled.
     pub supports_dmabuf: bool,
+    /// Whether macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` zero-copy export is enabled.
+    pub supports_iosurface: bool,
     #[cfg(unix)]
     ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
     #[cfg(unix)]
     ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
+    #[cfg(target_os = "macos")]
+    ext_metal_objects: Option<ash::ext::metal_objects::Device>,
 
     /// Command pool for the render thread.
     pub cmd_pool: vk::CommandPool,
@@ -492,6 +496,7 @@ impl VkContext {
             })
         };
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
@@ -500,6 +505,18 @@ impl VkContext {
                 dev_exts.push(port_sub.as_ptr());
             }
         }
+        #[cfg(target_os = "macos")]
+        let supports_iosurface = {
+            let metal_obj = ash::ext::metal_objects::NAME;
+            if has_ext(metal_obj) {
+                dev_exts.push(metal_obj.as_ptr());
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let supports_iosurface = false;
 
         #[cfg(unix)]
         let (supports_sharing, supports_dmabuf) = {
@@ -571,6 +588,9 @@ impl VkContext {
         #[cfg(unix)]
         let ext_sem_fd = supports_sharing
             .then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
+        #[cfg(target_os = "macos")]
+        let ext_metal_objects =
+            supports_iosurface.then(|| ash::ext::metal_objects::Device::new(&instance, &device));
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
@@ -647,10 +667,13 @@ impl VkContext {
             driver_uuid,
             supports_sharing,
             supports_dmabuf,
+            supports_iosurface,
             #[cfg(unix)]
             ext_mem_fd,
             #[cfg(unix)]
             ext_sem_fd,
+            #[cfg(target_os = "macos")]
+            ext_metal_objects,
             cmd_pool,
             desc_pool,
             pipeline_cache,
@@ -1020,6 +1043,157 @@ impl VkContext {
             mapped: None,
         };
         Ok((buf, fd))
+    }
+
+    /// Allocates a macOS MoltenVK `VkImage` (`R8G8B8A8_UNORM`) backed by a fresh `IOSurface`
+    /// via `VK_EXT_metal_objects` (`VkImportMetalIOSurfaceInfoEXT` + `VkExportMetalIOSurfaceInfoEXT`).
+    ///
+    /// Returns `(image, memory, iosurface_ref, iosurface_id, bytes_per_row)`.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::type_complexity)]
+    pub fn create_iosurface_image(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<(vk::Image, vk::DeviceMemory, *mut std::ffi::c_void, u32, u32), String> {
+        #[link(name = "IOSurface", kind = "framework")]
+        unsafe extern "C" {
+            fn IOSurfaceGetID(buffer: *mut std::ffi::c_void) -> u32;
+            fn IOSurfaceGetBytesPerRow(buffer: *mut std::ffi::c_void) -> usize;
+        }
+
+        let Some(ext_metal) = &self.ext_metal_objects else {
+            return Err("VK_EXT_metal_objects not enabled".into());
+        };
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut import_iosurface =
+            vk::ImportMetalIOSurfaceInfoEXT::default().io_surface(std::ptr::null_mut());
+        let mut export_flag = vk::ExportMetalObjectCreateInfoEXT::default()
+            .export_object_type(vk::ExportMetalObjectTypeFlagsEXT::METAL_IOSURFACE);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut import_iosurface)
+            .push_next(&mut export_flag);
+        // SAFETY: `device` is valid and `import_iosurface`/`export_flag` stay live for the call.
+        let handle = unsafe { self.device.create_image(&info, None) }
+            .map_err(|e| format!("vkCreateImage(IOSurface) failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_image_memory_requirements(handle) };
+        let mem_type = match self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ) {
+            Ok(mt) => mt,
+            Err(e) => {
+                // SAFETY: Clean up image handle on memory-type lookup failure.
+                unsafe { self.device.destroy_image(handle, None) };
+                return Err(e);
+            }
+        };
+        let alloc =
+            vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mem_type);
+        // SAFETY: `alloc` uses valid requirements from `handle`.
+        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(|e| {
+            // SAFETY: Clean up image handle on allocation failure.
+            unsafe { self.device.destroy_image(handle, None) };
+            format!("vkAllocateMemory(IOSurface) failed: {e}")
+        })?;
+        // SAFETY: `handle` and `memory` match requirements.
+        if let Err(e) = unsafe { self.device.bind_image_memory(handle, memory, 0) } {
+            // SAFETY: Clean up image and memory on bind failure.
+            unsafe {
+                self.device.destroy_image(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("vkBindImageMemory(IOSurface) failed: {e}"));
+        }
+
+        let mut export_iosurface = vk::ExportMetalIOSurfaceInfoEXT::default().image(handle);
+        let mut export_info =
+            vk::ExportMetalObjectsInfoEXT::default().push_next(&mut export_iosurface);
+        // SAFETY: `handle` was created with `METAL_IOSURFACE` export intent and `export_iosurface`
+        // remains pinned on the stack for the duration of `vkExportMetalObjectsEXT`.
+        unsafe {
+            (ext_metal.fp().export_metal_objects_ext)(ext_metal.device(), &raw mut export_info);
+        }
+        let io_surface = export_iosurface.io_surface;
+        if io_surface.is_null() {
+            // SAFETY: Clean up image and memory if MoltenVK returned no IOSurface.
+            unsafe {
+                self.device.destroy_image(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err("vkExportMetalObjectsEXT returned null IOSurfaceRef".into());
+        }
+        // SAFETY: `io_surface` is a live `IOSurfaceRef` owned by `handle`.
+        let iosurface_id = unsafe { IOSurfaceGetID(io_surface) };
+        // SAFETY: `io_surface` is a live `IOSurfaceRef` owned by `handle`.
+        let bytes_per_row = (unsafe { IOSurfaceGetBytesPerRow(io_surface) } as u32).max(w * 4);
+        Ok((handle, memory, io_surface, iosurface_id, bytes_per_row))
+    }
+
+    /// Destroys a raw Vulkan image and its backing device memory (used for `IosurfaceRing` slots).
+    #[cfg(target_os = "macos")]
+    pub fn destroy_raw_image(&self, image: vk::Image, memory: vk::DeviceMemory) {
+        // SAFETY: Device is idle and caller exclusively owns `image` and `memory`.
+        unsafe {
+            self.device.destroy_image(image, None);
+            self.device.free_memory(memory, None);
+        }
+    }
+
+    /// Transitions a raw color `vk::Image` layout with a pipeline barrier.
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_raw_image(
+        &self,
+        cmd: vk::CommandBuffer,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        new_layout: vk::ImageLayout,
+        src_access: vk::AccessFlags,
+        dst_access: vk::AccessFlags,
+        src_stage: vk::PipelineStageFlags,
+        dst_stage: vk::PipelineStageFlags,
+    ) {
+        let barrier = vk::ImageMemoryBarrier::default()
+            .old_layout(old_layout)
+            .new_layout(new_layout)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_access_mask(src_access)
+            .dst_access_mask(dst_access);
+        // SAFETY: `cmd` is recording and `image` is valid.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier],
+            );
+        }
     }
 
     /// Creates a 2D Vulkan image and image view.
