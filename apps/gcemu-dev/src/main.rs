@@ -1,6 +1,9 @@
 //! Headless Nintendo GameCube developer runner and verification CLI (`gcemu-dev`).
-#![forbid(unsafe_code)]
+#![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 
+#[cfg(target_os = "android")]
+mod android_perf;
 mod image;
 
 use std::collections::HashSet;
@@ -470,6 +473,13 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let roundtrip_frame =
         if opts.state_roundtrip && opts.frames > 0 { Some((opts.frames / 2).max(1)) } else { None };
 
+    #[cfg(target_os = "android")]
+    let android_perf = android_perf::AndroidPerfSession::enter_prime(
+        if machine.video.is_pal50() { 20_000_000 } else { 16_666_667 },
+        machine.gx.as_vulkan().and_then(|vk| vk.worker_tid()),
+        opts.json,
+    );
+
     let run_start = Instant::now();
     let mut total_audio_samples = 0usize;
     let mut total_cycles = 0u64;
@@ -489,7 +499,11 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let mut last_sample_rate = machine.dsp.sample_rate();
 
     for frame_idx in 1..=opts.frames {
+        #[cfg(target_os = "android")]
+        let frame_start = Instant::now();
         let res = machine.step_frame(&pads);
+        #[cfg(target_os = "android")]
+        android_perf.report_frame_work(frame_start.elapsed());
         total_audio_samples += res.audio_samples;
         total_cycles += res.cycles;
         if opts.profile {

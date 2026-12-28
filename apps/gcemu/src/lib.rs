@@ -8,6 +8,9 @@
 #![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
+#[cfg(target_os = "android")]
+mod android_perf;
+
 #[cfg(unix)]
 use std::collections::VecDeque;
 #[cfg(unix)]
@@ -1213,6 +1216,22 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     let mut card_quiet_frames = [0u32; 2];
     let mut card_dirty_age = [0u32; 2];
     let mut card_staging: [Option<Vec<u8>>; 2] = [None, None];
+    #[cfg(target_os = "android")]
+    let android_perf = {
+        let (ahb_on, scale) = {
+            let live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
+            (shared.ahb_enabled.load(Ordering::Acquire), live.render_config.render_scale)
+        };
+        let vk_tid = {
+            let machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
+            machine.gx.as_vulkan().and_then(|vk| vk.worker_tid())
+        };
+        android_perf::AndroidPerfSession::enter_prime(
+            frame_duration.as_nanos() as i64,
+            vk_tid,
+            &format!("ahb_zero_copy={ahb_on} scale={scale}x"),
+        )
+    };
 
     loop {
         {
@@ -1236,6 +1255,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
             gate.worker_in_frame = true;
         }
+        #[cfg(target_os = "android")]
+        let frame_work_start = Instant::now();
 
         if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
             cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -1576,6 +1597,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
         if produced_shared || published_cpu {
             shared.waker.wake();
         }
+        #[cfg(target_os = "android")]
+        android_perf.report_frame_work(frame_work_start.elapsed());
 
         // Audio-clock pacing against `SoundFeed`, falling back cleanly to wall-clock
         // (`frame_duration / 4` debt cap) when headless or audio is silent/stalled.

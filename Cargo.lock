@@ -951,6 +951,7 @@ dependencies = [
  "forge-c",
  "gc-core",
  "gc-types",
+ "libc",
  "log",
 ]
 
@@ -976,6 +977,7 @@ dependencies = [
  "gc-core",
  "gc-gx",
  "gc-types",
+ "libc",
 ]
 
 [[package]]
