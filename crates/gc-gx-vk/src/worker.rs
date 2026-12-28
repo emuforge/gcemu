@@ -73,7 +73,7 @@ pub(crate) struct TextureUpload {
 /// One GPU indexed draw call inside a [`GxFrameBatch`] (stored flat in `batch.draws`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct GpuDrawCall {
-    pub(crate) key: PipelineKey,
+    pub(crate) pipe_idx: u16,
     pub(crate) ubo_idx: u32,
     pub(crate) first_index: u32,
     pub(crate) index_count: u32,
@@ -231,9 +231,29 @@ impl MappedUboBuf {
         self.has_last = false;
     }
 
+    /// Returns true if the already-written dynamic UBO slot `slot_idx` matches `uniforms`.
     #[inline]
-    pub(crate) fn last(&self) -> Option<&TevUniforms> {
-        if self.has_last { Some(&self.last) } else { None }
+    pub(crate) fn matches_slot(&self, slot_idx: u32, uniforms: &TevUniforms) -> bool {
+        let idx = slot_idx as usize;
+        if idx >= self.len {
+            return false;
+        }
+        if self.has_last && idx + 1 == self.len {
+            return &*self.last == uniforms;
+        }
+        let byte_off = idx * (UBO_SLOT_STRIDE as usize);
+        let Some(mapped) = self.buf.as_slice() else {
+            return false;
+        };
+        let sz = std::mem::size_of::<TevUniforms>();
+        if byte_off + sz > mapped.len() {
+            return false;
+        }
+        // SAFETY: `TevUniforms` is `#[repr(C)]` plain `u32`/`f32` array data with zero padding.
+        let src_bytes = unsafe {
+            std::slice::from_raw_parts((uniforms as *const TevUniforms).cast::<u8>(), sz)
+        };
+        mapped[byte_off..byte_off + sz] == *src_bytes
     }
 
     /// Writes `uniforms` into the next `UBO_SLOT_STRIDE`-aligned slot unless it
@@ -275,6 +295,7 @@ pub(crate) struct GxFrameBatch {
     pub(crate) indices: MappedBuf<u32>,
     pub(crate) xf_pool: MappedBuf<[u32; 4]>,
     pub(crate) ubo_buf: MappedUboBuf,
+    pub(crate) pipeline_keys: Vec<PipelineKey>,
     pub(crate) draws: Vec<GpuDrawCall>,
     pub(crate) ops: Vec<GxBatchOp>,
     pub(crate) texture_uploads: Vec<TextureUpload>,
@@ -315,6 +336,7 @@ impl GxFrameBatch {
             indices: MappedBuf::new(idx_buf, MAX_SLOT_INDICES),
             xf_pool: MappedBuf::new(xf_buf, MAX_SLOT_XF_POOL_WORDS),
             ubo_buf: MappedUboBuf::new(ubo_buf, MAX_SLOT_DRAWS),
+            pipeline_keys: Vec::with_capacity(64),
             draws: Vec::with_capacity(512),
             ops: Vec::with_capacity(512),
             texture_uploads: Vec::with_capacity(64),
@@ -327,6 +349,7 @@ impl GxFrameBatch {
         self.indices.clear();
         self.xf_pool.clear();
         self.ubo_buf.clear();
+        self.pipeline_keys.clear();
         self.draws.clear();
         self.ops.clear();
         self.texture_uploads.clear();
@@ -335,6 +358,22 @@ impl GxFrameBatch {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.ops.is_empty() && self.texture_uploads.is_empty()
+    }
+
+    /// Interns `key` into this batch's deduplicated pipeline-key table and returns its index.
+    #[inline]
+    pub(crate) fn intern_pipeline_key(&mut self, key: PipelineKey) -> u16 {
+        if let Some(last) = self.pipeline_keys.last()
+            && *last == key
+        {
+            return (self.pipeline_keys.len() - 1) as u16;
+        }
+        if let Some(pos) = self.pipeline_keys.iter().rposition(|k| *k == key) {
+            return pos as u16;
+        }
+        let idx = self.pipeline_keys.len() as u16;
+        self.pipeline_keys.push(key);
+        idx
     }
 
     /// Pads the tail of `vertices` up to the next 16-vertex boundary with a copy of
@@ -1928,31 +1967,25 @@ impl GpuWorker {
         let draw_limit = batch.draws.len().min(MAX_SLOT_DRAWS);
         let mut draw_pipes = std::mem::take(&mut self.draw_pipes_scratch);
         draw_pipes.clear();
-        draw_pipes.reserve(draw_limit);
-        let mut last_pipe_key: Option<(PipelineKey, vk::Pipeline)> = None;
-        for d in batch.draws.iter().take(draw_limit) {
-            let pipe = if let Some((pk, pp)) = last_pipe_key
-                && pk == d.key
-            {
-                pp
-            } else {
-                let p = match self.get_or_create_pipeline(d.key) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.draw_pipes_scratch = draw_pipes;
-                        return Err(e);
-                    }
-                };
-                last_pipe_key = Some((d.key, p));
-                p
+        draw_pipes.reserve(batch.pipeline_keys.len());
+        for &pk in &batch.pipeline_keys {
+            let p = match self.get_or_create_pipeline(pk) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.draw_pipes_scratch = draw_pipes;
+                    return Err(e);
+                }
             };
-            draw_pipes.push(pipe);
+            draw_pipes.push(p);
         }
 
         let cmd = self.slots[slot_idx].cmd;
         let mut in_render_pass = false;
         let mut bound_pipe = vk::Pipeline::null();
         let mut idx_bound = false;
+        let mut bound_vp: Option<[u32; 6]> = None;
+        let mut bound_sc: Option<vk::Rect2D> = None;
+        let mut bound_ds: Option<(vk::DescriptorSet, u32)> = None;
         let mut efb_copy_slot = 0usize;
 
         let begin_rp =
@@ -1978,10 +2011,11 @@ impl GpuWorker {
                         continue;
                     }
                     let d = &batch.draws[d_idx];
-                    if d.key.target_has_alpha && d.key.alpha_write {
+                    let pk = &batch.pipeline_keys[usize::from(d.pipe_idx)];
+                    if pk.target_has_alpha && pk.alpha_write {
                         self.efb_alpha_opaque = false;
                     }
-                    let pipe = draw_pipes[d_idx];
+                    let pipe = draw_pipes[usize::from(d.pipe_idx)];
                     // Allocate descriptor set lazily so any preceding EfbCopyToTex image exists!
                     let ds_gfx = match self.get_or_alloc_gfx_desc_set(batch, &d.bound_textures) {
                         Ok(ds) => ds,
@@ -2002,6 +2036,9 @@ impl GpuWorker {
                         in_render_pass = true;
                         bound_pipe = vk::Pipeline::null();
                         idx_bound = false;
+                        bound_vp = None;
+                        bound_sc = None;
+                        bound_ds = None;
                     }
 
                     let vp = vk::Viewport {
@@ -2012,6 +2049,14 @@ impl GpuWorker {
                         min_depth: d.depth_range[0],
                         max_depth: d.depth_range[1],
                     };
+                    let vp_key = [
+                        vp.x.to_bits(),
+                        vp.y.to_bits(),
+                        vp.width.to_bits(),
+                        vp.height.to_bits(),
+                        vp.min_depth.to_bits(),
+                        vp.max_depth.to_bits(),
+                    ];
                     let sc_x = ((d.scissor[0] as f32 * scale) as i32)
                         .clamp(0, self.efb_color.width as i32);
                     let sc_y = ((d.scissor[1] as f32 * scale) as i32)
@@ -2025,6 +2070,7 @@ impl GpuWorker {
                         extent: vk::Extent2D { width: sc_w.max(1), height: sc_h.max(1) },
                     };
                     let dyn_off = d.ubo_idx * (UBO_SLOT_STRIDE as u32);
+                    let ds_key = (ds_gfx, dyn_off);
                     // SAFETY: Recording valid pipeline, dynamic state, index buffer, descriptor set, and indexed draw.
                     unsafe {
                         if !idx_bound {
@@ -2044,16 +2090,25 @@ impl GpuWorker {
                             );
                             bound_pipe = pipe;
                         }
-                        self.ctx.device.cmd_set_viewport(cmd, 0, &[vp]);
-                        self.ctx.device.cmd_set_scissor(cmd, 0, &[sc]);
-                        self.ctx.device.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.ctx.pipe_layout_gfx,
-                            0,
-                            &[ds_gfx],
-                            &[dyn_off],
-                        );
+                        if bound_vp != Some(vp_key) {
+                            self.ctx.device.cmd_set_viewport(cmd, 0, &[vp]);
+                            bound_vp = Some(vp_key);
+                        }
+                        if bound_sc != Some(sc) {
+                            self.ctx.device.cmd_set_scissor(cmd, 0, &[sc]);
+                            bound_sc = Some(sc);
+                        }
+                        if bound_ds != Some(ds_key) {
+                            self.ctx.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.ctx.pipe_layout_gfx,
+                                0,
+                                &[ds_gfx],
+                                &[dyn_off],
+                            );
+                            bound_ds = Some(ds_key);
+                        }
                         self.ctx.device.cmd_draw_indexed(
                             cmd,
                             d.index_count,
@@ -2065,6 +2120,60 @@ impl GpuWorker {
                     }
                 }
                 GxBatchOp::Clear(cl) => {
+                    // TBDR `LOAD_OP_CLEAR` fast path: when starting a render pass after an
+                    // `EfbCopyToTex` (or frame start) with a full color+depth clear, use
+                    // `render_pass_clear` so Apple Silicon and Mali GPUs skip loading old
+                    // EFB tiles from RAM before clearing.
+                    if !in_render_pass && cl.clear_color && cl.clear_depth {
+                        let fb_w = self.efb_color.width;
+                        let fb_h = self.efb_color.height;
+                        let x = ((f32::from(cl.left) * scale) as i32).clamp(0, fb_w as i32);
+                        let y = ((f32::from(cl.top) * scale) as i32).clamp(0, fb_h as i32);
+                        let w = ((f32::from(cl.width) * scale) as u32).min(fb_w - x as u32);
+                        let h = ((f32::from(cl.height) * scale) as u32).min(fb_h - y as u32);
+                        if w > 0 && h > 0 {
+                            let clear_values = [
+                                vk::ClearValue {
+                                    color: vk::ClearColorValue { float32: cl.color_rgba },
+                                },
+                                vk::ClearValue {
+                                    depth_stencil: vk::ClearDepthStencilValue {
+                                        depth: cl.depth,
+                                        stencil: 0,
+                                    },
+                                },
+                            ];
+                            let rp_begin = vk::RenderPassBeginInfo::default()
+                                .render_pass(self.ctx.render_pass_clear)
+                                .framebuffer(self.efb_fb)
+                                .render_area(vk::Rect2D {
+                                    offset: vk::Offset2D { x, y },
+                                    extent: vk::Extent2D { width: w, height: h },
+                                })
+                                .clear_values(&clear_values);
+                            // SAFETY: `render_pass_clear` is render-pass compatible with `render_pass`.
+                            unsafe {
+                                self.ctx.device.cmd_begin_render_pass(
+                                    cmd,
+                                    &rp_begin,
+                                    vk::SubpassContents::INLINE,
+                                );
+                            }
+                            if x == 0 && y == 0 && w == fb_w && h == fb_h {
+                                in_render_pass = true;
+                                bound_pipe = vk::Pipeline::null();
+                                idx_bound = false;
+                                bound_vp = None;
+                                bound_sc = None;
+                                bound_ds = None;
+                            } else {
+                                // SAFETY: Close sub-rect clear render pass so subsequent draws use full EFB render_area.
+                                unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
+                            }
+                        }
+                        self.update_efb_alpha_on_clear(&cl);
+                        continue;
+                    }
                     if !in_render_pass {
                         begin_rp(
                             &self.ctx,
@@ -2076,6 +2185,9 @@ impl GpuWorker {
                         in_render_pass = true;
                         bound_pipe = vk::Pipeline::null();
                         idx_bound = false;
+                        bound_vp = None;
+                        bound_sc = None;
+                        bound_ds = None;
                     }
                     record_clear_attachment(
                         &self.ctx,
@@ -2093,6 +2205,10 @@ impl GpuWorker {
                         unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
                         in_render_pass = false;
                         bound_pipe = vk::Pipeline::null();
+                        idx_bound = false;
+                        bound_vp = None;
+                        bound_sc = None;
+                        bound_ds = None;
                     }
                     if let Err(e) =
                         self.record_efb_copy_to_tex(slot_idx, slab_id, efb_copy_slot, &efb_cmd)
@@ -4622,13 +4738,8 @@ fn create_frame_slot(
 /// - `bg` (additional common 3D/HUD/particle/RGBA6 permutations warmed
 ///   asynchronously on `"gc-gx-vk-pipe"` during boot with zero startup stall).
 fn split_common_ubershader_keys() -> (Vec<PipelineKey>, Vec<PipelineKey>) {
+    let default_uber = PipelineKey::from_bp(&gc_gx::BpState::default(), true);
     let base = PipelineKey {
-        num_tev_stages: 16,
-        has_indirect: true,
-        has_tev_compare: true,
-        alpha_test_enabled: true,
-        fog_enabled: true,
-        ztex_depth_write: true,
         depth_test: true,
         depth_write: true,
         depth_func: 3, // LEqual
@@ -4643,10 +4754,8 @@ fn split_common_ubershader_keys() -> (Vec<PipelineKey>, Vec<PipelineKey>) {
         target_has_alpha: false,
         dst_alpha_enable: false,
         cull_mode: 0,
-        is_uber: true,
+        ..default_uber
     };
-
-    let default_uber = PipelineKey::from_bp(&gc_gx::BpState::default(), true);
     let core = vec![
         default_uber,
         PipelineKey { cull_mode: 2, ..base }, // Opaque 3D, Back cull, LEqual

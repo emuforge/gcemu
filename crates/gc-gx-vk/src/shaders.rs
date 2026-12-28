@@ -457,8 +457,26 @@ fn emit_flipper_light_modulate(b: &mut SpvBuilder, mat_f: u32, accum_f: u32) -> 
 /// matches coalesce into a single `vkCmdDrawIndexed` even when XF matrices,
 /// lights, material colors, or texgens change between every object.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_uber_vertex_spirv() -> Vec<u32> {
+    build_vertex_spirv_inner(None)
+}
+
+/// Emits a specialized Dolphin-style Flipper GPU-XF Vertex SPIR-V 1.3 shader
+/// outputting only the active color channels (`0..=2` `vec4`) and active
+/// texcoords (`0..=8` `vec3`), and skipping unused line/point corner, normal,
+/// lighting, and texgen code.
+#[must_use]
+pub fn build_specialized_vertex_spirv(key: &PipelineKey) -> Vec<u32> {
+    build_vertex_spirv_inner(Some(key))
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_vertex_spirv_inner(spec: Option<&PipelineKey>) -> Vec<u32> {
+    let emit_colors: usize = spec.map_or(2, |pk| usize::from(pk.num_color_chans).min(2));
+    let emit_uvs: usize = spec.map_or(8, |pk| usize::from(pk.num_tex_gens).min(8));
+    let uv_is_vec3 = spec.is_some();
+    let emit_corner = spec.is_none_or(|pk| pk.prim_has_corner);
+
     let mut b = SpvBuilder::new();
     let f32_ty = b.ty_f32();
     let u32_ty = b.ty_u32();
@@ -513,15 +531,26 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     b.member_decorate(per_vtx_ty, 0, enums::DEC_BUILT_IN, &[enums::BUILTIN_POSITION]);
     let per_vtx_var = b.global_var(enums::SC_OUTPUT, per_vtx_ty);
 
-    let out_c0 = b.global_var(enums::SC_OUTPUT, vec4_ty);
-    b.decorate(out_c0, enums::DEC_LOCATION, &[0]);
-    let out_c1 = b.global_var(enums::SC_OUTPUT, vec4_ty);
-    b.decorate(out_c1, enums::DEC_LOCATION, &[1]);
-    let mut out_uvs = [0u32; 8];
-    for (i, slot) in out_uvs.iter_mut().enumerate() {
+    let out_c0 = if emit_colors >= 1 {
         let v = b.global_var(enums::SC_OUTPUT, vec4_ty);
+        b.decorate(v, enums::DEC_LOCATION, &[0]);
+        Some(v)
+    } else {
+        None
+    };
+    let out_c1 = if emit_colors >= 2 {
+        let v = b.global_var(enums::SC_OUTPUT, vec4_ty);
+        b.decorate(v, enums::DEC_LOCATION, &[1]);
+        Some(v)
+    } else {
+        None
+    };
+    let uv_out_ty = if uv_is_vec3 { vec3_ty } else { vec4_ty };
+    let mut out_uvs = Vec::with_capacity(emit_uvs);
+    for i in 0..emit_uvs {
+        let v = b.global_var(enums::SC_OUTPUT, uv_out_ty);
         b.decorate(v, enums::DEC_LOCATION, &[(2 + i) as u32]);
-        *slot = v;
+        out_uvs.push(v);
     }
 
     // Constants
@@ -739,54 +768,56 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     let cw = b.extract(f32_ty, clip_base, 3);
 
     // Optional Line/Point screen-aligned quad offset encoded in mtx_b[26:24]
-    let corner_code = bitfield_u32(&mut b, mtx_b, 24, 7);
-    let has_corner = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[corner_code, c0_u]);
-    let cx_var = b.local_var(f32_ty);
-    let cy_var = b.local_var(f32_ty);
-    b.store(cx_var, cx);
-    b.store(cy_var, cy);
+    if emit_corner {
+        let corner_code = bitfield_u32(&mut b, mtx_b, 24, 7);
+        let has_corner = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[corner_code, c0_u]);
+        let cx_var = b.local_var(f32_ty);
+        let cy_var = b.local_var(f32_ty);
+        b.store(cx_var, cx);
+        b.store(cy_var, cy);
 
-    let l_crn = b.id();
-    let l_crn_end = b.id();
-    b.branch_if(has_corner, l_crn, l_crn_end, l_crn_end);
-    b.label(l_crn);
-    {
-        let hdr_lp = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c17_u]);
-        let lp = load_pool_vec4(&mut b, xf_pool, hdr_lp);
-        let line_dy = b.extract(f32_ty, lp, 0);
-        let pt_rx = b.extract(f32_ty, lp, 1);
-        let pt_ry = b.extract(f32_ty, lp, 2);
-        let neg_rx = b.emit_res(op::F_NEGATE, f32_ty, &[pt_rx]);
-        let neg_ry = b.emit_res(op::F_NEGATE, f32_ty, &[pt_ry]);
+        let l_crn = b.id();
+        let l_crn_end = b.id();
+        b.branch_if(has_corner, l_crn, l_crn_end, l_crn_end);
+        b.label(l_crn);
+        {
+            let hdr_lp = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c17_u]);
+            let lp = load_pool_vec4(&mut b, xf_pool, hdr_lp);
+            let line_dy = b.extract(f32_ty, lp, 0);
+            let pt_rx = b.extract(f32_ty, lp, 1);
+            let pt_ry = b.extract(f32_ty, lp, 2);
+            let neg_rx = b.emit_res(op::F_NEGATE, f32_ty, &[pt_rx]);
+            let neg_ry = b.emit_res(op::F_NEGATE, f32_ty, &[pt_ry]);
 
-        let is_c1 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c1_u]);
-        let is_c2 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c2_u]);
-        let is_c3 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c3_u]);
-        let is_c4 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c4_u]);
-        let is_c5 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c5_u]);
+            let is_c1 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c1_u]);
+            let is_c2 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c2_u]);
+            let is_c3 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c3_u]);
+            let is_c4 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c4_u]);
+            let is_c5 = b.emit_res(op::I_EQUAL, bool_ty, &[corner_code, c5_u]);
 
-        let dx_2 = b.emit_res(op::SELECT, f32_ty, &[is_c2, neg_rx, f0]);
-        let dx_3 = b.emit_res(op::SELECT, f32_ty, &[is_c3, pt_rx, dx_2]);
-        let dx_4 = b.emit_res(op::SELECT, f32_ty, &[is_c4, pt_rx, dx_3]);
-        let dx_f = b.emit_res(op::SELECT, f32_ty, &[is_c5, neg_rx, dx_4]);
+            let dx_2 = b.emit_res(op::SELECT, f32_ty, &[is_c2, neg_rx, f0]);
+            let dx_3 = b.emit_res(op::SELECT, f32_ty, &[is_c3, pt_rx, dx_2]);
+            let dx_4 = b.emit_res(op::SELECT, f32_ty, &[is_c4, pt_rx, dx_3]);
+            let dx_f = b.emit_res(op::SELECT, f32_ty, &[is_c5, neg_rx, dx_4]);
 
-        let dy_1 = b.emit_res(op::SELECT, f32_ty, &[is_c1, line_dy, f0]);
-        let dy_2 = b.emit_res(op::SELECT, f32_ty, &[is_c2, neg_ry, dy_1]);
-        let dy_3 = b.emit_res(op::SELECT, f32_ty, &[is_c3, neg_ry, dy_2]);
-        let dy_4 = b.emit_res(op::SELECT, f32_ty, &[is_c4, pt_ry, dy_3]);
-        let dy_f = b.emit_res(op::SELECT, f32_ty, &[is_c5, pt_ry, dy_4]);
+            let dy_1 = b.emit_res(op::SELECT, f32_ty, &[is_c1, line_dy, f0]);
+            let dy_2 = b.emit_res(op::SELECT, f32_ty, &[is_c2, neg_ry, dy_1]);
+            let dy_3 = b.emit_res(op::SELECT, f32_ty, &[is_c3, neg_ry, dy_2]);
+            let dy_4 = b.emit_res(op::SELECT, f32_ty, &[is_c4, pt_ry, dy_3]);
+            let dy_f = b.emit_res(op::SELECT, f32_ty, &[is_c5, pt_ry, dy_4]);
 
-        let dcx = b.emit_res(op::F_MUL, f32_ty, &[dx_f, cw]);
-        let dcy = b.emit_res(op::F_MUL, f32_ty, &[dy_f, cw]);
-        let ncx = b.emit_res(op::F_ADD, f32_ty, &[cx, dcx]);
-        let ncy = b.emit_res(op::F_ADD, f32_ty, &[cy, dcy]);
-        b.store(cx_var, ncx);
-        b.store(cy_var, ncy);
-        b.emit(op::BRANCH, &[l_crn_end]);
+            let dcx = b.emit_res(op::F_MUL, f32_ty, &[dx_f, cw]);
+            let dcy = b.emit_res(op::F_MUL, f32_ty, &[dy_f, cw]);
+            let ncx = b.emit_res(op::F_ADD, f32_ty, &[cx, dcx]);
+            let ncy = b.emit_res(op::F_ADD, f32_ty, &[cy, dcy]);
+            b.store(cx_var, ncx);
+            b.store(cy_var, ncy);
+            b.emit(op::BRANCH, &[l_crn_end]);
+        }
+        b.label(l_crn_end);
+        cx = b.load(f32_ty, cx_var);
+        cy = b.load(f32_ty, cy_var);
     }
-    b.label(l_crn_end);
-    cx = b.load(f32_ty, cx_var);
-    cy = b.load(f32_ty, cy_var);
 
     // Flipper clip space -> Vulkan NDC: y_vk = cy * y_flip, z_vk = cz + cw
     let vk_y = b.emit_res(op::F_MUL, f32_ty, &[cy, y_flip]);
@@ -798,61 +829,63 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     // -------------------------------------------------------------------------
     // Stage 2: Normal / NTB Transform (uniformly skipped when unused)
     // -------------------------------------------------------------------------
-    let need_any_nrm_u = b.emit_res(op::BITWISE_OR, u32_ty, &[need_norm0_u, need_ntb_u]);
-    let need_any_nrm = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[need_any_nrm_u, c0_u]);
-    let l_nrm = b.id();
-    let l_nrm_end = b.id();
-    b.branch_if(need_any_nrm, l_nrm, l_nrm_end, l_nrm_end);
-    b.label(l_nrm);
-    {
-        let n_idx_raw = bitfield_u32(&mut b, mtx_a, 0, 31);
-        let n_row_rel = b.glsl(u32_ty, enums::GLSL_UMIN, &[n_idx_raw, c29_u]);
-        let n_row0 = b.emit_res(op::I_ADD, u32_ty, &[norm_off, n_row_rel]);
-        let n_row1 = b.emit_res(op::I_ADD, u32_ty, &[n_row0, c1_u]);
-        let n_row2 = b.emit_res(op::I_ADD, u32_ty, &[n_row0, c2_u]);
-        let nm0_4 = load_pool_vec4(&mut b, xf_pool, n_row0);
-        let nm1_4 = load_pool_vec4(&mut b, xf_pool, n_row1);
-        let nm2_4 = load_pool_vec4(&mut b, xf_pool, n_row2);
-        let nm0 = b.shuffle(vec3_ty, nm0_4, nm0_4, &[0, 1, 2]);
-        let nm1 = b.shuffle(vec3_ty, nm1_4, nm1_4, &[0, 1, 2]);
-        let nm2 = b.shuffle(vec3_ty, nm2_4, nm2_4, &[0, 1, 2]);
-
-        let mul_n = |b: &mut SpvBuilder, v: u32| -> u32 {
-            let x = b.emit_res(op::DOT, f32_ty, &[nm0, v]);
-            let y = b.emit_res(op::DOT, f32_ty, &[nm1, v]);
-            let z = b.emit_res(op::DOT, f32_ty, &[nm2, v]);
-            b.construct(vec3_ty, &[x, y, z])
-        };
-
-        let do_n0 = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[need_norm0_u, c0_u]);
-        let l_n0 = b.id();
-        let l_n0_end = b.id();
-        b.branch_if(do_n0, l_n0, l_n0_end, l_n0_end);
-        b.label(l_n0);
+    if emit_colors > 0 || emit_uvs > 0 {
+        let need_any_nrm_u = b.emit_res(op::BITWISE_OR, u32_ty, &[need_norm0_u, need_ntb_u]);
+        let need_any_nrm = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[need_any_nrm_u, c0_u]);
+        let l_nrm = b.id();
+        let l_nrm_end = b.id();
+        b.branch_if(need_any_nrm, l_nrm, l_nrm_end, l_nrm_end);
+        b.label(l_nrm);
         {
-            let tn0 = mul_n(&mut b, raw_n0);
-            let nn0 = emit_normalize3(&mut b, tn0, v3_zero);
-            b.store(norm0_var, nn0);
-            b.emit(op::BRANCH, &[l_n0_end]);
-        }
-        b.label(l_n0_end);
+            let n_idx_raw = bitfield_u32(&mut b, mtx_a, 0, 31);
+            let n_row_rel = b.glsl(u32_ty, enums::GLSL_UMIN, &[n_idx_raw, c29_u]);
+            let n_row0 = b.emit_res(op::I_ADD, u32_ty, &[norm_off, n_row_rel]);
+            let n_row1 = b.emit_res(op::I_ADD, u32_ty, &[n_row0, c1_u]);
+            let n_row2 = b.emit_res(op::I_ADD, u32_ty, &[n_row0, c2_u]);
+            let nm0_4 = load_pool_vec4(&mut b, xf_pool, n_row0);
+            let nm1_4 = load_pool_vec4(&mut b, xf_pool, n_row1);
+            let nm2_4 = load_pool_vec4(&mut b, xf_pool, n_row2);
+            let nm0 = b.shuffle(vec3_ty, nm0_4, nm0_4, &[0, 1, 2]);
+            let nm1 = b.shuffle(vec3_ty, nm1_4, nm1_4, &[0, 1, 2]);
+            let nm2 = b.shuffle(vec3_ty, nm2_4, nm2_4, &[0, 1, 2]);
 
-        let do_ntb = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[need_ntb_u, c0_u]);
-        let l_ntb = b.id();
-        let l_ntb_end = b.id();
-        b.branch_if(do_ntb, l_ntb, l_ntb_end, l_ntb_end);
-        b.label(l_ntb);
-        {
-            let tn1 = mul_n(&mut b, raw_n1);
-            let tn2 = mul_n(&mut b, raw_n2);
-            b.store(norm1_var, tn1);
-            b.store(norm2_var, tn2);
-            b.emit(op::BRANCH, &[l_ntb_end]);
+            let mul_n = |b: &mut SpvBuilder, v: u32| -> u32 {
+                let x = b.emit_res(op::DOT, f32_ty, &[nm0, v]);
+                let y = b.emit_res(op::DOT, f32_ty, &[nm1, v]);
+                let z = b.emit_res(op::DOT, f32_ty, &[nm2, v]);
+                b.construct(vec3_ty, &[x, y, z])
+            };
+
+            let do_n0 = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[need_norm0_u, c0_u]);
+            let l_n0 = b.id();
+            let l_n0_end = b.id();
+            b.branch_if(do_n0, l_n0, l_n0_end, l_n0_end);
+            b.label(l_n0);
+            {
+                let tn0 = mul_n(&mut b, raw_n0);
+                let nn0 = emit_normalize3(&mut b, tn0, v3_zero);
+                b.store(norm0_var, nn0);
+                b.emit(op::BRANCH, &[l_n0_end]);
+            }
+            b.label(l_n0_end);
+
+            let do_ntb = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[need_ntb_u, c0_u]);
+            let l_ntb = b.id();
+            let l_ntb_end = b.id();
+            b.branch_if(do_ntb, l_ntb, l_ntb_end, l_ntb_end);
+            b.label(l_ntb);
+            {
+                let tn1 = mul_n(&mut b, raw_n1);
+                let tn2 = mul_n(&mut b, raw_n2);
+                b.store(norm1_var, tn1);
+                b.store(norm2_var, tn2);
+                b.emit(op::BRANCH, &[l_ntb_end]);
+            }
+            b.label(l_ntb_end);
+            b.emit(op::BRANCH, &[l_nrm_end]);
         }
-        b.label(l_ntb_end);
-        b.emit(op::BRANCH, &[l_nrm_end]);
+        b.label(l_nrm_end);
     }
-    b.label(l_nrm_end);
 
     let norm0 = b.load(vec3_ty, norm0_var);
     let norm1 = b.load(vec3_ty, norm1_var);
@@ -861,475 +894,496 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     // -------------------------------------------------------------------------
     // Stage 3: 2-Channel Color & Alpha Lighting
     // -------------------------------------------------------------------------
-    let unpack_rgba = |b: &mut SpvBuilder, packed: u32| -> u32 {
-        let r_u = bitfield_u32(b, packed, 0, 0xFF);
-        let g_u = bitfield_u32(b, packed, 8, 0xFF);
-        let b_u = bitfield_u32(b, packed, 16, 0xFF);
-        let a_u = bitfield_u32(b, packed, 24, 0xFF);
-        let rf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[r_u]);
-        let gf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[g_u]);
-        let bf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[b_u]);
-        let af = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[a_u]);
-        b.construct(vec4_ty, &[rf, gf, bf, af])
-    };
-    let vtx_colors = [unpack_rgba(&mut b, raw_c0_u), unpack_rgba(&mut b, raw_c1_u)];
+    if emit_colors > 0 {
+        let unpack_rgba = |b: &mut SpvBuilder, packed: u32| -> u32 {
+            let r_u = bitfield_u32(b, packed, 0, 0xFF);
+            let g_u = bitfield_u32(b, packed, 8, 0xFF);
+            let b_u = bitfield_u32(b, packed, 16, 0xFF);
+            let a_u = bitfield_u32(b, packed, 24, 0xFF);
+            let rf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[r_u]);
+            let gf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[g_u]);
+            let bf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[b_u]);
+            let af = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[a_u]);
+            b.construct(vec4_ty, &[rf, gf, bf, af])
+        };
+        let vtx_colors = [unpack_rgba(&mut b, raw_c0_u), unpack_rgba(&mut b, raw_c1_u)];
 
-    let hdr_chans = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c8_u]);
-    let chan_ctrl = load_pool_uvec4(&mut b, xf_pool, hdr_chans);
+        let hdr_chans = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c8_u]);
+        let chan_ctrl = load_pool_uvec4(&mut b, xf_pool, hdr_chans);
 
-    for ch in 0..2usize {
-        let ch_u = b.const_u32(ch as u32);
-        let amb_off_c = b.const_u32((4 + ch) as u32);
-        let mat_off_c = b.const_u32((6 + ch) as u32);
-        let ch_active = b.emit_res(op::U_LESS_THAN, bool_ty, &[ch_u, num_chans]);
-        let l_ch = b.id();
-        let l_ch_end = b.id();
-        b.branch_if(ch_active, l_ch, l_ch_end, l_ch_end);
-        b.label(l_ch);
-        {
-            let col_reg = b.extract(u32_ty, chan_ctrl, ch as u32);
-            let alp_reg = b.extract(u32_ty, chan_ctrl, (ch + 2) as u32);
-
-            let amb_word = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, amb_off_c]);
-            let mat_word = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, mat_off_c]);
-            let amb_reg = load_pool_vec4(&mut b, xf_pool, amb_word);
-            let mat_reg = load_pool_vec4(&mut b, xf_pool, mat_word);
-            let vtx_c = vtx_colors[ch];
-
-            // Color RGB
-            let c_mat_u = bitfield_u32(&mut b, col_reg, 0, 1);
-            let c_mat_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_mat_u, c0_u]);
-            let mat_rgba = select_vec(&mut b, 4, c_mat_vtx, vtx_c, mat_reg);
-            let mat_rgb = b.shuffle(vec3_ty, mat_rgba, mat_rgba, &[0, 1, 2]);
-            b.store(rgb_acc_var, mat_rgb);
-
-            let c_lit_u = bitfield_u32(&mut b, col_reg, 1, 1);
-            let c_lit = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_lit_u, c0_u]);
-            let l_clit = b.id();
-            let l_clit_end = b.id();
-            b.branch_if(c_lit, l_clit, l_clit_end, l_clit_end);
-            b.label(l_clit);
+        for ch in 0..emit_colors {
+            let ch_u = b.const_u32(ch as u32);
+            let amb_off_c = b.const_u32((4 + ch) as u32);
+            let mat_off_c = b.const_u32((6 + ch) as u32);
+            let ch_active = b.emit_res(op::U_LESS_THAN, bool_ty, &[ch_u, num_chans]);
+            let l_ch = b.id();
+            let l_ch_end = b.id();
+            b.branch_if(ch_active, l_ch, l_ch_end, l_ch_end);
+            b.label(l_ch);
             {
-                let c_amb_u = bitfield_u32(&mut b, col_reg, 6, 1);
-                let c_amb_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_amb_u, c0_u]);
-                let amb_rgba = select_vec(&mut b, 4, c_amb_vtx, vtx_c, amb_reg);
-                let amb_rgb = b.shuffle(vec3_ty, amb_rgba, amb_rgba, &[0, 1, 2]);
-                b.store(rgb_acc_var, amb_rgb);
+                let col_reg = b.extract(u32_ty, chan_ctrl, ch as u32);
+                let alp_reg = b.extract(u32_ty, chan_ctrl, (ch + 2) as u32);
 
-                let lm_lo = bitfield_u32(&mut b, col_reg, 2, 0x0F);
-                let lm_hi_raw = bitfield_u32(&mut b, col_reg, 11, 0x0F);
-                let lm_hi = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[lm_hi_raw, c4_u]);
-                let light_mask = b.emit_res(op::BITWISE_OR, u32_ty, &[lm_lo, lm_hi]);
-                let diff_fn = bitfield_u32(&mut b, col_reg, 7, 3);
-                let attn_fn = bitfield_u32(&mut b, col_reg, 9, 3);
+                let amb_word = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, amb_off_c]);
+                let mat_word = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, mat_off_c]);
+                let amb_reg = load_pool_vec4(&mut b, xf_pool, amb_word);
+                let mat_reg = load_pool_vec4(&mut b, xf_pool, mat_word);
+                let vtx_c = vtx_colors[ch];
 
-                let has_lights = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[light_mask, c0_u]);
-                let l_hl = b.id();
-                let l_hl_end = b.id();
-                b.branch_if(has_lights, l_hl, l_hl_end, l_hl_end);
-                b.label(l_hl);
+                // Color RGB
+                let c_mat_u = bitfield_u32(&mut b, col_reg, 0, 1);
+                let c_mat_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_mat_u, c0_u]);
+                let mat_rgba = select_vec(&mut b, 4, c_mat_vtx, vtx_c, mat_reg);
+                let mat_rgb = b.shuffle(vec3_ty, mat_rgba, mat_rgba, &[0, 1, 2]);
+                b.store(rgb_acc_var, mat_rgb);
+
+                let c_lit_u = bitfield_u32(&mut b, col_reg, 1, 1);
+                let c_lit = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_lit_u, c0_u]);
+                let l_clit = b.id();
+                let l_clit_end = b.id();
+                b.branch_if(c_lit, l_clit, l_clit_end, l_clit_end);
+                b.label(l_clit);
                 {
-                    b.store(li_var, c0_u);
-                    let l_hdr = b.id();
-                    let l_cond = b.id();
-                    let l_body = b.id();
-                    let l_cont = b.id();
-                    let l_merge = b.id();
-                    b.emit(op::BRANCH, &[l_hdr]);
-                    b.label(l_hdr);
-                    b.emit(op::LOOP_MERGE, &[l_merge, l_cont, 0]);
-                    b.emit(op::BRANCH, &[l_cond]);
-                    b.label(l_cond);
-                    let li = b.load(u32_ty, li_var);
-                    let lt = b.emit_res(op::U_LESS_THAN, bool_ty, &[li, c8_u]);
-                    b.emit(op::BRANCH_CONDITIONAL, &[lt, l_body, l_merge]);
-                    b.label(l_body);
+                    let c_amb_u = bitfield_u32(&mut b, col_reg, 6, 1);
+                    let c_amb_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_amb_u, c0_u]);
+                    let amb_rgba = select_vec(&mut b, 4, c_amb_vtx, vtx_c, amb_reg);
+                    let amb_rgb = b.shuffle(vec3_ty, amb_rgba, amb_rgba, &[0, 1, 2]);
+                    b.store(rgb_acc_var, amb_rgb);
+
+                    let lm_lo = bitfield_u32(&mut b, col_reg, 2, 0x0F);
+                    let lm_hi_raw = bitfield_u32(&mut b, col_reg, 11, 0x0F);
+                    let lm_hi = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[lm_hi_raw, c4_u]);
+                    let light_mask = b.emit_res(op::BITWISE_OR, u32_ty, &[lm_lo, lm_hi]);
+                    let diff_fn = bitfield_u32(&mut b, col_reg, 7, 3);
+                    let attn_fn = bitfield_u32(&mut b, col_reg, 9, 3);
+
+                    let has_lights = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[light_mask, c0_u]);
+                    let l_hl = b.id();
+                    let l_hl_end = b.id();
+                    b.branch_if(has_lights, l_hl, l_hl_end, l_hl_end);
+                    b.label(l_hl);
                     {
-                        let bit = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[c1_u, li]);
-                        let masked = b.emit_res(op::BITWISE_AND, u32_ty, &[light_mask, bit]);
-                        let on = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[masked, c0_u]);
-                        let l_on = b.id();
-                        let l_on_end = b.id();
-                        b.branch_if(on, l_on, l_on_end, l_on_end);
-                        b.label(l_on);
+                        b.store(li_var, c0_u);
+                        let l_hdr = b.id();
+                        let l_cond = b.id();
+                        let l_body = b.id();
+                        let l_cont = b.id();
+                        let l_merge = b.id();
+                        b.emit(op::BRANCH, &[l_hdr]);
+                        b.label(l_hdr);
+                        b.emit(op::LOOP_MERGE, &[l_merge, l_cont, 0]);
+                        b.emit(op::BRANCH, &[l_cond]);
+                        b.label(l_cond);
+                        let li = b.load(u32_ty, li_var);
+                        let lt = b.emit_res(op::U_LESS_THAN, bool_ty, &[li, c8_u]);
+                        b.emit(op::BRANCH_CONDITIONAL, &[lt, l_body, l_merge]);
+                        b.label(l_body);
                         {
-                            let (l_col, scale) = emit_xf_light_eval(
-                                &mut b, xf_pool, lights_off, mv_pos, norm0, li, diff_fn, attn_fn,
-                                v3_zero,
-                            );
-                            let l_rgb = b.shuffle(vec3_ty, l_col, l_col, &[0, 1, 2]);
-                            let contrib =
-                                b.emit_res(op::VECTOR_TIMES_SCALAR, vec3_ty, &[l_rgb, scale]);
-                            let cur = b.load(vec3_ty, rgb_acc_var);
-                            let sum = b.emit_res(op::F_ADD, vec3_ty, &[cur, contrib]);
-                            b.store(rgb_acc_var, sum);
-                            b.emit(op::BRANCH, &[l_on_end]);
+                            let bit = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[c1_u, li]);
+                            let masked = b.emit_res(op::BITWISE_AND, u32_ty, &[light_mask, bit]);
+                            let on = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[masked, c0_u]);
+                            let l_on = b.id();
+                            let l_on_end = b.id();
+                            b.branch_if(on, l_on, l_on_end, l_on_end);
+                            b.label(l_on);
+                            {
+                                let (l_col, scale) = emit_xf_light_eval(
+                                    &mut b, xf_pool, lights_off, mv_pos, norm0, li, diff_fn,
+                                    attn_fn, v3_zero,
+                                );
+                                let l_rgb = b.shuffle(vec3_ty, l_col, l_col, &[0, 1, 2]);
+                                let contrib =
+                                    b.emit_res(op::VECTOR_TIMES_SCALAR, vec3_ty, &[l_rgb, scale]);
+                                let cur = b.load(vec3_ty, rgb_acc_var);
+                                let sum = b.emit_res(op::F_ADD, vec3_ty, &[cur, contrib]);
+                                b.store(rgb_acc_var, sum);
+                                b.emit(op::BRANCH, &[l_on_end]);
+                            }
+                            b.label(l_on_end);
+                            b.emit(op::BRANCH, &[l_cont]);
                         }
-                        b.label(l_on_end);
-                        b.emit(op::BRANCH, &[l_cont]);
+                        b.label(l_cont);
+                        let li_next = b.emit_res(op::I_ADD, u32_ty, &[li, c1_u]);
+                        b.store(li_var, li_next);
+                        b.emit(op::BRANCH, &[l_hdr]);
+                        b.label(l_merge);
+                        b.emit(op::BRANCH, &[l_hl_end]);
                     }
-                    b.label(l_cont);
-                    let li_next = b.emit_res(op::I_ADD, u32_ty, &[li, c1_u]);
-                    b.store(li_var, li_next);
-                    b.emit(op::BRANCH, &[l_hdr]);
-                    b.label(l_merge);
-                    b.emit(op::BRANCH, &[l_hl_end]);
+                    b.label(l_hl_end);
+
+                    let acc = b.load(vec3_ty, rgb_acc_var);
+                    let mr = b.extract(f32_ty, mat_rgb, 0);
+                    let mg = b.extract(f32_ty, mat_rgb, 1);
+                    let mb = b.extract(f32_ty, mat_rgb, 2);
+                    let ar = b.extract(f32_ty, acc, 0);
+                    let ag = b.extract(f32_ty, acc, 1);
+                    let ab = b.extract(f32_ty, acc, 2);
+                    let or = emit_flipper_light_modulate(&mut b, mr, ar);
+                    let og = emit_flipper_light_modulate(&mut b, mg, ag);
+                    let ob = emit_flipper_light_modulate(&mut b, mb, ab);
+                    let mod_rgb = b.construct(vec3_ty, &[or, og, ob]);
+                    b.store(rgb_acc_var, mod_rgb);
+                    b.emit(op::BRANCH, &[l_clit_end]);
                 }
-                b.label(l_hl_end);
+                b.label(l_clit_end);
 
-                let acc = b.load(vec3_ty, rgb_acc_var);
-                let mr = b.extract(f32_ty, mat_rgb, 0);
-                let mg = b.extract(f32_ty, mat_rgb, 1);
-                let mb = b.extract(f32_ty, mat_rgb, 2);
-                let ar = b.extract(f32_ty, acc, 0);
-                let ag = b.extract(f32_ty, acc, 1);
-                let ab = b.extract(f32_ty, acc, 2);
-                let or = emit_flipper_light_modulate(&mut b, mr, ar);
-                let og = emit_flipper_light_modulate(&mut b, mg, ag);
-                let ob = emit_flipper_light_modulate(&mut b, mb, ab);
-                let mod_rgb = b.construct(vec3_ty, &[or, og, ob]);
-                b.store(rgb_acc_var, mod_rgb);
-                b.emit(op::BRANCH, &[l_clit_end]);
-            }
-            b.label(l_clit_end);
+                // Alpha channel
+                let a_mat_u = bitfield_u32(&mut b, alp_reg, 0, 1);
+                let a_mat_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_mat_u, c0_u]);
+                let vtx_a = b.extract(f32_ty, vtx_c, 3);
+                let reg_mat_a = b.extract(f32_ty, mat_reg, 3);
+                let reg_amb_a = b.extract(f32_ty, amb_reg, 3);
+                let mat_a = b.emit_res(op::SELECT, f32_ty, &[a_mat_vtx, vtx_a, reg_mat_a]);
+                b.store(alp_acc_var, mat_a);
 
-            // Alpha channel
-            let a_mat_u = bitfield_u32(&mut b, alp_reg, 0, 1);
-            let a_mat_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_mat_u, c0_u]);
-            let vtx_a = b.extract(f32_ty, vtx_c, 3);
-            let reg_mat_a = b.extract(f32_ty, mat_reg, 3);
-            let reg_amb_a = b.extract(f32_ty, amb_reg, 3);
-            let mat_a = b.emit_res(op::SELECT, f32_ty, &[a_mat_vtx, vtx_a, reg_mat_a]);
-            b.store(alp_acc_var, mat_a);
-
-            let a_lit_u = bitfield_u32(&mut b, alp_reg, 1, 1);
-            let a_lit = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_lit_u, c0_u]);
-            let l_alit = b.id();
-            let l_alit_end = b.id();
-            b.branch_if(a_lit, l_alit, l_alit_end, l_alit_end);
-            b.label(l_alit);
-            {
-                let a_amb_u = bitfield_u32(&mut b, alp_reg, 6, 1);
-                let a_amb_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_amb_u, c0_u]);
-                let amb_a = b.emit_res(op::SELECT, f32_ty, &[a_amb_vtx, vtx_a, reg_amb_a]);
-                b.store(alp_acc_var, amb_a);
-
-                let lm_lo = bitfield_u32(&mut b, alp_reg, 2, 0x0F);
-                let lm_hi_raw = bitfield_u32(&mut b, alp_reg, 11, 0x0F);
-                let lm_hi = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[lm_hi_raw, c4_u]);
-                let light_mask = b.emit_res(op::BITWISE_OR, u32_ty, &[lm_lo, lm_hi]);
-                let diff_fn = bitfield_u32(&mut b, alp_reg, 7, 3);
-                let attn_fn = bitfield_u32(&mut b, alp_reg, 9, 3);
-
-                let has_lights = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[light_mask, c0_u]);
-                let l_hl = b.id();
-                let l_hl_end = b.id();
-                b.branch_if(has_lights, l_hl, l_hl_end, l_hl_end);
-                b.label(l_hl);
+                let a_lit_u = bitfield_u32(&mut b, alp_reg, 1, 1);
+                let a_lit = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_lit_u, c0_u]);
+                let l_alit = b.id();
+                let l_alit_end = b.id();
+                b.branch_if(a_lit, l_alit, l_alit_end, l_alit_end);
+                b.label(l_alit);
                 {
-                    b.store(li_var, c0_u);
-                    let l_hdr = b.id();
-                    let l_cond = b.id();
-                    let l_body = b.id();
-                    let l_cont = b.id();
-                    let l_merge = b.id();
-                    b.emit(op::BRANCH, &[l_hdr]);
-                    b.label(l_hdr);
-                    b.emit(op::LOOP_MERGE, &[l_merge, l_cont, 0]);
-                    b.emit(op::BRANCH, &[l_cond]);
-                    b.label(l_cond);
-                    let li = b.load(u32_ty, li_var);
-                    let lt = b.emit_res(op::U_LESS_THAN, bool_ty, &[li, c8_u]);
-                    b.emit(op::BRANCH_CONDITIONAL, &[lt, l_body, l_merge]);
-                    b.label(l_body);
+                    let a_amb_u = bitfield_u32(&mut b, alp_reg, 6, 1);
+                    let a_amb_vtx = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_amb_u, c0_u]);
+                    let amb_a = b.emit_res(op::SELECT, f32_ty, &[a_amb_vtx, vtx_a, reg_amb_a]);
+                    b.store(alp_acc_var, amb_a);
+
+                    let lm_lo = bitfield_u32(&mut b, alp_reg, 2, 0x0F);
+                    let lm_hi_raw = bitfield_u32(&mut b, alp_reg, 11, 0x0F);
+                    let lm_hi = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[lm_hi_raw, c4_u]);
+                    let light_mask = b.emit_res(op::BITWISE_OR, u32_ty, &[lm_lo, lm_hi]);
+                    let diff_fn = bitfield_u32(&mut b, alp_reg, 7, 3);
+                    let attn_fn = bitfield_u32(&mut b, alp_reg, 9, 3);
+
+                    let has_lights = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[light_mask, c0_u]);
+                    let l_hl = b.id();
+                    let l_hl_end = b.id();
+                    b.branch_if(has_lights, l_hl, l_hl_end, l_hl_end);
+                    b.label(l_hl);
                     {
-                        let bit = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[c1_u, li]);
-                        let masked = b.emit_res(op::BITWISE_AND, u32_ty, &[light_mask, bit]);
-                        let on = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[masked, c0_u]);
-                        let l_on = b.id();
-                        let l_on_end = b.id();
-                        b.branch_if(on, l_on, l_on_end, l_on_end);
-                        b.label(l_on);
+                        b.store(li_var, c0_u);
+                        let l_hdr = b.id();
+                        let l_cond = b.id();
+                        let l_body = b.id();
+                        let l_cont = b.id();
+                        let l_merge = b.id();
+                        b.emit(op::BRANCH, &[l_hdr]);
+                        b.label(l_hdr);
+                        b.emit(op::LOOP_MERGE, &[l_merge, l_cont, 0]);
+                        b.emit(op::BRANCH, &[l_cond]);
+                        b.label(l_cond);
+                        let li = b.load(u32_ty, li_var);
+                        let lt = b.emit_res(op::U_LESS_THAN, bool_ty, &[li, c8_u]);
+                        b.emit(op::BRANCH_CONDITIONAL, &[lt, l_body, l_merge]);
+                        b.label(l_body);
                         {
-                            let (l_col, scale) = emit_xf_light_eval(
-                                &mut b, xf_pool, lights_off, mv_pos, norm0, li, diff_fn, attn_fn,
-                                v3_zero,
-                            );
-                            let la = b.extract(f32_ty, l_col, 3);
-                            let contrib = b.emit_res(op::F_MUL, f32_ty, &[la, scale]);
-                            let cur = b.load(f32_ty, alp_acc_var);
-                            let sum = b.emit_res(op::F_ADD, f32_ty, &[cur, contrib]);
-                            b.store(alp_acc_var, sum);
-                            b.emit(op::BRANCH, &[l_on_end]);
+                            let bit = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[c1_u, li]);
+                            let masked = b.emit_res(op::BITWISE_AND, u32_ty, &[light_mask, bit]);
+                            let on = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[masked, c0_u]);
+                            let l_on = b.id();
+                            let l_on_end = b.id();
+                            b.branch_if(on, l_on, l_on_end, l_on_end);
+                            b.label(l_on);
+                            {
+                                let (l_col, scale) = emit_xf_light_eval(
+                                    &mut b, xf_pool, lights_off, mv_pos, norm0, li, diff_fn,
+                                    attn_fn, v3_zero,
+                                );
+                                let la = b.extract(f32_ty, l_col, 3);
+                                let contrib = b.emit_res(op::F_MUL, f32_ty, &[la, scale]);
+                                let cur = b.load(f32_ty, alp_acc_var);
+                                let sum = b.emit_res(op::F_ADD, f32_ty, &[cur, contrib]);
+                                b.store(alp_acc_var, sum);
+                                b.emit(op::BRANCH, &[l_on_end]);
+                            }
+                            b.label(l_on_end);
+                            b.emit(op::BRANCH, &[l_cont]);
                         }
-                        b.label(l_on_end);
-                        b.emit(op::BRANCH, &[l_cont]);
+                        b.label(l_cont);
+                        let li_next = b.emit_res(op::I_ADD, u32_ty, &[li, c1_u]);
+                        b.store(li_var, li_next);
+                        b.emit(op::BRANCH, &[l_hdr]);
+                        b.label(l_merge);
+                        b.emit(op::BRANCH, &[l_hl_end]);
                     }
-                    b.label(l_cont);
-                    let li_next = b.emit_res(op::I_ADD, u32_ty, &[li, c1_u]);
-                    b.store(li_var, li_next);
-                    b.emit(op::BRANCH, &[l_hdr]);
-                    b.label(l_merge);
-                    b.emit(op::BRANCH, &[l_hl_end]);
+                    b.label(l_hl_end);
+
+                    let acc_a = b.load(f32_ty, alp_acc_var);
+                    let mod_a = emit_flipper_light_modulate(&mut b, mat_a, acc_a);
+                    b.store(alp_acc_var, mod_a);
+                    b.emit(op::BRANCH, &[l_alit_end]);
                 }
-                b.label(l_hl_end);
+                b.label(l_alit_end);
 
-                let acc_a = b.load(f32_ty, alp_acc_var);
-                let mod_a = emit_flipper_light_modulate(&mut b, mat_a, acc_a);
-                b.store(alp_acc_var, mod_a);
-                b.emit(op::BRANCH, &[l_alit_end]);
+                let final_rgb = b.load(vec3_ty, rgb_acc_var);
+                let final_a = b.load(f32_ty, alp_acc_var);
+                let fr = b.extract(f32_ty, final_rgb, 0);
+                let fg = b.extract(f32_ty, final_rgb, 1);
+                let fb = b.extract(f32_ty, final_rgb, 2);
+                let col255 = b.construct(vec4_ty, &[fr, fg, fb, final_a]);
+                let col01 = b.emit_res(op::VECTOR_TIMES_SCALAR, vec4_ty, &[col255, f_inv255]);
+                b.store(out_c_vars[ch], col01);
+                b.emit(op::BRANCH, &[l_ch_end]);
             }
-            b.label(l_alit_end);
-
-            let final_rgb = b.load(vec3_ty, rgb_acc_var);
-            let final_a = b.load(f32_ty, alp_acc_var);
-            let fr = b.extract(f32_ty, final_rgb, 0);
-            let fg = b.extract(f32_ty, final_rgb, 1);
-            let fb = b.extract(f32_ty, final_rgb, 2);
-            let col255 = b.construct(vec4_ty, &[fr, fg, fb, final_a]);
-            let col01 = b.emit_res(op::VECTOR_TIMES_SCALAR, vec4_ty, &[col255, f_inv255]);
-            b.store(out_c_vars[ch], col01);
-            b.emit(op::BRANCH, &[l_ch_end]);
+            b.label(l_ch_end);
         }
-        b.label(l_ch_end);
     }
 
     let final_c0 = b.load(vec4_ty, out_c_vars[0]);
     let final_c1 = b.load(vec4_ty, out_c_vars[1]);
-    b.store(out_c0, final_c0);
-    b.store(out_c1, final_c1);
+    if let Some(oc0) = out_c0 {
+        b.store(oc0, final_c0);
+    }
+    if let Some(oc1) = out_c1 {
+        b.store(oc1, final_c1);
+    }
 
     // -------------------------------------------------------------------------
-    // Stage 4: 8-Stage Texture Coordinate Generation
+    // Stage 4: Active Texture Coordinate Generation (0..=8)
     // -------------------------------------------------------------------------
-    for &out_uv in &out_uvs {
-        b.store(out_uv, v4_zero);
-    }
-
-    let w_ti0 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c9_u]);
-    let w_ti1 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c10_u]);
-    let tinfo = [load_pool_uvec4(&mut b, xf_pool, w_ti0), load_pool_uvec4(&mut b, xf_pool, w_ti1)];
-
-    let w_pi0 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c11_u]);
-    let w_pi1 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c12_u]);
-    let pinfo = [load_pool_uvec4(&mut b, xf_pool, w_pi0), load_pool_uvec4(&mut b, xf_pool, w_pi1)];
-
-    let mut tscales = [0u32; 4];
-    for (si, slot) in tscales.iter_mut().enumerate() {
-        let cs = b.const_u32((13 + si) as u32);
-        let w_sc = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, cs]);
-        *slot = load_pool_vec4(&mut b, xf_pool, w_sc);
-    }
-
-    // Extract 8 raw UV inputs (vec3(s, t, 1.0)) once
-    let mut raw_tcs = [0u32; 8];
-    for i in 0..8usize {
-        let pair = uv_pairs[i >> 1];
-        let base_c = ((i & 1) * 2) as u32;
-        let su = b.extract(f32_ty, pair, base_c);
-        let tv = b.extract(f32_ty, pair, base_c + 1);
-        raw_tcs[i] = b.construct(vec3_ty, &[su, tv, f1]);
-    }
-
-    for i in 0..8usize {
-        let iu = b.const_u32(i as u32);
-        let ii = b.const_i32(i as i32);
-        let tg_active = b.emit_res(op::U_LESS_THAN, bool_ty, &[iu, num_tex_gens]);
-        let l_tg = b.id();
-        let l_tg_end = b.id();
-        b.branch_if(tg_active, l_tg, l_tg_end, l_tg_end);
-        b.label(l_tg);
-        {
-            let info = b.extract(u32_ty, tinfo[i >> 2], (i & 3) as u32);
-            let post = b.extract(u32_ty, pinfo[i >> 2], (i & 3) as u32);
-            let proj_u = bitfield_u32(&mut b, info, 1, 1);
-            let proj_stq = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[proj_u, c0_u]);
-            let abc1_u = bitfield_u32(&mut b, info, 2, 1);
-            let input_abc1 = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[abc1_u, c0_u]);
-            let tg_type = bitfield_u32(&mut b, info, 4, 7);
-            let src_row = bitfield_u32(&mut b, info, 7, 0x1F);
-            let emboss_src = bitfield_u32(&mut b, info, 12, 7);
-            let emboss_light = bitfield_u32(&mut b, info, 15, 7);
-
-            b.store(tc_tmp_var, v3_def_tc);
-
-            let is_reg = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c0_u]);
-            let l_reg = b.id();
-            let l_nonreg = b.id();
-            let l_tg_done = b.id();
-            b.branch_if(is_reg, l_reg, l_nonreg, l_tg_done);
-
-            // Regular matrix transform (texgen_type == 0)
-            b.label(l_reg);
-            {
-                let mut in_v = v3_def_tc;
-                let eq0 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c0_u]);
-                in_v = select_vec(&mut b, 3, eq0, raw_pos, in_v);
-                let eq1 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c1_u]);
-                in_v = select_vec(&mut b, 3, eq1, raw_n0, in_v);
-                let eq3 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c3_u]);
-                in_v = select_vec(&mut b, 3, eq3, raw_n1, in_v);
-                let eq4 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c4_u]);
-                in_v = select_vec(&mut b, 3, eq4, raw_n2, in_v);
-                for (t_idx, &rtc) in raw_tcs.iter().enumerate() {
-                    let row_c = b.const_u32((5 + t_idx) as u32);
-                    let eq_t = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, row_c]);
-                    in_v = select_vec(&mut b, 3, eq_t, rtc, in_v);
-                }
-
-                // NaN -> 1.0 replacement matching xf.rs
-                let ix0 = b.extract(f32_ty, in_v, 0);
-                let iy0 = b.extract(f32_ty, in_v, 1);
-                let iz0 = b.extract(f32_ty, in_v, 2);
-                let nx_nan = b.emit_res(op::IS_NAN, bool_ty, &[ix0]);
-                let ny_nan = b.emit_res(op::IS_NAN, bool_ty, &[iy0]);
-                let nz_nan = b.emit_res(op::IS_NAN, bool_ty, &[iz0]);
-                let ix = b.emit_res(op::SELECT, f32_ty, &[nx_nan, f1, ix0]);
-                let iy = b.emit_res(op::SELECT, f32_ty, &[ny_nan, f1, iy0]);
-                let iz_abc = b.emit_res(op::SELECT, f32_ty, &[nz_nan, f1, iz0]);
-                let iz = b.emit_res(op::SELECT, f32_ty, &[input_abc1, iz_abc, f1]);
-                let in4 = b.construct(vec4_ty, &[ix, iy, iz, f1]);
-
-                let tm_idx = if i < 4 {
-                    bitfield_u32(&mut b, mtx_a, (6 + i * 6) as u32, 0x3F)
-                } else {
-                    bitfield_u32(&mut b, mtx_b, ((i - 4) * 6) as u32, 0x3F)
-                };
-                let tm_row_rel = b.glsl(u32_ty, enums::GLSL_UMIN, &[tm_idx, c61_u]);
-                let tm_row0 = b.emit_res(op::I_ADD, u32_ty, &[pos_off, tm_row_rel]);
-                let tm_row1 = b.emit_res(op::I_ADD, u32_ty, &[tm_row0, c1_u]);
-                let tm_row2 = b.emit_res(op::I_ADD, u32_ty, &[tm_row0, c2_u]);
-                let tm0 = load_pool_vec4(&mut b, xf_pool, tm_row0);
-                let tm1 = load_pool_vec4(&mut b, xf_pool, tm_row1);
-                let tm2 = load_pool_vec4(&mut b, xf_pool, tm_row2);
-
-                let ox0 = b.emit_res(op::DOT, f32_ty, &[tm0, in4]);
-                let oy0 = b.emit_res(op::DOT, f32_ty, &[tm1, in4]);
-                let oz_dot = b.emit_res(op::DOT, f32_ty, &[tm2, in4]);
-                let oz0 = b.emit_res(op::SELECT, f32_ty, &[proj_stq, oz_dot, f1]);
-                let base_out = b.construct(vec3_ty, &[ox0, oy0, oz0]);
-                b.store(tc_tmp_var, base_out);
-
-                // Dual-texgen post-matrix (skipped uniformly when bit (8+i) of xf_flags is set)
-                let skip_post_u = bitfield_u32(&mut b, xf_flags, (8 + i) as u32, 1);
-                let do_post = b.emit_res(op::I_EQUAL, bool_ty, &[skip_post_u, c0_u]);
-                let l_post = b.id();
-                let l_post_end = b.id();
-                b.branch_if(do_post, l_post, l_post_end, l_post_end);
-                b.label(l_post);
-                {
-                    let p_idx_raw = bitfield_u32(&mut b, post, 0, 0x3F);
-                    let p_row_rel = b.glsl(u32_ty, enums::GLSL_UMIN, &[p_idx_raw, c61_u]);
-                    let p_row0 = b.emit_res(op::I_ADD, u32_ty, &[post_off, p_row_rel]);
-                    let p_row1 = b.emit_res(op::I_ADD, u32_ty, &[p_row0, c1_u]);
-                    let p_row2 = b.emit_res(op::I_ADD, u32_ty, &[p_row0, c2_u]);
-                    let dm0 = load_pool_vec4(&mut b, xf_pool, p_row0);
-                    let dm1 = load_pool_vec4(&mut b, xf_pool, p_row1);
-                    let dm2 = load_pool_vec4(&mut b, xf_pool, p_row2);
-
-                    let p_norm_u = bitfield_u32(&mut b, post, 8, 1);
-                    let p_norm = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[p_norm_u, c0_u]);
-                    let cur = b.load(vec3_ty, tc_tmp_var);
-                    let cur_n = emit_normalize3(&mut b, cur, v3_zero);
-                    let tv = select_vec(&mut b, 3, p_norm, cur_n, cur);
-                    let tvx = b.extract(f32_ty, tv, 0);
-                    let tvy = b.extract(f32_ty, tv, 1);
-                    let tvz = b.extract(f32_ty, tv, 2);
-                    let tv4 = b.construct(vec4_ty, &[tvx, tvy, tvz, f1]);
-                    let px_o = b.emit_res(op::DOT, f32_ty, &[dm0, tv4]);
-                    let py_o = b.emit_res(op::DOT, f32_ty, &[dm1, tv4]);
-                    let pz_o = b.emit_res(op::DOT, f32_ty, &[dm2, tv4]);
-                    let pout = b.construct(vec3_ty, &[px_o, py_o, pz_o]);
-                    b.store(tc_tmp_var, pout);
-                    b.emit(op::BRANCH, &[l_post_end]);
-                }
-                b.label(l_post_end);
-
-                let t_cur = b.load(vec3_ty, tc_tmp_var);
-                let tx = b.extract(f32_ty, t_cur, 0);
-                let ty = b.extract(f32_ty, t_cur, 1);
-                let tz = b.extract(f32_ty, t_cur, 2);
-                let z_eq0 = b.emit_res(op::F_ORD_EQUAL, bool_ty, &[tz, f0]);
-                let tx_h = b.emit_res(op::F_MUL, f32_ty, &[tx, f0_5]);
-                let ty_h = b.emit_res(op::F_MUL, f32_ty, &[ty, f0_5]);
-                let tx_cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[tx_h, f_neg1, f1]);
-                let ty_cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[ty_h, f_neg1, f1]);
-                let fx = b.emit_res(op::SELECT, f32_ty, &[z_eq0, tx_cl, tx]);
-                let fy = b.emit_res(op::SELECT, f32_ty, &[z_eq0, ty_cl, ty]);
-                let f_out = b.construct(vec3_ty, &[fx, fy, tz]);
-                b.store(tc_tmp_var, f_out);
-                b.emit(op::BRANCH, &[l_tg_done]);
-            }
-
-            // Emboss / Color0 / Color1 texgen (texgen_type != 0)
-            b.label(l_nonreg);
-            {
-                let is_emb = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c1_u]);
-                let is_col0 = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c2_u]);
-                let is_col1 = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c3_u]);
-
-                let c0_r = b.extract(f32_ty, final_c0, 0);
-                let c0_g = b.extract(f32_ty, final_c0, 1);
-                let c0_tc = b.construct(vec3_ty, &[c0_r, c0_g, f1]);
-                let c1_r = b.extract(f32_ty, final_c1, 0);
-                let c1_g = b.extract(f32_ty, final_c1, 1);
-                let c1_tc = b.construct(vec3_ty, &[c1_r, c1_g, f1]);
-                let col_sel0 = select_vec(&mut b, 3, is_col0, c0_tc, v3_def_tc);
-                let col_sel = select_vec(&mut b, 3, is_col1, c1_tc, col_sel0);
-                b.store(tc_tmp_var, col_sel);
-
-                let l_emb = b.id();
-                let l_emb_end = b.id();
-                b.branch_if(is_emb, l_emb, l_emb_end, l_emb_end);
-                b.label(l_emb);
-                {
-                    let l_mul = b.emit_res(op::I_MUL, u32_ty, &[emboss_light, c5_u]);
-                    let l_base = b.emit_res(op::I_ADD, u32_ty, &[lights_off, l_mul]);
-                    let l_pos_w = b.emit_res(op::I_ADD, u32_ty, &[l_base, c3_u]);
-                    let lpos4 = load_pool_vec4(&mut b, xf_pool, l_pos_w);
-                    let lpos = b.shuffle(vec3_ty, lpos4, lpos4, &[0, 1, 2]);
-                    let ldiff = b.emit_res(op::F_SUB, vec3_ty, &[lpos, mv_pos]);
-                    let ldir = emit_normalize3(&mut b, ldiff, v3_zero);
-                    let d1 = b.emit_res(op::DOT, f32_ty, &[ldir, norm1]);
-                    let d2 = b.emit_res(op::DOT, f32_ty, &[ldir, norm2]);
-                    let p_base_tc = b.access_chain(ptr_fn_vec3, tc_arr_var, &[emboss_src]);
-                    let base_tc = b.load(vec3_ty, p_base_tc);
-                    let bs = b.extract(f32_ty, base_tc, 0);
-                    let bt = b.extract(f32_ty, base_tc, 1);
-                    let bq = b.extract(f32_ty, base_tc, 2);
-                    let ns = b.emit_res(op::F_ADD, f32_ty, &[bs, d1]);
-                    let nt = b.emit_res(op::F_ADD, f32_ty, &[bt, d2]);
-                    let emb_out = b.construct(vec3_ty, &[ns, nt, bq]);
-                    b.store(tc_tmp_var, emb_out);
-                    b.emit(op::BRANCH, &[l_emb_end]);
-                }
-                b.label(l_emb_end);
-                b.emit(op::BRANCH, &[l_tg_done]);
-            }
-
-            b.label(l_tg_done);
-            let res_tc = b.load(vec3_ty, tc_tmp_var);
-            let p_slot = b.access_chain(ptr_fn_vec3, tc_arr_var, &[ii]);
-            b.store(p_slot, res_tc);
-
-            // Apply BP SU_SSIZE / SU_TSIZE scaling and write output varying
-            let sc_pair = tscales[i >> 1];
-            let lane = ((i & 1) * 2) as u32;
-            let s_scale = b.extract(f32_ty, sc_pair, lane);
-            let t_scale = b.extract(f32_ty, sc_pair, lane + 1);
-            let rs = b.extract(f32_ty, res_tc, 0);
-            let rt = b.extract(f32_ty, res_tc, 1);
-            let rq = b.extract(f32_ty, res_tc, 2);
-            let ss = b.emit_res(op::F_MUL, f32_ty, &[rs, s_scale]);
-            let tt = b.emit_res(op::F_MUL, f32_ty, &[rt, t_scale]);
-            let out_v = b.construct(vec4_ty, &[ss, tt, rq, f0]);
-            b.store(out_uvs[i], out_v);
-            b.emit(op::BRANCH, &[l_tg_end]);
+    if emit_uvs > 0 {
+        let uv_zero_val = if uv_is_vec3 { v3_zero } else { v4_zero };
+        for &out_uv in &out_uvs {
+            b.store(out_uv, uv_zero_val);
         }
-        b.label(l_tg_end);
+
+        let w_ti0 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c9_u]);
+        let w_ti1 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c10_u]);
+        let tinfo =
+            [load_pool_uvec4(&mut b, xf_pool, w_ti0), load_pool_uvec4(&mut b, xf_pool, w_ti1)];
+
+        let w_pi0 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c11_u]);
+        let w_pi1 = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c12_u]);
+        let pinfo =
+            [load_pool_uvec4(&mut b, xf_pool, w_pi0), load_pool_uvec4(&mut b, xf_pool, w_pi1)];
+
+        let mut tscales = [0u32; 4];
+        for (si, slot) in tscales.iter_mut().enumerate() {
+            let cs = b.const_u32((13 + si) as u32);
+            let w_sc = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, cs]);
+            *slot = load_pool_vec4(&mut b, xf_pool, w_sc);
+        }
+
+        // Extract 8 raw UV inputs (vec3(s, t, 1.0)) once
+        let mut raw_tcs = [0u32; 8];
+        for i in 0..8usize {
+            let pair = uv_pairs[i >> 1];
+            let base_c = ((i & 1) * 2) as u32;
+            let su = b.extract(f32_ty, pair, base_c);
+            let tv = b.extract(f32_ty, pair, base_c + 1);
+            raw_tcs[i] = b.construct(vec3_ty, &[su, tv, f1]);
+        }
+
+        for i in 0..emit_uvs {
+            let iu = b.const_u32(i as u32);
+            let ii = b.const_i32(i as i32);
+            let tg_active = b.emit_res(op::U_LESS_THAN, bool_ty, &[iu, num_tex_gens]);
+            let l_tg = b.id();
+            let l_tg_end = b.id();
+            b.branch_if(tg_active, l_tg, l_tg_end, l_tg_end);
+            b.label(l_tg);
+            {
+                let info = b.extract(u32_ty, tinfo[i >> 2], (i & 3) as u32);
+                let post = b.extract(u32_ty, pinfo[i >> 2], (i & 3) as u32);
+                let proj_u = bitfield_u32(&mut b, info, 1, 1);
+                let proj_stq = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[proj_u, c0_u]);
+                let abc1_u = bitfield_u32(&mut b, info, 2, 1);
+                let input_abc1 = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[abc1_u, c0_u]);
+                let tg_type = bitfield_u32(&mut b, info, 4, 7);
+                let src_row = bitfield_u32(&mut b, info, 7, 0x1F);
+                let emboss_src = bitfield_u32(&mut b, info, 12, 7);
+                let emboss_light = bitfield_u32(&mut b, info, 15, 7);
+
+                b.store(tc_tmp_var, v3_def_tc);
+
+                let is_reg = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c0_u]);
+                let l_reg = b.id();
+                let l_nonreg = b.id();
+                let l_tg_done = b.id();
+                b.branch_if(is_reg, l_reg, l_nonreg, l_tg_done);
+
+                // Regular matrix transform (texgen_type == 0)
+                b.label(l_reg);
+                {
+                    let mut in_v = v3_def_tc;
+                    let eq0 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c0_u]);
+                    in_v = select_vec(&mut b, 3, eq0, raw_pos, in_v);
+                    let eq1 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c1_u]);
+                    in_v = select_vec(&mut b, 3, eq1, raw_n0, in_v);
+                    let eq3 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c3_u]);
+                    in_v = select_vec(&mut b, 3, eq3, raw_n1, in_v);
+                    let eq4 = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, c4_u]);
+                    in_v = select_vec(&mut b, 3, eq4, raw_n2, in_v);
+                    for (t_idx, &rtc) in raw_tcs.iter().enumerate() {
+                        let row_c = b.const_u32((5 + t_idx) as u32);
+                        let eq_t = b.emit_res(op::I_EQUAL, bool_ty, &[src_row, row_c]);
+                        in_v = select_vec(&mut b, 3, eq_t, rtc, in_v);
+                    }
+
+                    // NaN -> 1.0 replacement matching xf.rs
+                    let ix0 = b.extract(f32_ty, in_v, 0);
+                    let iy0 = b.extract(f32_ty, in_v, 1);
+                    let iz0 = b.extract(f32_ty, in_v, 2);
+                    let nx_nan = b.emit_res(op::IS_NAN, bool_ty, &[ix0]);
+                    let ny_nan = b.emit_res(op::IS_NAN, bool_ty, &[iy0]);
+                    let nz_nan = b.emit_res(op::IS_NAN, bool_ty, &[iz0]);
+                    let ix = b.emit_res(op::SELECT, f32_ty, &[nx_nan, f1, ix0]);
+                    let iy = b.emit_res(op::SELECT, f32_ty, &[ny_nan, f1, iy0]);
+                    let iz_abc = b.emit_res(op::SELECT, f32_ty, &[nz_nan, f1, iz0]);
+                    let iz = b.emit_res(op::SELECT, f32_ty, &[input_abc1, iz_abc, f1]);
+                    let in4 = b.construct(vec4_ty, &[ix, iy, iz, f1]);
+
+                    let tm_idx = if i < 4 {
+                        bitfield_u32(&mut b, mtx_a, (6 + i * 6) as u32, 0x3F)
+                    } else {
+                        bitfield_u32(&mut b, mtx_b, ((i - 4) * 6) as u32, 0x3F)
+                    };
+                    let tm_row_rel = b.glsl(u32_ty, enums::GLSL_UMIN, &[tm_idx, c61_u]);
+                    let tm_row0 = b.emit_res(op::I_ADD, u32_ty, &[pos_off, tm_row_rel]);
+                    let tm_row1 = b.emit_res(op::I_ADD, u32_ty, &[tm_row0, c1_u]);
+                    let tm_row2 = b.emit_res(op::I_ADD, u32_ty, &[tm_row0, c2_u]);
+                    let tm0 = load_pool_vec4(&mut b, xf_pool, tm_row0);
+                    let tm1 = load_pool_vec4(&mut b, xf_pool, tm_row1);
+                    let tm2 = load_pool_vec4(&mut b, xf_pool, tm_row2);
+
+                    let ox0 = b.emit_res(op::DOT, f32_ty, &[tm0, in4]);
+                    let oy0 = b.emit_res(op::DOT, f32_ty, &[tm1, in4]);
+                    let oz_dot = b.emit_res(op::DOT, f32_ty, &[tm2, in4]);
+                    let oz0 = b.emit_res(op::SELECT, f32_ty, &[proj_stq, oz_dot, f1]);
+                    let base_out = b.construct(vec3_ty, &[ox0, oy0, oz0]);
+                    b.store(tc_tmp_var, base_out);
+
+                    // Dual-texgen post-matrix (skipped uniformly when bit (8+i) of xf_flags is set)
+                    let skip_post_u = bitfield_u32(&mut b, xf_flags, (8 + i) as u32, 1);
+                    let do_post = b.emit_res(op::I_EQUAL, bool_ty, &[skip_post_u, c0_u]);
+                    let l_post = b.id();
+                    let l_post_end = b.id();
+                    b.branch_if(do_post, l_post, l_post_end, l_post_end);
+                    b.label(l_post);
+                    {
+                        let p_idx_raw = bitfield_u32(&mut b, post, 0, 0x3F);
+                        let p_row_rel = b.glsl(u32_ty, enums::GLSL_UMIN, &[p_idx_raw, c61_u]);
+                        let p_row0 = b.emit_res(op::I_ADD, u32_ty, &[post_off, p_row_rel]);
+                        let p_row1 = b.emit_res(op::I_ADD, u32_ty, &[p_row0, c1_u]);
+                        let p_row2 = b.emit_res(op::I_ADD, u32_ty, &[p_row0, c2_u]);
+                        let dm0 = load_pool_vec4(&mut b, xf_pool, p_row0);
+                        let dm1 = load_pool_vec4(&mut b, xf_pool, p_row1);
+                        let dm2 = load_pool_vec4(&mut b, xf_pool, p_row2);
+
+                        let p_norm_u = bitfield_u32(&mut b, post, 8, 1);
+                        let p_norm = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[p_norm_u, c0_u]);
+                        let cur = b.load(vec3_ty, tc_tmp_var);
+                        let cur_n = emit_normalize3(&mut b, cur, v3_zero);
+                        let tv = select_vec(&mut b, 3, p_norm, cur_n, cur);
+                        let tvx = b.extract(f32_ty, tv, 0);
+                        let tvy = b.extract(f32_ty, tv, 1);
+                        let tvz = b.extract(f32_ty, tv, 2);
+                        let tv4 = b.construct(vec4_ty, &[tvx, tvy, tvz, f1]);
+                        let px_o = b.emit_res(op::DOT, f32_ty, &[dm0, tv4]);
+                        let py_o = b.emit_res(op::DOT, f32_ty, &[dm1, tv4]);
+                        let pz_o = b.emit_res(op::DOT, f32_ty, &[dm2, tv4]);
+                        let pout = b.construct(vec3_ty, &[px_o, py_o, pz_o]);
+                        b.store(tc_tmp_var, pout);
+                        b.emit(op::BRANCH, &[l_post_end]);
+                    }
+                    b.label(l_post_end);
+
+                    let t_cur = b.load(vec3_ty, tc_tmp_var);
+                    let tx = b.extract(f32_ty, t_cur, 0);
+                    let ty = b.extract(f32_ty, t_cur, 1);
+                    let tz = b.extract(f32_ty, t_cur, 2);
+                    let z_eq0 = b.emit_res(op::F_ORD_EQUAL, bool_ty, &[tz, f0]);
+                    let tx_h = b.emit_res(op::F_MUL, f32_ty, &[tx, f0_5]);
+                    let ty_h = b.emit_res(op::F_MUL, f32_ty, &[ty, f0_5]);
+                    let tx_cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[tx_h, f_neg1, f1]);
+                    let ty_cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[ty_h, f_neg1, f1]);
+                    let fx = b.emit_res(op::SELECT, f32_ty, &[z_eq0, tx_cl, tx]);
+                    let fy = b.emit_res(op::SELECT, f32_ty, &[z_eq0, ty_cl, ty]);
+                    let f_out = b.construct(vec3_ty, &[fx, fy, tz]);
+                    b.store(tc_tmp_var, f_out);
+                    b.emit(op::BRANCH, &[l_tg_done]);
+                }
+
+                // Emboss / Color0 / Color1 texgen (texgen_type != 0)
+                b.label(l_nonreg);
+                {
+                    let is_emb = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c1_u]);
+                    let is_col0 = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c2_u]);
+                    let is_col1 = b.emit_res(op::I_EQUAL, bool_ty, &[tg_type, c3_u]);
+
+                    let c0_r = b.extract(f32_ty, final_c0, 0);
+                    let c0_g = b.extract(f32_ty, final_c0, 1);
+                    let c0_tc = b.construct(vec3_ty, &[c0_r, c0_g, f1]);
+                    let c1_r = b.extract(f32_ty, final_c1, 0);
+                    let c1_g = b.extract(f32_ty, final_c1, 1);
+                    let c1_tc = b.construct(vec3_ty, &[c1_r, c1_g, f1]);
+                    let col_sel0 = select_vec(&mut b, 3, is_col0, c0_tc, v3_def_tc);
+                    let col_sel = select_vec(&mut b, 3, is_col1, c1_tc, col_sel0);
+                    b.store(tc_tmp_var, col_sel);
+
+                    let l_emb = b.id();
+                    let l_emb_end = b.id();
+                    b.branch_if(is_emb, l_emb, l_emb_end, l_emb_end);
+                    b.label(l_emb);
+                    {
+                        let l_mul = b.emit_res(op::I_MUL, u32_ty, &[emboss_light, c5_u]);
+                        let l_base = b.emit_res(op::I_ADD, u32_ty, &[lights_off, l_mul]);
+                        let l_pos_w = b.emit_res(op::I_ADD, u32_ty, &[l_base, c3_u]);
+                        let lpos4 = load_pool_vec4(&mut b, xf_pool, l_pos_w);
+                        let lpos = b.shuffle(vec3_ty, lpos4, lpos4, &[0, 1, 2]);
+                        let ldiff = b.emit_res(op::F_SUB, vec3_ty, &[lpos, mv_pos]);
+                        let ldir = emit_normalize3(&mut b, ldiff, v3_zero);
+                        let d1 = b.emit_res(op::DOT, f32_ty, &[ldir, norm1]);
+                        let d2 = b.emit_res(op::DOT, f32_ty, &[ldir, norm2]);
+                        let p_base_tc = b.access_chain(ptr_fn_vec3, tc_arr_var, &[emboss_src]);
+                        let base_tc = b.load(vec3_ty, p_base_tc);
+                        let bs = b.extract(f32_ty, base_tc, 0);
+                        let bt = b.extract(f32_ty, base_tc, 1);
+                        let bq = b.extract(f32_ty, base_tc, 2);
+                        let ns = b.emit_res(op::F_ADD, f32_ty, &[bs, d1]);
+                        let nt = b.emit_res(op::F_ADD, f32_ty, &[bt, d2]);
+                        let emb_out = b.construct(vec3_ty, &[ns, nt, bq]);
+                        b.store(tc_tmp_var, emb_out);
+                        b.emit(op::BRANCH, &[l_emb_end]);
+                    }
+                    b.label(l_emb_end);
+                    b.emit(op::BRANCH, &[l_tg_done]);
+                }
+
+                b.label(l_tg_done);
+                let res_tc = b.load(vec3_ty, tc_tmp_var);
+                let p_slot = b.access_chain(ptr_fn_vec3, tc_arr_var, &[ii]);
+                b.store(p_slot, res_tc);
+
+                // Apply BP SU_SSIZE / SU_TSIZE scaling and write output varying
+                let sc_pair = tscales[i >> 1];
+                let lane = ((i & 1) * 2) as u32;
+                let s_scale = b.extract(f32_ty, sc_pair, lane);
+                let t_scale = b.extract(f32_ty, sc_pair, lane + 1);
+                let rs = b.extract(f32_ty, res_tc, 0);
+                let rt = b.extract(f32_ty, res_tc, 1);
+                let rq = b.extract(f32_ty, res_tc, 2);
+                let ss = b.emit_res(op::F_MUL, f32_ty, &[rs, s_scale]);
+                let tt = b.emit_res(op::F_MUL, f32_ty, &[rt, t_scale]);
+                let out_v = if uv_is_vec3 {
+                    b.construct(vec3_ty, &[ss, tt, rq])
+                } else {
+                    b.construct(vec4_ty, &[ss, tt, rq, f0])
+                };
+                b.store(out_uvs[i], out_v);
+                b.emit(op::BRANCH, &[l_tg_end]);
+            }
+            b.label(l_tg_end);
+        }
     }
 
-    let mut iface = vec![vtx_idx_var, per_vtx_var, out_c0, out_c1];
+    let mut iface = vec![vtx_idx_var, per_vtx_var];
+    if let Some(oc0) = out_c0 {
+        iface.push(oc0);
+    }
+    if let Some(oc1) = out_c1 {
+        iface.push(oc1);
+    }
     iface.extend_from_slice(&out_uvs);
     b.entry_point(enums::EXEC_VERTEX, main_id, "main", &iface);
     b.finish()
@@ -1341,22 +1395,1283 @@ pub fn build_uber_fragment_spirv() -> Vec<u32> {
     build_fragment_spirv_inner(None, false)
 }
 
-/// Emits a specialized TEV Fragment SPIR-V 1.3 shader tailored to `key`,
-/// unrolling only the active stage count and omitting disabled indirect,
-/// compare, fog, alpha-test, Z-texture, and dual-source paths.
+/// Emits a specialized Dolphin-style constant-folded TEV Fragment SPIR-V 1.3
+/// shader tailored to `key`, with zero dynamic stage/input/sampler decoding,
+/// compact active varyings, and `EarlyFragmentTests` whenever applicable.
 #[must_use]
 pub fn build_specialized_fragment_spirv(key: &PipelineKey) -> Vec<u32> {
-    build_fragment_spirv_inner(Some(key), false)
+    build_specialized_fragment_spirv_inner(key, false)
 }
 
-/// Emits a specialized TEV Fragment SPIR-V 1.3 shader with optional dual-source
-/// output (`Index 1`) when `key.uses_dual_src() && allow_dual_src`.
+/// Emits a specialized Dolphin-style constant-folded TEV Fragment SPIR-V 1.3
+/// shader with optional dual-source output (`Index 1`) when
+/// `key.uses_dual_src() && allow_dual_src`.
 #[must_use]
 pub fn build_specialized_fragment_spirv_with_caps(
     key: &PipelineKey,
     allow_dual_src: bool,
 ) -> Vec<u32> {
-    build_fragment_spirv_inner(Some(key), allow_dual_src && key.uses_dual_src())
+    build_specialized_fragment_spirv_inner(key, allow_dual_src && key.uses_dual_src())
+}
+
+#[inline]
+fn spec_apply_swap(b: &mut SpvBuilder, val: u32, swap_mask: u8) -> u32 {
+    if swap_mask == crate::cache::TevStageUid::IDENTITY_SWAP {
+        return val;
+    }
+    let vec4_ty = b.ty_vec4();
+    let s0 = u32::from(swap_mask & 3);
+    let s1 = u32::from((swap_mask >> 2) & 3);
+    let s2 = u32::from((swap_mask >> 4) & 3);
+    let s3 = u32::from((swap_mask >> 6) & 3);
+    b.shuffle(vec4_ty, val, val, &[s0, s1, s2, s3])
+}
+
+const FLIPPER_KONST_FRACS: [f32; 8] = [
+    1.0,
+    223.0 / 255.0,
+    191.0 / 255.0,
+    159.0 / 255.0,
+    128.0 / 255.0,
+    96.0 / 255.0,
+    64.0 / 255.0,
+    32.0 / 255.0,
+];
+
+#[inline]
+fn spec_konst_rgb(b: &mut SpvBuilder, kc: u8, ubo_var: u32, c4_i: u32) -> u32 {
+    let vec3_ty = b.ty_vec3();
+    let vec4_ty = b.ty_vec4();
+    let ptr_ubo_vec4 = b.ty_ptr(enums::SC_UNIFORM, vec4_ty);
+    match kc {
+        0..=7 => {
+            let v = b.const_f32(FLIPPER_KONST_FRACS[usize::from(kc)]);
+            b.const_composite(vec3_ty, &[v, v, v])
+        }
+        12..=15 => {
+            let ci = b.const_i32(i32::from(kc - 12));
+            let p = b.access_chain(ptr_ubo_vec4, ubo_var, &[c4_i, ci]);
+            let k = b.load(vec4_ty, p);
+            b.shuffle(vec3_ty, k, k, &[0, 1, 2])
+        }
+        16..=31 => {
+            let reg_i = i32::from((kc - 16) & 3);
+            let ch = u32::from((kc - 16) >> 2);
+            let ci = b.const_i32(reg_i);
+            let p = b.access_chain(ptr_ubo_vec4, ubo_var, &[c4_i, ci]);
+            let k = b.load(vec4_ty, p);
+            b.shuffle(vec3_ty, k, k, &[ch, ch, ch])
+        }
+        _ => {
+            let f0 = b.const_f32(0.0);
+            b.const_composite(vec3_ty, &[f0, f0, f0])
+        }
+    }
+}
+
+#[inline]
+fn spec_konst_alpha(b: &mut SpvBuilder, ka: u8, ubo_var: u32, c4_i: u32) -> u32 {
+    let f32_ty = b.ty_f32();
+    let vec4_ty = b.ty_vec4();
+    let ptr_ubo_vec4 = b.ty_ptr(enums::SC_UNIFORM, vec4_ty);
+    match ka {
+        0..=7 => b.const_f32(FLIPPER_KONST_FRACS[usize::from(ka)]),
+        16..=31 => {
+            let reg_i = i32::from((ka - 16) & 3);
+            let ch = u32::from((ka - 16) >> 2);
+            let ci = b.const_i32(reg_i);
+            let p = b.access_chain(ptr_ubo_vec4, ubo_var, &[c4_i, ci]);
+            let k = b.load(vec4_ty, p);
+            b.extract(f32_ty, k, ch)
+        }
+        _ => b.const_f32(0.0),
+    }
+}
+
+#[inline]
+fn spec_wrap_indirect(b: &mut SpvBuilder, coord: u32, wrap: u32) -> u32 {
+    let f32_ty = b.ty_f32();
+    let wrap_f = match wrap {
+        0 => return coord,
+        1 => 256.0f32,
+        2 => 128.0f32,
+        3 => 64.0f32,
+        4 => 32.0f32,
+        5 => 16.0f32,
+        _ => return b.const_f32(0.0),
+    };
+    let wf = b.const_f32(wrap_f);
+    let inv_wf = b.const_f32(1.0 / wrap_f);
+    let div = b.emit_res(op::F_MUL, f32_ty, &[coord, inv_wf]);
+    let fl = b.glsl(f32_ty, enums::GLSL_FLOOR, &[div]);
+    let mul = b.emit_res(op::F_MUL, f32_ty, &[fl, wf]);
+    b.emit_res(op::F_SUB, f32_ty, &[coord, mul])
+}
+
+#[inline]
+fn spec_u32_compare(b: &mut SpvBuilder, lhs: u32, rhs: u32, comp: u32) -> u32 {
+    let bool_ty = b.ty_bool();
+    match comp {
+        0 => b.const_bool(false),
+        1 => b.emit_res(op::U_LESS_THAN, bool_ty, &[lhs, rhs]),
+        2 => b.emit_res(op::I_EQUAL, bool_ty, &[lhs, rhs]),
+        3 => b.emit_res(op::U_LESS_THAN_EQUAL, bool_ty, &[lhs, rhs]),
+        4 => b.emit_res(op::U_GREATER_THAN, bool_ty, &[lhs, rhs]),
+        5 => b.emit_res(op::I_NOT_EQUAL, bool_ty, &[lhs, rhs]),
+        6 => b.emit_res(op::U_GREATER_THAN_EQUAL, bool_ty, &[lhs, rhs]),
+        _ => b.const_bool(true),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spec_color_compare(
+    b: &mut SpvBuilder,
+    ca_u: [u32; 3],
+    cb_u: [u32; 3],
+    vc: u32,
+    vd: u32,
+    c_op: u32,
+    c_scale: u32,
+) -> u32 {
+    let u32_ty = b.ty_u32();
+    let f32_ty = b.ty_f32();
+    let bool_ty = b.ty_bool();
+    let vec3_ty = b.ty_vec3();
+    let f0 = b.const_f32(0.0);
+    let c8_u = b.const_u32(8);
+    let c16_u = b.const_u32(16);
+    let cmp_op = if c_op == 1 { op::I_EQUAL } else { op::U_GREATER_THAN };
+
+    if c_scale == 3 {
+        // Per-channel RGB8 compare
+        let mut out = [0u32; 3];
+        for ch in 0..3 {
+            let cond = b.emit_res(cmp_op, bool_ty, &[ca_u[ch], cb_u[ch]]);
+            let c_ch = b.extract(f32_ty, vc, ch as u32);
+            let d_ch = b.extract(f32_ty, vd, ch as u32);
+            let add_v = b.emit_res(op::SELECT, f32_ty, &[cond, c_ch, f0]);
+            out[ch] = b.emit_res(op::F_ADD, f32_ty, &[d_ch, add_v]);
+        }
+        return b.construct(vec3_ty, &out);
+    }
+
+    let (lhs, rhs) = match c_scale {
+        0 => (ca_u[0], cb_u[0]),
+        1 => {
+            let ag = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca_u[1], c8_u]);
+            let bg = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb_u[1], c8_u]);
+            (
+                b.emit_res(op::BITWISE_OR, u32_ty, &[ag, ca_u[0]]),
+                b.emit_res(op::BITWISE_OR, u32_ty, &[bg, cb_u[0]]),
+            )
+        }
+        _ => {
+            let ag = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca_u[1], c8_u]);
+            let bg = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb_u[1], c8_u]);
+            let a_gr = b.emit_res(op::BITWISE_OR, u32_ty, &[ag, ca_u[0]]);
+            let b_gr = b.emit_res(op::BITWISE_OR, u32_ty, &[bg, cb_u[0]]);
+            let ab = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca_u[2], c16_u]);
+            let bb = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb_u[2], c16_u]);
+            (
+                b.emit_res(op::BITWISE_OR, u32_ty, &[ab, a_gr]),
+                b.emit_res(op::BITWISE_OR, u32_ty, &[bb, b_gr]),
+            )
+        }
+    };
+    let cond = b.emit_res(cmp_op, bool_ty, &[lhs, rhs]);
+    let v3_zero = b.const_composite(vec3_ty, &[f0, f0, f0]);
+    let add_v = select_vec(b, 3, cond, vc, v3_zero);
+    b.emit_res(op::F_ADD, vec3_ty, &[vd, add_v])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spec_alpha_compare(
+    b: &mut SpvBuilder,
+    ca_u: [u32; 3],
+    cb_u: [u32; 3],
+    aa_u: u32,
+    ab_u: u32,
+    ac_v: u32,
+    ad: u32,
+    a_op: u32,
+    a_scale: u32,
+) -> u32 {
+    let u32_ty = b.ty_u32();
+    let f32_ty = b.ty_f32();
+    let bool_ty = b.ty_bool();
+    let f0 = b.const_f32(0.0);
+    let c8_u = b.const_u32(8);
+    let c16_u = b.const_u32(16);
+    let cmp_op = if a_op == 1 { op::I_EQUAL } else { op::U_GREATER_THAN };
+
+    let (lhs, rhs) = match a_scale {
+        0 => (ca_u[0], cb_u[0]),
+        1 => {
+            let ag = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca_u[1], c8_u]);
+            let bg = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb_u[1], c8_u]);
+            (
+                b.emit_res(op::BITWISE_OR, u32_ty, &[ag, ca_u[0]]),
+                b.emit_res(op::BITWISE_OR, u32_ty, &[bg, cb_u[0]]),
+            )
+        }
+        2 => {
+            let ag = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca_u[1], c8_u]);
+            let bg = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb_u[1], c8_u]);
+            let a_gr = b.emit_res(op::BITWISE_OR, u32_ty, &[ag, ca_u[0]]);
+            let b_gr = b.emit_res(op::BITWISE_OR, u32_ty, &[bg, cb_u[0]]);
+            let ab = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca_u[2], c16_u]);
+            let bb = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb_u[2], c16_u]);
+            (
+                b.emit_res(op::BITWISE_OR, u32_ty, &[ab, a_gr]),
+                b.emit_res(op::BITWISE_OR, u32_ty, &[bb, b_gr]),
+            )
+        }
+        _ => (aa_u, ab_u),
+    };
+    let cond = b.emit_res(cmp_op, bool_ty, &[lhs, rhs]);
+    let add_v = b.emit_res(op::SELECT, f32_ty, &[cond, ac_v, f0]);
+    b.emit_res(op::F_ADD, f32_ty, &[ad, add_v])
+}
+
+/// Pure-SSA Dolphin-style specialized fragment SPIR-V 1.3 emitter keyed by
+/// [`PipelineKey`]. Emits straight-line constant-folded TEV arithmetic, direct
+/// texture sampling (`tex_units[CONST]`), compile-time swap shuffles, compact
+/// active varyings (`0..=2` colors + `0..=8` `vec3` UVs), and `EarlyFragmentTests`.
+#[allow(clippy::too_many_lines)]
+fn build_specialized_fragment_spirv_inner(pk: &PipelineKey, emit_dual_src: bool) -> Vec<u32> {
+    let mut b = SpvBuilder::new();
+    let f32_ty = b.ty_f32();
+    let u32_ty = b.ty_u32();
+    let i32_ty = b.ty_i32();
+    let bool_ty = b.ty_bool();
+    let vec2_ty = b.ty_vec2();
+    let vec3_ty = b.ty_vec3();
+    let vec4_ty = b.ty_vec4();
+    let uvec4_ty = b.ty_uvec4();
+
+    // Shared TevUniforms UBO layout (1056 bytes) so specialized pipelines and
+    // hybrid ubershaders share the exact same descriptor set & dynamic UBO buffer.
+    let arr4_vec4 = b.ty_array(vec4_ty, 4);
+    b.decorate(arr4_vec4, enums::DEC_ARRAY_STRIDE, &[16]);
+    let arr4_uvec4 = b.ty_array(uvec4_ty, 4);
+    b.decorate(arr4_uvec4, enums::DEC_ARRAY_STRIDE, &[16]);
+    let arr16_uvec4 = b.ty_array(uvec4_ty, 16);
+    b.decorate(arr16_uvec4, enums::DEC_ARRAY_STRIDE, &[16]);
+    let arr6_vec4 = b.ty_array(vec4_ty, 6);
+    b.decorate(arr6_vec4, enums::DEC_ARRAY_STRIDE, &[16]);
+    let arr8_vec4 = b.ty_array(vec4_ty, 8);
+    b.decorate(arr8_vec4, enums::DEC_ARRAY_STRIDE, &[16]);
+    let arr3_vec4 = b.ty_array(vec4_ty, 3);
+    b.decorate(arr3_vec4, enums::DEC_ARRAY_STRIDE, &[16]);
+
+    let ubo_ty = b.ty_struct(&[
+        uvec4_ty,    // 0: meta (0)
+        vec4_ty,     // 1: viewport_fog (16)
+        vec4_ty,     // 2: fog_color (32)
+        arr4_vec4,   // 3: tev_reg[4] (48)
+        arr4_vec4,   // 4: konst[4] (112)
+        arr4_uvec4,  // 5: swap_table[4] (176)
+        arr16_uvec4, // 6: stages[16] (240)
+        arr16_uvec4, // 7: ind_stages[16] (496)
+        arr6_vec4,   // 8: ind_mtx[6] (752)
+        arr8_vec4,   // 9: tex_inv_size[8] (848)
+        uvec4_ty,    // 10: ztex (976)
+        uvec4_ty,    // 11: fog_params_b (992)
+        arr3_vec4,   // 12: fog_range_k[3] (1008)
+    ]);
+    b.decorate(ubo_ty, enums::DEC_BLOCK, &[]);
+    for (idx, &off) in
+        [0u32, 16, 32, 48, 112, 176, 240, 496, 752, 848, 976, 992, 1008].iter().enumerate()
+    {
+        b.member_decorate(ubo_ty, idx as u32, enums::DEC_OFFSET, &[off]);
+    }
+    let ubo_var = b.global_var(enums::SC_UNIFORM, ubo_ty);
+    b.decorate(ubo_var, enums::DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(ubo_var, enums::DEC_BINDING, &[1]);
+
+    // 8 combined image samplers: uniform sampler2D tex_units[8] at binding 2
+    let si_ty = b.ty_sampled_image_2d();
+    let si_arr_ty = b.ty_array(si_ty, 8);
+    let tex_var = b.global_var(enums::SC_UNIFORM_CONSTANT, si_arr_ty);
+    b.decorate(tex_var, enums::DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(tex_var, enums::DEC_BINDING, &[2]);
+
+    // Compact active varyings matching `build_specialized_vertex_spirv(pk)`
+    let num_colors = usize::from(pk.num_color_chans).min(2);
+    let num_uvs = usize::from(pk.num_tex_gens).min(8);
+    let in_c0 = if num_colors >= 1 {
+        let v = b.global_var(enums::SC_INPUT, vec4_ty);
+        b.decorate(v, enums::DEC_LOCATION, &[0]);
+        Some(v)
+    } else {
+        None
+    };
+    let in_c1 = if num_colors >= 2 {
+        let v = b.global_var(enums::SC_INPUT, vec4_ty);
+        b.decorate(v, enums::DEC_LOCATION, &[1]);
+        Some(v)
+    } else {
+        None
+    };
+    let mut in_uvs = Vec::with_capacity(num_uvs);
+    for i in 0..num_uvs {
+        let v = b.global_var(enums::SC_INPUT, vec3_ty);
+        b.decorate(v, enums::DEC_LOCATION, &[(2 + i) as u32]);
+        in_uvs.push(v);
+    }
+
+    let need_ztex_eval = pk.ztex_op != 0 && (pk.ztex_depth_write || pk.fog_type != 0);
+    let need_frag_coord = pk.fog_type != 0 || need_ztex_eval;
+    let frag_coord_var = if need_frag_coord {
+        let fc = b.global_var(enums::SC_INPUT, vec4_ty);
+        b.decorate(fc, enums::DEC_BUILT_IN, &[enums::BUILTIN_FRAG_COORD]);
+        Some(fc)
+    } else {
+        None
+    };
+
+    let out_col = b.global_var(enums::SC_OUTPUT, vec4_ty);
+    b.decorate(out_col, enums::DEC_LOCATION, &[0]);
+    let out_col1 = if emit_dual_src {
+        b.decorate(out_col, enums::DEC_INDEX, &[0]);
+        let v = b.global_var(enums::SC_OUTPUT, vec4_ty);
+        b.decorate(v, enums::DEC_LOCATION, &[0]);
+        b.decorate(v, enums::DEC_INDEX, &[1]);
+        Some(v)
+    } else {
+        None
+    };
+    let frag_depth_var = if pk.ztex_depth_write {
+        let fd = b.global_var(enums::SC_OUTPUT, f32_ty);
+        b.decorate(fd, enums::DEC_BUILT_IN, &[enums::BUILTIN_FRAG_DEPTH]);
+        Some(fd)
+    } else {
+        None
+    };
+
+    let c0_i = b.const_i32(0);
+    let c1_i = b.const_i32(1);
+    let c2_i = b.const_i32(2);
+    let c3_i = b.const_i32(3);
+    let c4_i = b.const_i32(4);
+    let c7_i = b.const_i32(7);
+    let c8_i = b.const_i32(8);
+    let c9_i = b.const_i32(9);
+    let c10_i = b.const_i32(10);
+    let c11_i = b.const_i32(11);
+    let c12_i = b.const_i32(12);
+
+    let c0_u = b.const_u32(0);
+    let c1_u = b.const_u32(1);
+    let c8_u = b.const_u32(8);
+    let c16_u = b.const_u32(16);
+
+    let f0 = b.const_f32(0.0);
+    let f0_5 = b.const_f32(0.5);
+    let f1 = b.const_f32(1.0);
+    let f2 = b.const_f32(2.0);
+    let f4 = b.const_f32(4.0);
+    let fneg4 = b.const_f32(-4.0);
+    let f255 = b.const_f32(255.0);
+    let finv255 = b.const_f32(1.0 / 255.0);
+    let finv256 = b.const_f32(1.0 / 256.0);
+    let fneg8 = b.const_f32(-8.0);
+    let v3_zero = b.const_composite(vec3_ty, &[f0, f0, f0]);
+    let v3_one = b.const_composite(vec3_ty, &[f1, f1, f1]);
+    let v3_half = b.const_composite(vec3_ty, &[f0_5, f0_5, f0_5]);
+    let v3_neg4 = b.const_composite(vec3_ty, &[fneg4, fneg4, fneg4]);
+    let v3_pos4 = b.const_composite(vec3_ty, &[f4, f4, f4]);
+    let v4_zero = b.const_composite(vec4_ty, &[f0, f0, f0, f0]);
+    let uv4_zero = b.const_composite(uvec4_ty, &[c0_u, c0_u, c0_u, c0_u]);
+
+    let ptr_ubo_uvec4 = b.ty_ptr(enums::SC_UNIFORM, uvec4_ty);
+    let ptr_ubo_vec4 = b.ty_ptr(enums::SC_UNIFORM, vec4_ty);
+    let ptr_si = b.ty_ptr(enums::SC_UNIFORM_CONSTANT, si_ty);
+
+    let main_id = b.begin_main();
+
+    let ras0 = in_c0.map_or(v4_zero, |v| b.load(vec4_ty, v));
+    let ras1 = in_c1.map_or(v4_zero, |v| b.load(vec4_ty, v));
+    let mut loaded_uvs = [0u32; 8];
+    for (i, &uv_var) in in_uvs.iter().enumerate() {
+        loaded_uvs[i] = b.load(vec3_ty, uv_var);
+    }
+
+    // Helper: compute projective (ps, pt) in texels for a constant texcoord index.
+    let compute_st = |b: &mut SpvBuilder, tc_idx: usize| -> (u32, u32) {
+        if tc_idx >= num_uvs {
+            return (f0, f0);
+        }
+        let uv = loaded_uvs[tc_idx];
+        let u_s = b.extract(f32_ty, uv, 0);
+        let u_t = b.extract(f32_ty, uv, 1);
+        let u_q = b.extract(f32_ty, uv, 2);
+        let q_nz = b.emit_res(op::F_ORD_NOT_EQUAL, bool_ty, &[u_q, f0]);
+        let safe_q = b.emit_res(op::SELECT, f32_ty, &[q_nz, u_q, f1]);
+        let ps = b.emit_res(op::F_DIV, f32_ty, &[u_s, safe_q]);
+        let pt = b.emit_res(op::F_DIV, f32_ty, &[u_t, safe_q]);
+        (ps, pt)
+    };
+
+    // Helper: direct single texture sample on compile-time constant unit `tm` (0..=7).
+    let sample_direct = |b: &mut SpvBuilder, tm: usize, ps: u32, pt: u32| -> u32 {
+        let tm_i = b.const_i32(tm as i32);
+        let inv_ptr = b.access_chain(ptr_ubo_vec4, ubo_var, &[c9_i, tm_i]);
+        let inv_sz = b.load(vec4_ty, inv_ptr);
+        let inv_w = b.extract(f32_ty, inv_sz, 0);
+        let inv_h = b.extract(f32_ty, inv_sz, 1);
+        let ns = b.emit_res(op::F_MUL, f32_ty, &[ps, inv_w]);
+        let nt = b.emit_res(op::F_MUL, f32_ty, &[pt, inv_h]);
+        let uv2 = b.construct(vec2_ty, &[ns, nt]);
+        let p_si = b.access_chain(ptr_si, tex_var, &[tm_i]);
+        let si = b.load(si_ty, p_si);
+        b.emit_res(op::IMAGE_SAMPLE_IMPLICIT_LOD, vec4_ty, &[si, uv2])
+    };
+
+    // Step 1: Sample only the active indirect stages (`0..num_ind_stages`).
+    let num_ind = usize::from(pk.num_ind_stages).min(4);
+    let mut ind_texels = [uv4_zero; 4];
+    for (ind_i, slot) in ind_texels.iter_mut().enumerate().take(num_ind) {
+        let ir = pk.ind_ref[ind_i];
+        let i_texmap = usize::from(ir & 7);
+        let i_tc = usize::from((ir >> 3) & 7);
+        let (ps_raw, pt_raw) = compute_st(&mut b, i_tc);
+
+        let ind_i32 = b.const_i32(ind_i as i32);
+        let ist_ptr = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c7_i, ind_i32]);
+        let ist = b.load(uvec4_ty, ist_ptr);
+        let i_scales = b.extract(u32_ty, ist, 3);
+        let ss = bitfield_u32(&mut b, i_scales, 0, 15);
+        let ts = bitfield_u32(&mut b, i_scales, 8, 15);
+        let s_div_u = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[c1_u, ss]);
+        let t_div_u = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[c1_u, ts]);
+        let s_div_f = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[s_div_u]);
+        let t_div_f = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[t_div_u]);
+        let ps = b.emit_res(op::F_DIV, f32_ty, &[ps_raw, s_div_f]);
+        let pt = b.emit_res(op::F_DIV, f32_ty, &[pt_raw, t_div_f]);
+
+        let smp = sample_direct(&mut b, i_texmap, ps, pt);
+        let mut ch_u = [0u32; 4];
+        for (ch, cslot) in ch_u.iter_mut().enumerate() {
+            let v = b.extract(f32_ty, smp, ch as u32);
+            let cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[v, f0, f1]);
+            let sc = b.emit_res(op::F_MUL, f32_ty, &[cl, f255]);
+            let rd = b.emit_res(op::F_ADD, f32_ty, &[sc, f0_5]);
+            *cslot = b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[rd]);
+        }
+        *slot = b.construct(uvec4_ty, &ch_u);
+    }
+
+    // Step 2: Pure-SSA unrolled, constant-folded TEV stages (`0..num_tev_stages`).
+    let mut regs: [Option<u32>; 4] = [None; 4];
+    let mut reg_rgb_unorm = [false; 4];
+    let mut reg_a_unorm = [false; 4];
+    let mut tex_val = v4_zero;
+    let mut raw_tex_val = v4_zero;
+    let mut cur_s = f0;
+    let mut cur_t = f0;
+    let mut alpha_bump_u = c0_u;
+    let mut final_col = v4_zero;
+
+    let load_reg = |b: &mut SpvBuilder, regs: &mut [Option<u32>; 4], idx: usize| -> u32 {
+        if let Some(id) = regs[idx] {
+            return id;
+        }
+        let ci = b.const_i32(idx as i32);
+        let p = b.access_chain(ptr_ubo_vec4, ubo_var, &[c3_i, ci]);
+        let val = b.load(vec4_ty, p);
+        regs[idx] = Some(val);
+        val
+    };
+
+    let num_tev = usize::from(pk.num_tev_stages).clamp(1, 16);
+    for (s, &st) in pk.stages.iter().enumerate().take(num_tev) {
+        let cc = st.cc;
+        let ac = st.ac;
+
+        // Indirect perturbation (only emitted for stages with non-zero `ind_cmd`)
+        let mut stage_st: Option<(u32, u32)> = None;
+        if num_ind > 0 {
+            if st.ind_cmd != 0 {
+                let (raw_s, raw_t) = compute_st(&mut b, usize::from(st.texcoord()));
+                let bt = (st.ind_cmd & 3) as usize;
+                let fmt = (st.ind_cmd >> 2) & 3;
+                let bias_s = (st.ind_cmd >> 4) & 1;
+                let bias_t = (st.ind_cmd >> 5) & 1;
+                let bias_u = (st.ind_cmd >> 6) & 1;
+                let bs = (st.ind_cmd >> 7) & 3;
+                let mtx_idx = (st.ind_cmd >> 9) & 3;
+                let mtx_id = (st.ind_cmd >> 11) & 3;
+                let sw = (st.ind_cmd >> 13) & 7;
+                let tw = (st.ind_cmd >> 16) & 7;
+                let add_prev = (st.ind_cmd >> 20) & 1;
+
+                let texel = ind_texels[bt];
+                let ta = b.extract(u32_ty, texel, 3);
+                let tb = b.extract(u32_ty, texel, 2);
+                let tg = b.extract(u32_ty, texel, 1);
+
+                // Alpha bump (constant `bs` and `fmt`)
+                alpha_bump_u = match bs {
+                    1..=3 => {
+                        let ab = match bs {
+                            1 => ta,
+                            2 => tb,
+                            _ => tg,
+                        };
+                        match fmt {
+                            0 => {
+                                let m = b.const_u32(0xF8);
+                                b.emit_res(op::BITWISE_AND, u32_ty, &[ab, m])
+                            }
+                            1..=3 => {
+                                let sh = b.const_u32(6 - fmt);
+                                let m = b.const_u32(0xFF);
+                                let sft = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ab, sh]);
+                                b.emit_res(op::BITWISE_AND, u32_ty, &[sft, m])
+                            }
+                            _ => c0_u,
+                        }
+                    }
+                    _ => c0_u,
+                };
+
+                let (off_s, off_t) = if mtx_idx != 0 && mtx_id <= 2 {
+                    let sh_in = match fmt {
+                        1 => 3u32,
+                        2 => 4,
+                        3 => 5,
+                        _ => 0,
+                    };
+                    let bias_f = if fmt == 0 { -128.0f32 } else { 1.0f32 };
+                    let make_ic = |b: &mut SpvBuilder, raw_ch: u32, bias_flag: u32| -> u32 {
+                        let shifted = if sh_in == 0 {
+                            raw_ch
+                        } else {
+                            let s_c = b.const_u32(sh_in);
+                            b.emit_res(op::SHIFT_RIGHT_LOGICAL, u32_ty, &[raw_ch, s_c])
+                        };
+                        let cf = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[shifted]);
+                        if bias_flag != 0 {
+                            let bv = b.const_f32(bias_f);
+                            b.emit_res(op::F_ADD, f32_ty, &[cf, bv])
+                        } else {
+                            cf
+                        }
+                    };
+                    let ic0 = make_ic(&mut b, ta, bias_s);
+                    let ic1 = make_ic(&mut b, tb, bias_t);
+                    let ic2 = make_ic(&mut b, tg, bias_u);
+
+                    let m_base = ((mtx_idx - 1) * 2) as i32;
+                    let c_ma = b.const_i32(m_base);
+                    let c_mb = b.const_i32(m_base + 1);
+                    let p_mb = b.access_chain(ptr_ubo_vec4, ubo_var, &[c8_i, c_mb]);
+                    let mb_v = b.load(vec4_ty, p_mb);
+                    let mscale = b.extract(f32_ty, mb_v, 2);
+
+                    let (us, ut) = match mtx_id {
+                        0 => {
+                            let p_ma = b.access_chain(ptr_ubo_vec4, ubo_var, &[c8_i, c_ma]);
+                            let ma_v = b.load(vec4_ty, p_ma);
+                            let ma = b.extract(f32_ty, ma_v, 0);
+                            let mb = b.extract(f32_ty, ma_v, 1);
+                            let mc = b.extract(f32_ty, ma_v, 2);
+                            let md = b.extract(f32_ty, ma_v, 3);
+                            let me = b.extract(f32_ty, mb_v, 0);
+                            let mf = b.extract(f32_ty, mb_v, 1);
+                            let t0s = b.emit_res(op::F_MUL, f32_ty, &[ma, ic0]);
+                            let t1s = b.emit_res(op::F_MUL, f32_ty, &[mc, ic1]);
+                            let t2s = b.emit_res(op::F_MUL, f32_ty, &[me, ic2]);
+                            let s01 = b.emit_res(op::F_ADD, f32_ty, &[t0s, t1s]);
+                            let ss = b.emit_res(op::F_ADD, f32_ty, &[s01, t2s]);
+                            let t0t = b.emit_res(op::F_MUL, f32_ty, &[mb, ic0]);
+                            let t1t = b.emit_res(op::F_MUL, f32_ty, &[md, ic1]);
+                            let t2t = b.emit_res(op::F_MUL, f32_ty, &[mf, ic2]);
+                            let tt01 = b.emit_res(op::F_ADD, f32_ty, &[t0t, t1t]);
+                            let st_v = b.emit_res(op::F_ADD, f32_ty, &[tt01, t2t]);
+                            (ss, st_v)
+                        }
+                        1 => {
+                            let ds = b.emit_res(op::F_MUL, f32_ty, &[raw_s, ic0]);
+                            let dt = b.emit_res(op::F_MUL, f32_ty, &[raw_t, ic0]);
+                            (
+                                b.emit_res(op::F_MUL, f32_ty, &[ds, finv256]),
+                                b.emit_res(op::F_MUL, f32_ty, &[dt, finv256]),
+                            )
+                        }
+                        _ => {
+                            let ds = b.emit_res(op::F_MUL, f32_ty, &[raw_s, ic1]);
+                            let dt = b.emit_res(op::F_MUL, f32_ty, &[raw_t, ic1]);
+                            (
+                                b.emit_res(op::F_MUL, f32_ty, &[ds, finv256]),
+                                b.emit_res(op::F_MUL, f32_ty, &[dt, finv256]),
+                            )
+                        }
+                    };
+                    (
+                        b.emit_res(op::F_MUL, f32_ty, &[us, mscale]),
+                        b.emit_res(op::F_MUL, f32_ty, &[ut, mscale]),
+                    )
+                } else {
+                    (f0, f0)
+                };
+
+                let ws_base = spec_wrap_indirect(&mut b, raw_s, sw);
+                let wt_base = spec_wrap_indirect(&mut b, raw_t, tw);
+                let ws = if mtx_idx != 0 && mtx_id <= 2 {
+                    b.emit_res(op::F_ADD, f32_ty, &[ws_base, off_s])
+                } else {
+                    ws_base
+                };
+                let wt = if mtx_idx != 0 && mtx_id <= 2 {
+                    b.emit_res(op::F_ADD, f32_ty, &[wt_base, off_t])
+                } else {
+                    wt_base
+                };
+                cur_s =
+                    if add_prev != 0 { b.emit_res(op::F_ADD, f32_ty, &[cur_s, ws]) } else { ws };
+                cur_t =
+                    if add_prev != 0 { b.emit_res(op::F_ADD, f32_ty, &[cur_t, wt]) } else { wt };
+                stage_st = Some((cur_s, cur_t));
+            } else {
+                alpha_bump_u = c0_u;
+                if st.tex_en() {
+                    let (raw_s, raw_t) = compute_st(&mut b, usize::from(st.texcoord()));
+                    cur_s = raw_s;
+                    cur_t = raw_t;
+                    stage_st = Some((cur_s, cur_t));
+                }
+            }
+        }
+
+        // Direct single texture sample (only when `tex_en` is set for this stage)
+        if st.tex_en() {
+            let (ps, pt) =
+                stage_st.unwrap_or_else(|| compute_st(&mut b, usize::from(st.texcoord())));
+            let sampled = sample_direct(&mut b, usize::from(st.texmap()), ps, pt);
+            raw_tex_val = sampled;
+            tex_val = spec_apply_swap(&mut b, sampled, st.tex_swap());
+        }
+
+        // Compile-time rasterized color selection & swap
+        let ras_val = match st.chan() {
+            0 => spec_apply_swap(&mut b, ras0, st.ras_swap()),
+            1 => spec_apply_swap(&mut b, ras1, st.ras_swap()),
+            5 if num_ind > 0 => {
+                let f = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[alpha_bump_u]);
+                let v = b.emit_res(op::F_MUL, f32_ty, &[f, finv255]);
+                b.construct(vec4_ty, &[v, v, v, v])
+            }
+            6 if num_ind > 0 => {
+                let c5_u = b.const_u32(5);
+                let sh = b.emit_res(op::SHIFT_RIGHT_LOGICAL, u32_ty, &[alpha_bump_u, c5_u]);
+                let norm_u = b.emit_res(op::BITWISE_OR, u32_ty, &[alpha_bump_u, sh]);
+                let f = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[norm_u]);
+                let v = b.emit_res(op::F_MUL, f32_ty, &[f, finv255]);
+                b.construct(vec4_ty, &[v, v, v, v])
+            }
+            _ => v4_zero,
+        };
+
+        // Compile-time TEV Color inputs & algebraic constant folding
+        let cc_d = cc & 15;
+        let cc_c = (cc >> 4) & 15;
+        let cc_b = (cc >> 8) & 15;
+        let cc_a = (cc >> 12) & 15;
+        let c_bias = (cc >> 16) & 3;
+        let c_op = (cc >> 18) & 1;
+        let c_clamp = (cc >> 19) & 1;
+        let c_scale = (cc >> 20) & 3;
+        let c_dest = ((cc >> 22) & 3) as usize;
+
+        let ac_d = (ac >> 4) & 7;
+        let ac_c = (ac >> 7) & 7;
+        let ac_b = (ac >> 10) & 7;
+        let ac_a = (ac >> 13) & 7;
+        let a_bias = (ac >> 16) & 3;
+        let a_op = (ac >> 18) & 1;
+        let a_clamp = (ac >> 19) & 1;
+        let a_scale = (ac >> 20) & 3;
+        let a_dest = ((ac >> 22) & 3) as usize;
+
+        let need_k_rgb = cc_a == 14 || cc_b == 14 || cc_c == 14 || cc_d == 14;
+        let k_rgb =
+            if need_k_rgb { spec_konst_rgb(&mut b, st.kc(), ubo_var, c4_i) } else { v3_zero };
+        let need_k_a = ac_a == 6 || ac_b == 6 || ac_c == 6 || ac_d == 6;
+        let k_a = if need_k_a { spec_konst_alpha(&mut b, st.ka(), ubo_var, c4_i) } else { f0 };
+
+        let mut resolve_color_in = |b: &mut SpvBuilder, sel: u32| -> (u32, bool) {
+            match sel {
+                0 | 2 | 4 | 6 => {
+                    let ri = (sel >> 1) as usize;
+                    let rv = load_reg(b, &mut regs, ri);
+                    (b.shuffle(vec3_ty, rv, rv, &[0, 1, 2]), reg_rgb_unorm[ri])
+                }
+                1 | 3 | 5 | 7 => {
+                    let ri = (sel >> 1) as usize;
+                    let rv = load_reg(b, &mut regs, ri);
+                    (b.shuffle(vec3_ty, rv, rv, &[3, 3, 3]), reg_a_unorm[ri])
+                }
+                8 => (b.shuffle(vec3_ty, tex_val, tex_val, &[0, 1, 2]), true),
+                9 => (b.shuffle(vec3_ty, tex_val, tex_val, &[3, 3, 3]), true),
+                10 => (b.shuffle(vec3_ty, ras_val, ras_val, &[0, 1, 2]), true),
+                11 => (b.shuffle(vec3_ty, ras_val, ras_val, &[3, 3, 3]), true),
+                12 => (v3_one, true),
+                13 => (v3_half, true),
+                14 => (k_rgb, true),
+                _ => (v3_zero, true),
+            }
+        };
+
+        let need_ca_cb_u = c_bias == 3 || (a_bias == 3 && a_scale < 3);
+        let (ca_u, cb_u, res_rgb) = if c_bias == 3 {
+            let (va_raw, _) = resolve_color_in(&mut b, cc_a);
+            let (vb_raw, _) = resolve_color_in(&mut b, cc_b);
+            let (vc_raw, vc_u) = resolve_color_in(&mut b, cc_c);
+            let (vd, _) = resolve_color_in(&mut b, cc_d);
+            let (ca_u, _) = mask_u8_vec3(&mut b, va_raw, f255, f0_5, finv255);
+            let (cb_u, _) = mask_u8_vec3(&mut b, vb_raw, f255, f0_5, finv255);
+            let vc =
+                if vc_u { vc_raw } else { mask_u8_vec3(&mut b, vc_raw, f255, f0_5, finv255).1 };
+            let cmp = spec_color_compare(&mut b, ca_u, cb_u, vc, vd, c_op, c_scale);
+            let clamped = if c_clamp != 0 {
+                b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[cmp, v3_zero, v3_one])
+            } else {
+                b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[cmp, v3_neg4, v3_pos4])
+            };
+            (ca_u, cb_u, clamped)
+        } else {
+            let (ca_u, cb_u) = if need_ca_cb_u {
+                let (va_raw, _) = resolve_color_in(&mut b, cc_a);
+                let (vb_raw, _) = resolve_color_in(&mut b, cc_b);
+                (
+                    mask_u8_vec3(&mut b, va_raw, f255, f0_5, finv255).0,
+                    mask_u8_vec3(&mut b, vb_raw, f255, f0_5, finv255).0,
+                )
+            } else {
+                ([c0_u; 3], [c0_u; 3])
+            };
+
+            let mut get_masked_c = |b: &mut SpvBuilder, sel: u32| -> u32 {
+                let (raw, is_unorm) = resolve_color_in(b, sel);
+                if is_unorm { raw } else { mask_u8_vec3(b, raw, f255, f0_5, finv255).1 }
+            };
+
+            let mix_is_zero = (cc_a == 15 && cc_b == 15) || (cc_c == 15 && cc_a == 15);
+            let mix_ab = if mix_is_zero {
+                v3_zero
+            } else if cc_c == 15 {
+                get_masked_c(&mut b, cc_a)
+            } else if cc_c == 12 {
+                get_masked_c(&mut b, cc_b)
+            } else if cc_a == 15 {
+                let vb = get_masked_c(&mut b, cc_b);
+                let vc = get_masked_c(&mut b, cc_c);
+                b.emit_res(op::F_MUL, vec3_ty, &[vb, vc])
+            } else if cc_b == 15 {
+                let va = get_masked_c(&mut b, cc_a);
+                let vc = get_masked_c(&mut b, cc_c);
+                let inv_c = b.emit_res(op::F_SUB, vec3_ty, &[v3_one, vc]);
+                b.emit_res(op::F_MUL, vec3_ty, &[va, inv_c])
+            } else {
+                let va = get_masked_c(&mut b, cc_a);
+                let vb = get_masked_c(&mut b, cc_b);
+                let vc = get_masked_c(&mut b, cc_c);
+                b.glsl(vec3_ty, enums::GLSL_FMIX, &[va, vb, vc])
+            };
+
+            let mut reg_rgb = if cc_d == 15 {
+                if c_op == 0 || mix_is_zero {
+                    mix_ab
+                } else {
+                    b.emit_res(op::F_NEGATE, vec3_ty, &[mix_ab])
+                }
+            } else {
+                let (vd, _) = resolve_color_in(&mut b, cc_d);
+                if mix_is_zero {
+                    vd
+                } else if c_op == 0 {
+                    b.emit_res(op::F_ADD, vec3_ty, &[vd, mix_ab])
+                } else {
+                    b.emit_res(op::F_SUB, vec3_ty, &[vd, mix_ab])
+                }
+            };
+
+            if c_bias == 1 {
+                reg_rgb = b.emit_res(op::F_ADD, vec3_ty, &[reg_rgb, v3_half]);
+            } else if c_bias == 2 {
+                reg_rgb = b.emit_res(op::F_SUB, vec3_ty, &[reg_rgb, v3_half]);
+            }
+            reg_rgb = match c_scale {
+                1 => b.emit_res(op::VECTOR_TIMES_SCALAR, vec3_ty, &[reg_rgb, f2]),
+                2 => b.emit_res(op::VECTOR_TIMES_SCALAR, vec3_ty, &[reg_rgb, f4]),
+                3 => b.emit_res(op::VECTOR_TIMES_SCALAR, vec3_ty, &[reg_rgb, f0_5]),
+                _ => reg_rgb,
+            };
+            let clamped = if c_clamp != 0 {
+                b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[reg_rgb, v3_zero, v3_one])
+            } else {
+                b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[reg_rgb, v3_neg4, v3_pos4])
+            };
+            (ca_u, cb_u, clamped)
+        };
+
+        // Compile-time TEV Alpha inputs & algebraic constant folding
+        let mut resolve_alpha_in = |b: &mut SpvBuilder, sel: u32| -> (u32, bool) {
+            match sel {
+                0..=3 => {
+                    let ri = sel as usize;
+                    let rv = load_reg(b, &mut regs, ri);
+                    (b.extract(f32_ty, rv, 3), reg_a_unorm[ri])
+                }
+                4 => (b.extract(f32_ty, tex_val, 3), true),
+                5 => (b.extract(f32_ty, ras_val, 3), true),
+                6 => (k_a, true),
+                _ => (f0, true),
+            }
+        };
+
+        let res_a = if a_bias == 3 {
+            let (aa_u, ab_u) = if a_scale == 3 {
+                let (aa_raw, _) = resolve_alpha_in(&mut b, ac_a);
+                let (ab_raw, _) = resolve_alpha_in(&mut b, ac_b);
+                (
+                    mask_u8_scalar(&mut b, aa_raw, f255, f0_5, finv255).0,
+                    mask_u8_scalar(&mut b, ab_raw, f255, f0_5, finv255).0,
+                )
+            } else {
+                (c0_u, c0_u)
+            };
+            let (ac_raw, ac_u) = resolve_alpha_in(&mut b, ac_c);
+            let (ad, _) = resolve_alpha_in(&mut b, ac_d);
+            let ac_v =
+                if ac_u { ac_raw } else { mask_u8_scalar(&mut b, ac_raw, f255, f0_5, finv255).1 };
+            let cmp = spec_alpha_compare(&mut b, ca_u, cb_u, aa_u, ab_u, ac_v, ad, a_op, a_scale);
+            if a_clamp != 0 {
+                b.glsl(f32_ty, enums::GLSL_FCLAMP, &[cmp, f0, f1])
+            } else {
+                b.glsl(f32_ty, enums::GLSL_FCLAMP, &[cmp, fneg4, f4])
+            }
+        } else {
+            let mut get_masked_a = |b: &mut SpvBuilder, sel: u32| -> u32 {
+                let (raw, is_unorm) = resolve_alpha_in(b, sel);
+                if is_unorm { raw } else { mask_u8_scalar(b, raw, f255, f0_5, finv255).1 }
+            };
+
+            let mix_is_zero = (ac_a == 7 && ac_b == 7) || (ac_c == 7 && ac_a == 7);
+            let mix_a = if mix_is_zero {
+                f0
+            } else if ac_c == 7 {
+                get_masked_a(&mut b, ac_a)
+            } else if ac_a == 7 {
+                let ab = get_masked_a(&mut b, ac_b);
+                let ac_v = get_masked_a(&mut b, ac_c);
+                b.emit_res(op::F_MUL, f32_ty, &[ab, ac_v])
+            } else if ac_b == 7 {
+                let aa = get_masked_a(&mut b, ac_a);
+                let ac_v = get_masked_a(&mut b, ac_c);
+                let inv_c = b.emit_res(op::F_SUB, f32_ty, &[f1, ac_v]);
+                b.emit_res(op::F_MUL, f32_ty, &[aa, inv_c])
+            } else {
+                let aa = get_masked_a(&mut b, ac_a);
+                let ab = get_masked_a(&mut b, ac_b);
+                let ac_v = get_masked_a(&mut b, ac_c);
+                b.glsl(f32_ty, enums::GLSL_FMIX, &[aa, ab, ac_v])
+            };
+
+            let mut reg_a = if ac_d == 7 {
+                if a_op == 0 || mix_is_zero {
+                    mix_a
+                } else {
+                    b.emit_res(op::F_NEGATE, f32_ty, &[mix_a])
+                }
+            } else {
+                let (ad, _) = resolve_alpha_in(&mut b, ac_d);
+                if mix_is_zero {
+                    ad
+                } else if a_op == 0 {
+                    b.emit_res(op::F_ADD, f32_ty, &[ad, mix_a])
+                } else {
+                    b.emit_res(op::F_SUB, f32_ty, &[ad, mix_a])
+                }
+            };
+
+            if a_bias == 1 {
+                reg_a = b.emit_res(op::F_ADD, f32_ty, &[reg_a, f0_5]);
+            } else if a_bias == 2 {
+                reg_a = b.emit_res(op::F_SUB, f32_ty, &[reg_a, f0_5]);
+            }
+            reg_a = match a_scale {
+                1 => b.emit_res(op::F_MUL, f32_ty, &[reg_a, f2]),
+                2 => b.emit_res(op::F_MUL, f32_ty, &[reg_a, f4]),
+                3 => b.emit_res(op::F_MUL, f32_ty, &[reg_a, f0_5]),
+                _ => reg_a,
+            };
+            if a_clamp != 0 {
+                b.glsl(f32_ty, enums::GLSL_FCLAMP, &[reg_a, f0, f1])
+            } else {
+                b.glsl(f32_ty, enums::GLSL_FCLAMP, &[reg_a, fneg4, f4])
+            }
+        };
+
+        let rx = b.extract(f32_ty, res_rgb, 0);
+        let ry = b.extract(f32_ty, res_rgb, 1);
+        let rz = b.extract(f32_ty, res_rgb, 2);
+        let stage_out = b.construct(vec4_ty, &[rx, ry, rz, res_a]);
+        final_col = stage_out;
+
+        // Direct SSA register update (only needed if another stage follows)
+        if s + 1 < num_tev {
+            if c_dest == a_dest {
+                regs[c_dest] = Some(stage_out);
+                reg_rgb_unorm[c_dest] = c_clamp != 0;
+                reg_a_unorm[a_dest] = a_clamp != 0;
+            } else {
+                let old_c = load_reg(&mut b, &mut regs, c_dest);
+                let old_ca = b.extract(f32_ty, old_c, 3);
+                regs[c_dest] = Some(b.construct(vec4_ty, &[rx, ry, rz, old_ca]));
+                reg_rgb_unorm[c_dest] = c_clamp != 0;
+
+                let old_a = load_reg(&mut b, &mut regs, a_dest);
+                let oar = b.extract(f32_ty, old_a, 0);
+                let oag = b.extract(f32_ty, old_a, 1);
+                let oab = b.extract(f32_ty, old_a, 2);
+                regs[a_dest] = Some(b.construct(vec4_ty, &[oar, oag, oab, res_a]));
+                reg_a_unorm[a_dest] = a_clamp != 0;
+            }
+        }
+    }
+
+    // Step 3: Constant-folded Alpha Test (`0 = Pass`, `1 = Always Fail`, `2 = Exact comp0/comp1/logic`)
+    match pk.alpha_test_mode {
+        0 => {}
+        1 => {
+            let cond_t = b.const_bool(true);
+            let kill_lbl = b.id();
+            let keep_lbl = b.id();
+            b.branch_if(cond_t, kill_lbl, keep_lbl, keep_lbl);
+            b.label(kill_lbl);
+            b.emit(op::KILL, &[]);
+            b.label(keep_lbl);
+        }
+        _ => {
+            let comp0 = u32::from(pk.alpha_test_ops & 7);
+            let comp1 = u32::from((pk.alpha_test_ops >> 3) & 7);
+            let logic = u32::from((pk.alpha_test_ops >> 6) & 3);
+            let a_f = b.extract(f32_ty, final_col, 3);
+            let (a_u, _) = mask_u8_scalar(&mut b, a_f, f255, f0_5, finv255);
+            let meta_ptr = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c0_i]);
+            let meta = b.load(uvec4_ty, meta_ptr);
+            let alpha_cmp = b.extract(u32_ty, meta, 2);
+
+            let p0 = if comp0 == 0 || comp0 == 7 {
+                b.const_bool(comp0 == 7)
+            } else {
+                let ref0 = bitfield_u32(&mut b, alpha_cmp, 0, 255);
+                spec_u32_compare(&mut b, a_u, ref0, comp0)
+            };
+            let p1 = if comp1 == 0 || comp1 == 7 {
+                b.const_bool(comp1 == 7)
+            } else {
+                let ref1 = bitfield_u32(&mut b, alpha_cmp, 8, 255);
+                spec_u32_compare(&mut b, a_u, ref1, comp1)
+            };
+            let pass = match logic {
+                0 => {
+                    if comp0 == 7 {
+                        p1
+                    } else if comp1 == 7 {
+                        p0
+                    } else {
+                        b.emit_res(op::LOGICAL_AND, bool_ty, &[p0, p1])
+                    }
+                }
+                1 => {
+                    if comp0 == 0 {
+                        p1
+                    } else if comp1 == 0 {
+                        p0
+                    } else {
+                        b.emit_res(op::LOGICAL_OR, bool_ty, &[p0, p1])
+                    }
+                }
+                2 => {
+                    let np0 = b.emit_res(op::LOGICAL_NOT, bool_ty, &[p0]);
+                    let np1 = b.emit_res(op::LOGICAL_NOT, bool_ty, &[p1]);
+                    let a = b.emit_res(op::LOGICAL_AND, bool_ty, &[p0, np1]);
+                    let b_v = b.emit_res(op::LOGICAL_AND, bool_ty, &[np0, p1]);
+                    b.emit_res(op::LOGICAL_OR, bool_ty, &[a, b_v])
+                }
+                _ => {
+                    let np0 = b.emit_res(op::LOGICAL_NOT, bool_ty, &[p0]);
+                    let np1 = b.emit_res(op::LOGICAL_NOT, bool_ty, &[p1]);
+                    let a = b.emit_res(op::LOGICAL_AND, bool_ty, &[p0, np1]);
+                    let b_v = b.emit_res(op::LOGICAL_AND, bool_ty, &[np0, p1]);
+                    let ne = b.emit_res(op::LOGICAL_OR, bool_ty, &[a, b_v]);
+                    b.emit_res(op::LOGICAL_NOT, bool_ty, &[ne])
+                }
+            };
+            let kill_lbl = b.id();
+            let keep_lbl = b.id();
+            b.branch_if(pass, keep_lbl, kill_lbl, keep_lbl);
+            b.label(kill_lbl);
+            b.emit(op::KILL, &[]);
+            b.label(keep_lbl);
+        }
+    }
+
+    // Step 4: Compile-time Z-Texture (only when `ztex_op != 0` and needed for FragDepth or Fog)
+    let f_zmax = b.const_f32(16_777_215.0);
+    let f_inv_zmax = b.const_f32(1.0 / 16_777_215.0);
+    let (fc_x, mut final_z_f) = if let Some(fc_var) = frag_coord_var {
+        let fc_val = b.load(vec4_ty, fc_var);
+        (b.extract(f32_ty, fc_val, 0), b.extract(f32_ty, fc_val, 2))
+    } else {
+        (f0, f0)
+    };
+    if need_ztex_eval {
+        let ztex_ptr = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c10_i]);
+        let ztex_v = b.load(uvec4_ty, ztex_ptr);
+        let ztex_bias = b.extract(u32_ty, ztex_v, 0);
+        let u_mask24 = b.const_u32(0x00FF_FFFF);
+
+        let to_u8 = |b: &mut SpvBuilder, comp: u32| -> u32 {
+            let v = b.extract(f32_ty, raw_tex_val, comp);
+            let cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[v, f0, f1]);
+            let sc = b.emit_res(op::F_MUL, f32_ty, &[cl, f255]);
+            let rd = b.emit_res(op::F_ADD, f32_ty, &[sc, f0_5]);
+            b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[rd])
+        };
+        let z_tex_val = match pk.ztex_fmt {
+            0 => to_u8(&mut b, 3),
+            1 => {
+                let ta = to_u8(&mut b, 3);
+                let tr = to_u8(&mut b, 0);
+                let a_sh8 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ta, c8_u]);
+                b.emit_res(op::BITWISE_OR, u32_ty, &[a_sh8, tr])
+            }
+            _ => {
+                let tr = to_u8(&mut b, 0);
+                let tg = to_u8(&mut b, 1);
+                let tb = to_u8(&mut b, 2);
+                let r_sh16 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[tr, c16_u]);
+                let g_sh8 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[tg, c8_u]);
+                let rg24 = b.emit_res(op::BITWISE_OR, u32_ty, &[r_sh16, g_sh8]);
+                b.emit_res(op::BITWISE_OR, u32_ty, &[rg24, tb])
+            }
+        };
+        let z_rep = b.emit_res(op::I_ADD, u32_ty, &[ztex_bias, z_tex_val]);
+        let z_comb = if pk.ztex_op == 1 {
+            let fc_z_cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[final_z_f, f0, f1]);
+            let fc_z_sc = b.emit_res(op::F_MUL, f32_ty, &[fc_z_cl, f_zmax]);
+            let fc_z_rd = b.emit_res(op::F_ADD, f32_ty, &[fc_z_sc, f0_5]);
+            let base_z24 = b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[fc_z_rd]);
+            b.emit_res(op::I_ADD, u32_ty, &[z_rep, base_z24])
+        } else {
+            z_rep
+        };
+        let z_masked = b.emit_res(op::BITWISE_AND, u32_ty, &[z_comb, u_mask24]);
+        let z_mod_raw = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[z_masked]);
+        final_z_f = b.emit_res(op::F_MUL, f32_ty, &[z_mod_raw, f_inv_zmax]);
+        if let Some(fd_var) = frag_depth_var {
+            b.store(fd_var, final_z_f);
+        }
+    }
+
+    // Step 5: Compile-time Fog (emits ONLY perspective OR ortho, range iff enabled, and 1 curve)
+    if pk.fog_type != 0 {
+        let z_cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[final_z_f, f0, f1]);
+        let vf_ptr = b.access_chain(ptr_ubo_vec4, ubo_var, &[c1_i]);
+        let vf = b.load(vec4_ty, vf_ptr);
+        let fog_a = b.extract(f32_ty, vf, 1);
+        let fog_c = b.extract(f32_ty, vf, 2);
+
+        let fpb_ptr = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c11_i]);
+        let fpb = b.load(uvec4_ty, fpb_ptr);
+
+        let mut ze = if pk.fog_ortho {
+            b.emit_res(op::F_MUL, f32_ty, &[fog_a, z_cl])
+        } else {
+            let z_scaled = b.emit_res(op::F_MUL, f32_ty, &[z_cl, f_zmax]);
+            let z_round = b.emit_res(op::F_ADD, f32_ty, &[z_scaled, f0_5]);
+            let z24_u = b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[z_round]);
+            let b_mag = b.extract(u32_ty, fpb, 0);
+            let b_shift = b.extract(u32_ty, fpb, 1);
+            let z_sh = b.emit_res(op::SHIFT_RIGHT_LOGICAL, u32_ty, &[z24_u, b_shift]);
+            let b_mag_i = b.emit_res(op::BITCAST, i32_ty, &[b_mag]);
+            let z_sh_i = b.emit_res(op::BITCAST, i32_ty, &[z_sh]);
+            let denom_i = b.emit_res(op::I_SUB, i32_ty, &[b_mag_i, z_sh_i]);
+            let denom_z = b.emit_res(op::I_EQUAL, bool_ty, &[denom_i, c0_i]);
+            let denom_f_raw = b.emit_res(op::CONVERT_S_TO_F, f32_ty, &[denom_i]);
+            let safe_denom = b.emit_res(op::SELECT, f32_ty, &[denom_z, f1, denom_f_raw]);
+            let a_zmax = b.emit_res(op::F_MUL, f32_ty, &[fog_a, f_zmax]);
+            let persp_div = b.emit_res(op::F_DIV, f32_ty, &[a_zmax, safe_denom]);
+            let a_ge0 = b.emit_res(op::F_ORD_GREATER_THAN_EQUAL, bool_ty, &[fog_a, f0]);
+            let persp_zero = b.emit_res(op::SELECT, f32_ty, &[a_ge0, f1, f0]);
+            b.emit_res(op::SELECT, f32_ty, &[denom_z, persp_zero, persp_div])
+        };
+
+        if pk.fog_range_enabled {
+            let range_word = b.extract(u32_ty, fpb, 2);
+            let p_rk0 = b.access_chain(ptr_ubo_vec4, ubo_var, &[c12_i, c0_i]);
+            let rk0 = b.load(vec4_ty, p_rk0);
+            let p_rk1 = b.access_chain(ptr_ubo_vec4, ubo_var, &[c12_i, c1_i]);
+            let rk1 = b.load(vec4_ty, p_rk1);
+            let p_rk2 = b.access_chain(ptr_ubo_vec4, ubo_var, &[c12_i, c2_i]);
+            let rk2 = b.load(vec4_ty, p_rk2);
+            let inv_vp_wd = b.extract(f32_ty, rk2, 2);
+            let inv_scale = b.extract(f32_ty, rk2, 3);
+
+            let center_biased = bitfield_u32(&mut b, range_word, 1, 0xFFFF);
+            let center_u_f = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[center_biased]);
+            let f512 = b.const_f32(512.0);
+            let center_f = b.emit_res(op::F_SUB, f32_ty, &[center_u_f, f512]);
+            let x_1x = b.emit_res(op::F_MUL, f32_ty, &[fc_x, inv_scale]);
+            let dx = b.emit_res(op::F_SUB, f32_ty, &[x_1x, center_f]);
+            let offset = b.emit_res(op::F_MUL, f32_ty, &[dx, inv_vp_wd]);
+            let abs_off = b.glsl(f32_ty, enums::GLSL_FABS, &[offset]);
+            let f9 = b.const_f32(9.0);
+            let abs_off_9 = b.emit_res(op::F_MUL, f32_ty, &[abs_off, f9]);
+            let fi_raw = b.emit_res(op::F_SUB, f32_ty, &[f9, abs_off_9]);
+            let fi = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[fi_raw, f0, f9]);
+            let lo_u_raw = b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[fi]);
+            let lo_u = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[lo_u_raw, c0_u, c8_u]);
+            let hi_u = b.emit_res(op::I_ADD, u32_ty, &[lo_u, c1_u]);
+
+            let ks = [
+                b.extract(f32_ty, rk0, 0),
+                b.extract(f32_ty, rk0, 1),
+                b.extract(f32_ty, rk0, 2),
+                b.extract(f32_ty, rk0, 3),
+                b.extract(f32_ty, rk1, 0),
+                b.extract(f32_ty, rk1, 1),
+                b.extract(f32_ty, rk1, 2),
+                b.extract(f32_ty, rk1, 3),
+                b.extract(f32_ty, rk2, 0),
+                b.extract(f32_ty, rk2, 1),
+            ];
+            let pick_k = |b: &mut SpvBuilder, idx_u: u32| -> u32 {
+                let mut cur = ks[9];
+                for (i, &kv) in ks.iter().enumerate().take(9) {
+                    let ci = b.const_u32(i as u32);
+                    let eq = b.emit_res(op::I_EQUAL, bool_ty, &[idx_u, ci]);
+                    cur = b.emit_res(op::SELECT, f32_ty, &[eq, kv, cur]);
+                }
+                cur
+            };
+            let k_lo = pick_k(&mut b, lo_u);
+            let k_hi = pick_k(&mut b, hi_u);
+            let hi_f = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[hi_u]);
+            let frac = b.emit_res(op::F_SUB, f32_ty, &[hi_f, fi]);
+            let one_m_frac = b.emit_res(op::F_SUB, f32_ty, &[f1, frac]);
+            let k_lo_f = b.emit_res(op::F_MUL, f32_ty, &[k_lo, frac]);
+            let k_hi_f = b.emit_res(op::F_MUL, f32_ty, &[k_hi, one_m_frac]);
+            let k = b.emit_res(op::F_ADD, f32_ty, &[k_lo_f, k_hi_f]);
+            let k_nz = b.emit_res(op::F_ORD_NOT_EQUAL, bool_ty, &[k, f0]);
+            let safe_k = b.emit_res(op::SELECT, f32_ty, &[k_nz, k, f1]);
+            let o2 = b.emit_res(op::F_MUL, f32_ty, &[offset, offset]);
+            let k2 = b.emit_res(op::F_MUL, f32_ty, &[safe_k, safe_k]);
+            let o2_k2 = b.emit_res(op::F_ADD, f32_ty, &[o2, k2]);
+            let rad = b.glsl(f32_ty, enums::GLSL_SQRT, &[o2_k2]);
+            let ratio = b.emit_res(op::F_DIV, f32_ty, &[rad, safe_k]);
+            let adj = b.emit_res(op::F_MUL, f32_ty, &[ze, ratio]);
+            ze = b.emit_res(op::SELECT, f32_ty, &[k_nz, adj, ze]);
+        }
+
+        let ze_sub = b.emit_res(op::F_SUB, f32_ty, &[ze, fog_c]);
+        let fog_lin = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[ze_sub, f0, f1]);
+        let fog_f = match pk.fog_type {
+            4 => {
+                let arg = b.emit_res(op::F_MUL, f32_ty, &[fneg8, fog_lin]);
+                let p = b.glsl(f32_ty, enums::GLSL_EXP2, &[arg]);
+                b.emit_res(op::F_SUB, f32_ty, &[f1, p])
+            }
+            5 => {
+                let l2 = b.emit_res(op::F_MUL, f32_ty, &[fog_lin, fog_lin]);
+                let arg = b.emit_res(op::F_MUL, f32_ty, &[fneg8, l2]);
+                let p = b.glsl(f32_ty, enums::GLSL_EXP2, &[arg]);
+                b.emit_res(op::F_SUB, f32_ty, &[f1, p])
+            }
+            6 => {
+                let inv = b.emit_res(op::F_SUB, f32_ty, &[f1, fog_lin]);
+                let arg = b.emit_res(op::F_MUL, f32_ty, &[fneg8, inv]);
+                b.glsl(f32_ty, enums::GLSL_EXP2, &[arg])
+            }
+            7 => {
+                let inv = b.emit_res(op::F_SUB, f32_ty, &[f1, fog_lin]);
+                let i2 = b.emit_res(op::F_MUL, f32_ty, &[inv, inv]);
+                let arg = b.emit_res(op::F_MUL, f32_ty, &[fneg8, i2]);
+                b.glsl(f32_ty, enums::GLSL_EXP2, &[arg])
+            }
+            _ => fog_lin,
+        };
+
+        let fcol_ptr = b.access_chain(ptr_ubo_vec4, ubo_var, &[c2_i]);
+        let fcol = b.load(vec4_ty, fcol_ptr);
+        let cur_rgb = b.shuffle(vec3_ty, final_col, final_col, &[0, 1, 2]);
+        let fcol_rgb = b.shuffle(vec3_ty, fcol, fcol, &[0, 1, 2]);
+        let fog_v3 = b.construct(vec3_ty, &[fog_f, fog_f, fog_f]);
+        let mixed = b.glsl(vec3_ty, enums::GLSL_FMIX, &[cur_rgb, fcol_rgb, fog_v3]);
+        let mr = b.extract(f32_ty, mixed, 0);
+        let mg = b.extract(f32_ty, mixed, 1);
+        let mb = b.extract(f32_ty, mixed, 2);
+        let ca = b.extract(f32_ty, final_col, 3);
+        final_col = b.construct(vec4_ty, &[mr, mg, mb, ca]);
+    }
+
+    // Step 6: Constant Destination Alpha (`BPMEM_DSTALPHA`)
+    if let Some(oc1) = out_col1 {
+        let p_fc = b.access_chain(ptr_ubo_vec4, ubo_var, &[c2_i]);
+        let fcol = b.load(vec4_ty, p_fc);
+        let dst_a = b.extract(f32_ty, fcol, 3);
+        let fr = b.extract(f32_ty, final_col, 0);
+        let fg = b.extract(f32_ty, final_col, 1);
+        let fb = b.extract(f32_ty, final_col, 2);
+        let col0_dst = b.construct(vec4_ty, &[fr, fg, fb, dst_a]);
+        b.store(out_col, col0_dst);
+        b.store(oc1, final_col);
+    } else if pk.dst_alpha_enable {
+        let p_fc = b.access_chain(ptr_ubo_vec4, ubo_var, &[c2_i]);
+        let fcol = b.load(vec4_ty, p_fc);
+        let dst_a = b.extract(f32_ty, fcol, 3);
+        let fr = b.extract(f32_ty, final_col, 0);
+        let fg = b.extract(f32_ty, final_col, 1);
+        let fb = b.extract(f32_ty, final_col, 2);
+        let col_out = b.construct(vec4_ty, &[fr, fg, fb, dst_a]);
+        b.store(out_col, col_out);
+    } else {
+        b.store(out_col, final_col);
+    }
+
+    let mut iface = Vec::with_capacity(4 + num_colors + num_uvs);
+    if let Some(ic0) = in_c0 {
+        iface.push(ic0);
+    }
+    if let Some(ic1) = in_c1 {
+        iface.push(ic1);
+    }
+    if let Some(fc_var) = frag_coord_var {
+        iface.push(fc_var);
+    }
+    iface.push(out_col);
+    if let Some(oc1) = out_col1 {
+        iface.push(oc1);
+    }
+    if let Some(fd_var) = frag_depth_var {
+        iface.push(fd_var);
+    }
+    iface.extend_from_slice(&in_uvs);
+
+    b.entry_point(enums::EXEC_FRAGMENT, main_id, "main", &iface);
+    b.exec_mode(main_id, enums::MODE_ORIGIN_UPPER_LEFT, &[]);
+    if pk.uses_early_fragment_tests() {
+        b.exec_mode(main_id, enums::MODE_EARLY_FRAGMENT_TESTS, &[]);
+    }
+    if frag_depth_var.is_some() {
+        b.exec_mode(main_id, enums::MODE_DEPTH_REPLACING, &[]);
+    }
+    b.finish()
 }
 
 #[allow(clippy::too_many_lines)]

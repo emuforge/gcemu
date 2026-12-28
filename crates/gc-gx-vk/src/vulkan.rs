@@ -18,7 +18,8 @@ use gc_types::TextureFilter;
 use crate::cache::{PipelineKey, load_pipeline_cache_bytes, save_pipeline_cache_bytes};
 use crate::shaders::{
     build_deinterlace_blit_spirv, build_efb_copy_tex_spirv, build_fxaa_compute_spirv,
-    build_specialized_fragment_spirv_with_caps, build_uber_fragment_spirv, build_uber_vertex_spirv,
+    build_specialized_fragment_spirv_with_caps, build_specialized_vertex_spirv,
+    build_uber_fragment_spirv, build_uber_vertex_spirv,
 };
 
 /// Dynamic UBO stride in bytes (aligned to 256 bytes, exceeding `sizeof(TevUniforms)` = 1056).
@@ -1460,21 +1461,36 @@ impl PipelineCompileCtx {
         key: &PipelineKey,
     ) -> Result<vk::Pipeline, String> {
         let use_dual_src = !key.is_uber && self.supports_dual_src_blend && key.uses_dual_src();
+        let spec_vert = if key.is_uber {
+            None
+        } else {
+            Some(create_shader_module(&self.device, &build_specialized_vertex_spirv(key))?)
+        };
         let spec_frag = if key.is_uber {
             None
         } else {
-            Some(create_shader_module(
+            match create_shader_module(
                 &self.device,
                 &build_specialized_fragment_spirv_with_caps(key, use_dual_src),
-            )?)
+            ) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    if let Some(vm) = spec_vert {
+                        // SAFETY: Clean up temporary vertex module on fragment creation error.
+                        unsafe { self.device.destroy_shader_module(vm, None) };
+                    }
+                    return Err(e);
+                }
+            }
         };
+        let vert_mod = spec_vert.unwrap_or(self.vert_uber_mod);
         let frag_mod = spec_frag.unwrap_or(self.frag_uber_mod);
         let entry = c"main";
 
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
-                .module(self.vert_uber_mod)
+                .module(vert_mod)
                 .name(entry),
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::FRAGMENT)
@@ -1629,6 +1645,10 @@ impl PipelineCompileCtx {
         // SAFETY: All pipeline create info references and shader modules are valid.
         let res =
             unsafe { self.device.create_graphics_pipelines(self.pipeline_cache, &[gp_info], None) };
+        if let Some(m) = spec_vert {
+            // SAFETY: Temporary shader module is no longer needed after pipeline creation.
+            unsafe { self.device.destroy_shader_module(m, None) };
+        }
         if let Some(m) = spec_frag {
             // SAFETY: Temporary shader module is no longer needed after pipeline creation.
             unsafe { self.device.destroy_shader_module(m, None) };

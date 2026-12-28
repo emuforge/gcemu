@@ -208,6 +208,8 @@ pub mod enums {
 
     /// ExecutionMode `OriginUpperLeft` (`7`).
     pub const MODE_ORIGIN_UPPER_LEFT: u32 = 7;
+    /// ExecutionMode `EarlyFragmentTests` (`9`).
+    pub const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
     /// ExecutionMode `DepthReplacing` (`12`).
     pub const MODE_DEPTH_REPLACING: u32 = 12;
     /// ExecutionMode `LocalSize` (`17`).
@@ -568,6 +570,15 @@ impl SpvBuilder {
         let mut ops = vec![id, ret_ty];
         ops.extend_from_slice(params);
         push_inst(&mut self.types_globals, op::TYPE_FUNCTION, &ops);
+        id
+    }
+
+    /// Emits `OpConstantTrue` or `OpConstantFalse`.
+    pub fn const_bool(&mut self, val: bool) -> u32 {
+        let ty = self.ty_bool();
+        let id = self.id();
+        let opcode = if val { op::CONSTANT_TRUE } else { op::CONSTANT_FALSE };
+        push_inst(&mut self.types_globals, opcode, &[ty, id]);
         id
     }
 

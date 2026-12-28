@@ -16,20 +16,23 @@ self-contained SPIR-V 1.3 (`0x0001_0300`, Vulkan 1.1 baseline) binary module bui
 structural validator. `shaders.rs` generates six shader families, all verified against Khronos
 `spirv-val --target-env vulkan1.1`:
 
-1. **Flipper GPU-XF Vertex Shader (`build_uber_vertex_spirv`):** Reads compact 64-byte
-   (1-cache-line) `RawGpuVertex` records (`set = 0, binding = 0`) decoded directly from the GP FIFO
-   into persistently mapped Vulkan memory by `CpState::decode_vertices_raw_slice` (bypassing CPU
-   `XfState::transform_vertex`, `InputVertex` staging, and worker-thread vertex `memcpy`
-   completely) and a unified NaN-proof `uvec4[]` `XfPool` SSBO (`set = 0, binding = 3`) addressed
-   per-vertex via `xf_hdr_off` (plus optional conditional fetch via `ext_off` when `NBT` normals
-   or `tex2..7` are present). Executes the full Flipper Transform Unit on the GPU:
-   modelview matrix skinning (`PosMatIdx`), perspective/orthographic projection into Vulkan NDC
-   (`0 <= z <= w`, inverted Y when `viewport.ht < 0`), line and point-sprite quad corner expansion,
-   conditional normal and NTB transformation, 2-channel 8-light Flipper hardware lighting (all
-   diffuse and attenuation modes + exact Flipper `(mat * (l + (l >> 7))) >> 8` integer modulation),
-   and 8-stage texture coordinate generation (Regular ST/STQ, Dual-Tex post-matrix with identity
-   skipping, Emboss bump mapping, Color0/Color1, `q == 0` handling, and BP `SU_SSIZE`/`SU_TSIZE`
-   scaling).
+1. **Flipper GPU-XF Vertex Shader (`build_uber_vertex_spirv`, `build_specialized_vertex_spirv`):**
+   Reads compact 64-byte (1-cache-line) `RawGpuVertex` records (`set = 0, binding = 0`) decoded
+   directly from the GP FIFO into persistently mapped Vulkan memory by
+   `CpState::decode_vertices_raw_slice` (bypassing CPU `XfState::transform_vertex`, `InputVertex`
+   staging, and worker-thread vertex `memcpy` completely) and a unified NaN-proof `uvec4[]`
+   `XfPool` SSBO (`set = 0, binding = 3`) addressed per-vertex via `xf_hdr_off` (plus optional
+   conditional fetch via `ext_off` when `NBT` normals or `tex2..7` are present). Executes the full
+   Flipper Transform Unit on the GPU: modelview matrix skinning (`PosMatIdx`),
+   perspective/orthographic projection into Vulkan NDC (`0 <= z <= w`, inverted Y when
+   `viewport.ht < 0`), line and point-sprite quad corner expansion, conditional normal and NTB
+   transformation, 2-channel 8-light Flipper hardware lighting (all diffuse and attenuation modes
+   + exact Flipper `(mat * (l + (l >> 7))) >> 8` integer modulation), and 8-stage texture
+   coordinate generation (Regular ST/STQ, Dual-Tex post-matrix with identity skipping, Emboss bump
+   mapping, Color0/Color1, `q == 0` handling, and BP `SU_SSIZE`/`SU_TSIZE` scaling). Specialized
+   pipelines emit only active color channels (`0..=2` `vec4`) and active texcoords (`0..=8`
+   `vec3`) matching the specialized fragment shader and omit inactive line/point corner, normal,
+   lighting, and texgen code.
 2. **Uber-Fragment (`build_uber_fragment_spirv`):** Precompiled at context creation so frame 1
    never stalls on shader compilation. Evaluates up to 4 indirect texturing stages (`BPMEM_IREF`,
    `RAS1_SS0`/`RAS1_SS1`, `IND_MTX 0..2`, `IND_CMD 0..15`, wrapping, and `BUMP_ALPHA` channels
@@ -42,11 +45,14 @@ structural validator. `shaders.rs` generates six shader families, all verified a
    (`FOG_RANGE`) fog across all 5 Flipper curves (`Lin`, `Exp`, `Exp2`, `BackExp`, `BackExp2`),
    and constant destination alpha (`BPMEM_DSTALPHA`, including dual-source `Index 1` blending when
    combined with `SrcAlpha`/`InvSrcAlpha` color blending).
-3. **Hybrid Async Specialized TEV Fragment (`build_specialized_fragment_spirv_with_caps`):**
-   Emits streamlined unrolled SPIR-V fragment shaders keyed by `PipelineKey` (exact active stage
-   count, dead-code elimination of disabled indirect texturing, compare mode, alpha test, fog,
-   dual-source output, and conditional `DepthReplacing` emission only when `ztex_op != 0 && !early_z`
-   so normal 3D draws preserve hardware Early-Z). At startup, `GpuWorker` pre-warms common Flipper
+3. **Dolphin-Style Hybrid Async Specialized TEV Fragment (`build_specialized_fragment_spirv_with_caps`):**
+   Emits pure-SSA, straight-line constant-folded SPIR-V fragment shaders keyed by `PipelineKey`
+   (including per-stage `TevStageUid` inputs/ops/bias/scale/clamp/dest, constant `texmap`/
+   `texcoord` direct `OpImageSampleImplicitLod`, compile-time `OpVectorShuffle` swap tables,
+   compile-time Flipper `KONST` fractions, algebraic folding of `ZERO`/`ONE` TEV inputs, exact
+   active alpha-test/fog/Z-texture/indirect ops, compact active varyings matching the specialized
+   vertex shader, and `OpExecutionMode EarlyFragmentTests` whenever `!ztex_depth_write &&
+   (alpha_test_mode == 0 || early_z)`). At startup, `GpuWorker` pre-warms common Flipper
    fixed-function ubershader permutations in a single batched `vkCreateGraphicsPipelines` call and
    spawns a background `"gc-gx-vk-pipe"` compiler thread with its own `VkPipelineCache`. On any new
    `PipelineKey` miss during gameplay, draws immediately render with the matching pre-warmed
@@ -94,7 +100,13 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   its own `xf_hdr_off`, `LastDrawState` compares only O(1) BP/viewport/texture/topology
   generations, merging consecutive display-list draws even across XF matrix, light, and material
   register changes into single `vkCmdDrawIndexed` calls without rebuilding `TevUniforms` or
-  querying `TextureCache`.
+  querying `TextureCache`. Secondary coalescing canonicalizes inactive TEV stages, unbound texture
+  slots, and disabled fog/ztex/indirect fields in `TevUniforms` and compares against
+  `MappedUboBuf::matches_slot(prev.ubo_idx, &uniforms)` directly. Inside `record_batch_ops`,
+  `GpuWorker` resolves interned `batch.pipeline_keys` once per batch, dirty-tracks `pipeline`,
+  `viewport`, `scissor`, and `(ds_gfx, dyn_off)` to eliminate redundant Vulkan state calls, and
+  uses `render_pass_clear` (`LOAD_OP_CLEAR`) when a full color+depth clear begins a render pass
+  after `EfbCopyToTex`.
 - **Direct 2x/4x+ Scanout, Pipelined Zero-Copy Presentation, & Snapshot Preservation:**
   - `GpuWorker` tracks `efb_alpha_opaque` across clears and draws (and `build_clear_cmd` forces
     clear alpha `1.0` for Flipper's alpha-less `RGB8_Z24` / `RGB565_Z16` EFB formats). When

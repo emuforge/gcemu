@@ -1005,7 +1005,7 @@ impl VkBatchCollector<'_> {
         }
 
         let key = PipelineKey::from_bp_with_prim(bp, primitive, !self.use_specialized);
-        let uniforms = build_tev_uniforms(xf, bp, self.render_scale);
+        let uniforms = build_tev_uniforms(xf, bp, &bound_textures, self.render_scale);
 
         let (x_off, y_off) = bp.scissor_offset();
         let vp_w = xf.viewport.wd.abs() * 2.0;
@@ -1028,28 +1028,28 @@ impl VkBatchCollector<'_> {
         );
 
         // Secondary coalescing check when an unrelated BP register changed without altering
-        // effective PipelineKey/TevUniforms/textures (checked BEFORE writing UBO slot!).
+        // effective PipelineKey/TevUniforms/textures (checked against `prev.ubo_idx` directly
+        // so reused earlier UBO slots also coalesce cleanly!).
         if let Some(&GxBatchOp::Draw(prev_idx)) = self.batch.ops.last() {
             let prev = &mut self.batch.draws[prev_idx];
             if prev.first_index.saturating_add(prev.index_count) == first_index
-                && prev.key == key
+                && self.batch.pipeline_keys[usize::from(prev.pipe_idx)] == key
                 && prev.bound_textures == bound_textures
                 && prev.viewport == viewport
                 && prev.depth_range == depth_range
                 && prev.scissor == scissor
-                && self.batch.ubo_buf.len() > 0
-                && prev.ubo_idx == (self.batch.ubo_buf.len() - 1) as u32
-                && self.batch.ubo_buf.last() == Some(&uniforms)
+                && self.batch.ubo_buf.matches_slot(prev.ubo_idx, &uniforms)
             {
                 prev.index_count = prev.index_count.saturating_add(index_count);
                 return;
             }
         }
 
+        let pipe_idx = self.batch.intern_pipeline_key(key);
         let ubo_idx = self.batch.ubo_buf.push_or_reuse(&uniforms);
         let draw_idx = self.batch.draws.len();
         self.batch.draws.push(GpuDrawCall {
-            key,
+            pipe_idx,
             ubo_idx,
             first_index,
             index_count,
@@ -2037,15 +2037,25 @@ fn emit_input_topology_indexed(
     }
 }
 
-fn build_tev_uniforms(xf: &XfState, bp: &BpState, render_scale: u32) -> TevUniforms {
+fn build_tev_uniforms(
+    xf: &XfState,
+    bp: &BpState,
+    bound_textures: &[BoundTexSlot; 8],
+    render_scale: u32,
+) -> TevUniforms {
     let mut u = TevUniforms::default();
+    let num_tev = bp.num_tev_stages().clamp(1, 16);
+    let num_ind = bp.num_ind_stages().min(4);
     let fog_p3 = bp.regs[reg::FOG_PARAM_3 as usize];
+    let fog_type = (fog_p3 >> 21) & 7;
     let num_tex_gens = (bp.num_tex_gens() as u32) & 0x0F;
     u.meta = [
-        bp.num_tev_stages() as u32,
-        bp.num_ind_stages() as u32,
+        num_tev as u32,
+        num_ind as u32,
         bp.regs[reg::ALPHA_COMPARE as usize],
-        ((fog_p3 >> 21) & 7) | (((fog_p3 >> 20) & 1) << 3) | (num_tex_gens << 4),
+        fog_type
+            | (if fog_type != 0 { ((fog_p3 >> 20) & 1) << 3 } else { 0 })
+            | (num_tex_gens << 4),
     ];
 
     let decode_f20 = |raw: u32| -> f32 {
@@ -2055,17 +2065,31 @@ fn build_tev_uniforms(xf: &XfState, bp: &BpState, render_scale: u32) -> TevUnifo
         f32::from_bits((sign << 31) | (exp << 23) | (mant << 12))
     };
     let y_flip = if xf.viewport.ht < 0.0 { -1.0 } else { 1.0 };
-    u.viewport_fog =
-        [y_flip, decode_f20(bp.regs[reg::FOG_PARAM_0 as usize]), decode_f20(fog_p3), 1.0];
+    let (fog_a, fog_c) = if fog_type != 0 {
+        (decode_f20(bp.regs[reg::FOG_PARAM_0 as usize]), decode_f20(fog_p3))
+    } else {
+        (0.0, 0.0)
+    };
+    u.viewport_fog = [y_flip, fog_a, fog_c, 1.0];
 
-    let fc = bp.regs[reg::FOG_COLOR as usize];
     let const_alpha_reg = bp.regs[reg::CONSTANT_ALPHA as usize];
-    u.fog_color = [
-        f32::from(((fc >> 16) & 0xFF) as u8) / 255.0,
-        f32::from(((fc >> 8) & 0xFF) as u8) / 255.0,
-        f32::from((fc & 0xFF) as u8) / 255.0,
-        f32::from((const_alpha_reg & 0xFF) as u8) / 255.0,
-    ];
+    let blend = bp.regs[reg::BLENDMODE as usize];
+    let dst_alpha_en = ((const_alpha_reg >> 8) & 1) != 0
+        && ((blend >> 4) & 1) != 0
+        && bp.pixel_format() == PixelFormat::Rgba6Z24;
+    let (fr, fg, fb) = if fog_type != 0 {
+        let fc = bp.regs[reg::FOG_COLOR as usize];
+        (
+            f32::from(((fc >> 16) & 0xFF) as u8) / 255.0,
+            f32::from(((fc >> 8) & 0xFF) as u8) / 255.0,
+            f32::from((fc & 0xFF) as u8) / 255.0,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let dst_a_f =
+        if dst_alpha_en { f32::from((const_alpha_reg & 0xFF) as u8) / 255.0 } else { 0.0 };
+    u.fog_color = [fr, fg, fb, dst_a_f];
 
     for i in 0..4 {
         for c in 0..4 {
@@ -2076,8 +2100,10 @@ fn build_tev_uniforms(xf: &XfState, bp: &BpState, render_scale: u32) -> TevUnifo
         u.swap_table[i] = [sw[0] as u32, sw[1] as u32, sw[2] as u32, sw[3] as u32];
     }
 
+    // Populate ONLY active TEV stages (`0..num_tev`) and active indirect stages (`0..num_ind`)
+    // so stale unused BP registers never break UBO deduplication or draw coalescing.
     let iref = bp.regs[reg::IREF as usize];
-    for s in 0..16 {
+    for s in 0..num_tev {
         let cc = bp.regs[reg::TEV_COLOR_ENV as usize + s * 2];
         let ac = bp.regs[reg::TEV_ALPHA_ENV as usize + s * 2];
         let tref = bp.regs[reg::TREF as usize + (s >> 1)];
@@ -2086,66 +2112,91 @@ fn build_tev_uniforms(xf: &XfState, bp: &BpState, render_scale: u32) -> TevUnifo
         let kc = u32::from(bp.konst_color_sel(s));
         let ka = u32::from(bp.konst_alpha_sel(s));
         u.stages[s] = [cc, ac, order, kc | (ka << 8)];
-        let (i_map, i_tc, i_sc) = if s < 4 {
+        if num_ind > 0 {
+            let (i_map, i_tc, i_sc) = if s < num_ind {
+                let tm = (iref >> (s * 6)) & 7;
+                let tc = (iref >> (s * 6 + 3)) & 7;
+                let scale_reg = bp.regs[reg::RAS1_SS0 as usize + (s >> 1)];
+                let sh = (s & 1) * 8;
+                let ss = (scale_reg >> sh) & 0x0F;
+                let ts = (scale_reg >> (sh + 4)) & 0x0F;
+                (tm, tc, ss | (ts << 8))
+            } else {
+                (0, 0, 0)
+            };
+            u.ind_stages[s] = [bp.regs[reg::IND_CMD as usize + s], i_map, i_tc, i_sc];
+        }
+    }
+    if num_ind > num_tev {
+        for s in num_tev..num_ind {
             let tm = (iref >> (s * 6)) & 7;
             let tc = (iref >> (s * 6 + 3)) & 7;
             let scale_reg = bp.regs[reg::RAS1_SS0 as usize + (s >> 1)];
             let sh = (s & 1) * 8;
             let ss = (scale_reg >> sh) & 0x0F;
             let ts = (scale_reg >> (sh + 4)) & 0x0F;
-            (tm, tc, ss | (ts << 8))
+            u.ind_stages[s] = [0, tm, tc, ss | (ts << 8)];
+        }
+    }
+
+    if num_ind > 0 {
+        for m in 0..3 {
+            let im = bp.ind_mtx(m);
+            let scale = 2.0f32.powi(im.scale() - 17);
+            u.ind_mtx[m * 2] = [
+                im.ma() as f32 / 1024.0,
+                im.mb() as f32 / 1024.0,
+                im.mc() as f32 / 1024.0,
+                im.md() as f32 / 1024.0,
+            ];
+            u.ind_mtx[m * 2 + 1] = [im.me() as f32 / 1024.0, im.mf() as f32 / 1024.0, scale, 0.0];
+        }
+    }
+
+    for (i, slot) in bound_textures.iter().enumerate() {
+        if slot.is_some() {
+            let tu = &bp.tex_units[i];
+            u.tex_inv_size[i] = [1.0 / (tu.width() as f32), 1.0 / (tu.height() as f32), 0.0, 0.0];
         } else {
-            (0, 0, 0)
-        };
-        u.ind_stages[s] = [bp.regs[reg::IND_CMD as usize + s], i_map, i_tc, i_sc];
+            u.tex_inv_size[i] = [0.0; 4];
+        }
     }
 
-    for m in 0..3 {
-        let im = bp.ind_mtx(m);
-        let scale = 2.0f32.powi(im.scale() - 17);
-        u.ind_mtx[m * 2] = [
-            im.ma() as f32 / 1024.0,
-            im.mb() as f32 / 1024.0,
-            im.mc() as f32 / 1024.0,
-            im.md() as f32 / 1024.0,
-        ];
-        u.ind_mtx[m * 2 + 1] = [im.me() as f32 / 1024.0, im.mf() as f32 / 1024.0, scale, 0.0];
-    }
-
-    for i in 0..8 {
-        let tu = &bp.tex_units[i];
-        u.tex_inv_size[i] = [1.0 / (tu.width() as f32), 1.0 / (tu.height() as f32), 0.0, 0.0];
-    }
-
-    let ztex1 = bp.regs[reg::ZTEX_1 as usize] & 0x00FF_FFFF;
     let ztex2 = bp.regs[reg::ZTEX_2 as usize];
-    u.ztex = [ztex1, ztex2 & 3, (ztex2 >> 2) & 3, u32::from(bp.early_z())];
-
-    let b_mag = bp.regs[reg::FOG_B_MAG as usize] & 0x00FF_FFFF;
-    let b_shift = bp.regs[reg::FOG_B_EXP as usize] & 0x1F;
-    let range_base = bp.regs[reg::FOG_RANGE as usize];
-    let range_en = ((range_base >> 10) & 1) != 0 && xf.viewport.wd != 0.0;
-    let center_biased = (((range_base & 0x3FF) as i32 - 342) + 512).clamp(0, 4095) as u32;
-    let blend = bp.regs[reg::BLENDMODE as usize];
-    let dst_alpha_en = ((const_alpha_reg >> 8) & 1) != 0
-        && ((blend >> 4) & 1) != 0
-        && bp.pixel_format() == PixelFormat::Rgba6Z24;
-    u.fog_params_b =
-        [b_mag, b_shift, u32::from(range_en) | (center_biased << 1), u32::from(dst_alpha_en)];
-
-    let mut ks = [0.0f32; 10];
-    for (idx, slot) in ks.iter_mut().enumerate() {
-        let word = bp.regs[reg::FOG_RANGE as usize + 1 + (idx / 2)];
-        let raw = if (idx & 1) == 0 { (word >> 12) & 0xFFF } else { word & 0xFFF };
-        *slot = (raw as f32 / 256.0) * 4.0;
+    let ztex_op = (ztex2 >> 2) & 3;
+    if ztex_op != 0 {
+        let ztex1 = bp.regs[reg::ZTEX_1 as usize] & 0x00FF_FFFF;
+        u.ztex = [ztex1, ztex2 & 3, ztex_op, u32::from(bp.early_z())];
     }
-    let inv_vp_wd = if xf.viewport.wd != 0.0 { 1.0 / xf.viewport.wd } else { 0.0 };
-    let inv_scale = 1.0 / (render_scale.max(1) as f32);
-    u.fog_range_k = [
-        [ks[0], ks[1], ks[2], ks[3]],
-        [ks[4], ks[5], ks[6], ks[7]],
-        [ks[8], ks[9], inv_vp_wd, inv_scale],
-    ];
+
+    let (b_mag, b_shift, range_word) = if fog_type != 0 {
+        let bm = bp.regs[reg::FOG_B_MAG as usize] & 0x00FF_FFFF;
+        let bs = bp.regs[reg::FOG_B_EXP as usize] & 0x1F;
+        let range_base = bp.regs[reg::FOG_RANGE as usize];
+        let range_en = ((range_base >> 10) & 1) != 0 && xf.viewport.wd != 0.0;
+        let center_biased = (((range_base & 0x3FF) as i32 - 342) + 512).clamp(0, 4095) as u32;
+        if range_en {
+            let mut ks = [0.0f32; 10];
+            for (idx, slot) in ks.iter_mut().enumerate() {
+                let word = bp.regs[reg::FOG_RANGE as usize + 1 + (idx / 2)];
+                let raw = if (idx & 1) == 0 { (word >> 12) & 0xFFF } else { word & 0xFFF };
+                *slot = (raw as f32 / 256.0) * 4.0;
+            }
+            let inv_vp_wd = if xf.viewport.wd != 0.0 { 1.0 / xf.viewport.wd } else { 0.0 };
+            let inv_scale = 1.0 / (render_scale.max(1) as f32);
+            u.fog_range_k = [
+                [ks[0], ks[1], ks[2], ks[3]],
+                [ks[4], ks[5], ks[6], ks[7]],
+                [ks[8], ks[9], inv_vp_wd, inv_scale],
+            ];
+            (bm, bs, 1 | (center_biased << 1))
+        } else {
+            (bm, bs, 0)
+        }
+    } else {
+        (0, 0, 0)
+    };
+    u.fog_params_b = [b_mag, b_shift, range_word, u32::from(dst_alpha_en)];
     u
 }
 
@@ -2194,7 +2245,7 @@ mod tests {
     use crate::shaders::{
         build_deinterlace_blit_spirv, build_efb_copy_tex_spirv, build_fxaa_compute_spirv,
         build_specialized_fragment_spirv, build_specialized_fragment_spirv_with_caps,
-        build_uber_fragment_spirv, build_uber_vertex_spirv,
+        build_specialized_vertex_spirv, build_uber_fragment_spirv, build_uber_vertex_spirv,
     };
     use crate::spv::validate_spirv_words;
 
@@ -2257,14 +2308,56 @@ mod tests {
         run_external_spirv_val("uber_frag", &uber_frag);
 
         let spec_key = PipelineKey::from_bp(&BpState::default(), false);
+        assert!(spec_key.uses_early_fragment_tests());
+        let spec_vert = build_specialized_vertex_spirv(&spec_key);
+        validate_spirv_words(&spec_vert).expect("specialized vertex SPIR-V invalid");
+        run_external_spirv_val("spec_vert", &spec_vert);
         let spec_frag = build_specialized_fragment_spirv(&spec_key);
         validate_spirv_words(&spec_frag).expect("specialized fragment SPIR-V invalid");
         run_external_spirv_val("spec_frag", &spec_frag);
+
+        // Specialized 1-stage TEX0 * RAS0 opaque shader with EarlyFragmentTests & compact varyings
+        let mut bp_fast = BpState::default();
+        bp_fast.write_reg(bp::reg::GENMODE, 1 | (1 << 4)); // 1 texgen, 1 color chan, 1 TEV stage
+        bp_fast.write_reg(bp::reg::TREF, 1 << 6); // tex0 on unit 0, ras0
+        bp_fast
+            .write_reg(bp::reg::TEV_COLOR_ENV, 15 | (10 << 4) | (8 << 8) | (15 << 12) | (1 << 19));
+        bp_fast.write_reg(
+            bp::reg::TEV_ALPHA_ENV,
+            (7 << 4) | (5 << 7) | (4 << 10) | (7 << 13) | (1 << 19),
+        );
+        let fast_key = PipelineKey::from_bp(&bp_fast, false);
+        assert!(fast_key.uses_early_fragment_tests());
+        let fast_vert = build_specialized_vertex_spirv(&fast_key);
+        let fast_frag = build_specialized_fragment_spirv(&fast_key);
+        validate_spirv_words(&fast_vert).expect("fast spec vertex invalid");
+        validate_spirv_words(&fast_frag).expect("fast spec frag invalid");
+        run_external_spirv_val("fast_spec_vert", &fast_vert);
+        run_external_spirv_val("fast_spec_frag", &fast_frag);
+
+        // Specialized alpha-test (dynamic GEqual && Always, AND Always-Fail mode)
+        let mut bp_atest = bp_fast.clone();
+        bp_atest.write_reg(bp::reg::ALPHA_COMPARE, 128 | (6 << 16) | (7 << 19));
+        let atest_key = PipelineKey::from_bp(&bp_atest, false);
+        assert_eq!(atest_key.alpha_test_mode, 2);
+        assert!(!atest_key.uses_early_fragment_tests());
+        let atest_frag = build_specialized_fragment_spirv(&atest_key);
+        validate_spirv_words(&atest_frag).expect("alpha test frag invalid");
+        run_external_spirv_val("atest_spec_frag", &atest_frag);
+
+        let mut bp_afail = bp_fast.clone();
+        bp_afail.write_reg(bp::reg::ALPHA_COMPARE, 0); // Never && Never -> Always Fail
+        let afail_key = PipelineKey::from_bp(&bp_afail, false);
+        assert_eq!(afail_key.alpha_test_mode, 1);
+        let afail_frag = build_specialized_fragment_spirv(&afail_key);
+        validate_spirv_words(&afail_frag).expect("alpha fail frag invalid");
+        run_external_spirv_val("afail_spec_frag", &afail_frag);
 
         let mut bp_ztex = BpState::default();
         bp_ztex.write_reg(bp::reg::ZTEX_2, (2 << 2) | 2); // U24 Replace, early_z = false
         let ztex_key = PipelineKey::from_bp(&bp_ztex, false);
         assert!(ztex_key.ztex_depth_write);
+        assert!(!ztex_key.uses_early_fragment_tests());
         let ztex_frag = build_specialized_fragment_spirv(&ztex_key);
         validate_spirv_words(&ztex_frag).expect("ztex fragment SPIR-V invalid");
         run_external_spirv_val("ztex_frag", &ztex_frag);
@@ -2281,18 +2374,24 @@ mod tests {
         validate_spirv_words(&efb_copy).expect("EFB-to-Texture compute SPIR-V invalid");
         run_external_spirv_val("efb_copy_comp", &efb_copy);
 
-        // Validate specialized shader with indirect texturing + TEV compare + fog + dual-src dst_alpha
+        // Validate specialized shader with indirect texturing + TEV compare + fog + range + dual-src dst_alpha
         let mut bp_full = BpState::default();
-        bp_full.write_reg(bp::reg::GENMODE, (1 << 16) | (1 << 10)); // 1 ind stage, 2 TEV stages
+        bp_full.write_reg(bp::reg::GENMODE, 2 | (2 << 4) | (1 << 16) | (1 << 10)); // 2 uv, 2 col, 1 ind, 2 TEV
         bp_full.write_reg(bp::reg::TEV_COLOR_ENV, 3 << 16); // compare mode
+        bp_full.write_reg(bp::reg::IND_CMD, (1 << 9) | (1 << 13)); // mtx 1 + wrap 256
         bp_full.write_reg(bp::reg::FOG_PARAM_3, 5 << 21); // Exp2 perspective fog
+        bp_full.write_reg(bp::reg::FOG_RANGE, (1 << 10) | 342); // fog range enabled
         bp_full.write_reg(bp::reg::ZCONTROL, 1); // Rgba6Z24
         bp_full.write_reg(bp::reg::BLENDMODE, 1 | (1 << 3) | (1 << 4) | (4 << 8) | (5 << 5));
         bp_full.write_reg(bp::reg::CONSTANT_ALPHA, (1 << 8) | 0x80);
-        let full_key = PipelineKey::from_bp(&bp_full, false);
+        let full_key = PipelineKey::from_bp_with_prim(&bp_full, Primitive::Points, false);
         assert!(full_key.has_indirect && full_key.has_tev_compare && full_key.uses_dual_src());
+        assert!(full_key.prim_has_corner && full_key.fog_range_enabled);
+        let full_vert = build_specialized_vertex_spirv(&full_key);
         let full_frag = build_specialized_fragment_spirv_with_caps(&full_key, true);
+        validate_spirv_words(&full_vert).expect("full specialized vertex SPIR-V invalid");
         validate_spirv_words(&full_frag).expect("full specialized fragment SPIR-V invalid");
+        run_external_spirv_val("full_spec_vert", &full_vert);
         run_external_spirv_val("full_spec_frag", &full_frag);
     }
 

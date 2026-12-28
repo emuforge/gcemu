@@ -93,19 +93,197 @@ pub type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 /// Fast internal hash set using [`FxBuildHasher`].
 pub type FxHashSet<K> = HashSet<K, FxBuildHasher>;
 
-/// Canonical key identifying a specialized Vulkan graphics pipeline for Flipper GX.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Compact 16-byte Dolphin-style per-stage TEV specialization descriptor
+/// (corresponding to Dolphin `pixel_shader_uid_data::stagehash[i]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TevStageUid {
+    /// Packed `TEV_COLOR_ENV` (`24` bits: `d, c, b, a, bias, op, clamp, scale, dest`).
+    pub cc: u32,
+    /// Packed `TEV_ALPHA_ENV` (`24` bits) with `rswap`/`tswap` bits (`0..4`) zeroed
+    /// because swap tables are resolved directly into `swaps`.
+    pub ac: u32,
+    /// Packed order: `texmap[2:0] | (texcoord[2:0] << 3) | (tex_en << 6) | (chan[2:0] << 7)`.
+    pub order: u16,
+    /// Packed konst selectors: `kc[4:0]` (only if used by `cc`) | `(ka[4:0] << 8)` (only if used by `ac`).
+    pub ksel: u16,
+    /// Resolved 4-channel swap tables: `ras_swap[7:0]` | `(tex_swap[7:0] << 8)` (`0xE4` = identity).
+    pub swaps: u16,
+    /// Reserved padding (always zero).
+    pub _pad: u16,
+    /// Packed 21-bit `IND_CMD` (only populated when `num_ind_stages > 0`).
+    pub ind_cmd: u32,
+}
+
+impl TevStageUid {
+    /// Zeroed stage descriptor (const-constructible for `to_uber_key`).
+    pub const ZERO: Self = Self { cc: 0, ac: 0, order: 0, ksel: 0, swaps: 0, _pad: 0, ind_cmd: 0 };
+
+    /// Identity 4-channel swap (`[0, 1, 2, 3]` -> `0 | (1<<2) | (2<<4) | (3<<6)`).
+    pub const IDENTITY_SWAP: u8 = 0xE4;
+
+    /// Returns whether texture sampling is enabled for this TEV stage.
+    #[inline]
+    #[must_use]
+    pub const fn tex_en(self) -> bool {
+        ((self.order >> 6) & 1) != 0
+    }
+
+    /// Returns the constant texture map unit (`0..=7`).
+    #[inline]
+    #[must_use]
+    pub const fn texmap(self) -> u8 {
+        (self.order & 7) as u8
+    }
+
+    /// Returns the constant texture coordinate index (`0..=7`).
+    #[inline]
+    #[must_use]
+    pub const fn texcoord(self) -> u8 {
+        ((self.order >> 3) & 7) as u8
+    }
+
+    /// Returns the constant rasterized color channel (`0, 1, 5, 6, 7`).
+    #[inline]
+    #[must_use]
+    pub const fn chan(self) -> u8 {
+        ((self.order >> 7) & 7) as u8
+    }
+
+    /// Returns the constant color `KONST` selector (`0..=31`).
+    #[inline]
+    #[must_use]
+    pub const fn kc(self) -> u8 {
+        (self.ksel & 0x1F) as u8
+    }
+
+    /// Returns the constant alpha `KONST` selector (`0..=31`).
+    #[inline]
+    #[must_use]
+    pub const fn ka(self) -> u8 {
+        ((self.ksel >> 8) & 0x1F) as u8
+    }
+
+    /// Returns the resolved rasterized color swap mask (`r | (g<<2) | (b<<4) | (a<<6)`).
+    #[inline]
+    #[must_use]
+    pub const fn ras_swap(self) -> u8 {
+        (self.swaps & 0xFF) as u8
+    }
+
+    /// Returns the resolved texture sample swap mask (`r | (g<<2) | (b<<4) | (a<<6)`).
+    #[inline]
+    #[must_use]
+    pub const fn tex_swap(self) -> u8 {
+        ((self.swaps >> 8) & 0xFF) as u8
+    }
+}
+
+#[inline]
+const fn pack_swap_table(sw: [usize; 4]) -> u8 {
+    ((sw[0] as u8) & 3)
+        | (((sw[1] as u8) & 3) << 2)
+        | (((sw[2] as u8) & 3) << 4)
+        | (((sw[3] as u8) & 3) << 6)
+}
+
+#[inline]
+const fn cc_uses_input(cc: u32, id: u32) -> bool {
+    (cc & 15) == id || ((cc >> 4) & 15) == id || ((cc >> 8) & 15) == id || ((cc >> 12) & 15) == id
+}
+
+#[inline]
+const fn ac_uses_input(ac: u32, id: u32) -> bool {
+    ((ac >> 4) & 7) == id
+        || ((ac >> 7) & 7) == id
+        || ((ac >> 10) & 7) == id
+        || ((ac >> 13) & 7) == id
+}
+
+/// Evaluates Dolphin's compile-time alpha test pretest (`0 = Pass`, `1 = Fail`, `2 = Dynamic`).
+#[inline]
+const fn alpha_test_pretest(comp0: u32, comp1: u32, logic: u32) -> u8 {
+    match logic {
+        // AND
+        0 => {
+            if comp0 == 7 && comp1 == 7 {
+                0
+            } else if comp0 == 0 || comp1 == 0 {
+                1
+            } else {
+                2
+            }
+        }
+        // OR
+        1 => {
+            if comp0 == 7 || comp1 == 7 {
+                0
+            } else if comp0 == 0 && comp1 == 0 {
+                1
+            } else {
+                2
+            }
+        }
+        // XOR
+        2 => {
+            if (comp0 == 7 && comp1 == 0) || (comp0 == 0 && comp1 == 7) {
+                0
+            } else if (comp0 == 0 && comp1 == 0) || (comp0 == 7 && comp1 == 7) {
+                1
+            } else {
+                2
+            }
+        }
+        // XNOR
+        _ => {
+            if (comp0 == 7 && comp1 == 7) || (comp0 == 0 && comp1 == 0) {
+                0
+            } else if (comp0 == 7 && comp1 == 0) || (comp0 == 0 && comp1 == 7) {
+                1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+/// Canonical key identifying a specialized Vulkan graphics pipeline for Flipper GX
+/// (Dolphin `PixelShaderUid` + compact `VertexShaderUid` + fixed-function raster state).
+#[derive(Clone, Copy, Debug)]
 pub struct PipelineKey {
     /// Active TEV stage count (`1..=16`).
     pub num_tev_stages: u8,
+    /// Active vertex color channels interpolated from VS -> FS (`0..=2`).
+    pub num_color_chans: u8,
+    /// Active texcoord outputs interpolated from VS -> FS as `vec3` (`0..=8`).
+    pub num_tex_gens: u8,
+    /// Active indirect texture stages (`0..=4`).
+    pub num_ind_stages: u8,
+    /// True if vertex shader must emit line/point quad corner expansion (`Points`/`Lines`).
+    pub prim_has_corner: bool,
     /// True if indirect texturing stages are enabled (`num_ind_stages > 0`).
     pub has_indirect: bool,
     /// True if any active TEV stage uses compare mode (`c_bias == 3 || a_bias == 3`).
     pub has_tev_compare: bool,
-    /// True if alpha test can reject pixels (not `Always && Always`).
+    /// Alpha test pretest: `0` = Always Pass (no `OpKill`), `1` = Always Fail, `2` = Dynamic.
+    pub alpha_test_mode: u8,
+    /// Packed alpha compare ops (`comp0 | (comp1 << 3) | (logic << 6)`) when `alpha_test_mode == 2`.
+    pub alpha_test_ops: u8,
+    /// True if alpha test can reject pixels (`alpha_test_mode != 0`).
     pub alpha_test_enabled: bool,
+    /// Flipper `ZCompLoc` (`ZCONTROL[6]`): depth test before alpha test.
+    pub early_z: bool,
+    /// Active fog curve (`0` = disabled, `2` = Lin, `4` = Exp, `5` = Exp2, `6` = BackExp, `7` = BackExp2).
+    pub fog_type: u8,
+    /// True if fog projection is orthographic (`FOG_PARAM_3[20]`, only when `fog_type != 0`).
+    pub fog_ortho: bool,
+    /// True if fog range adjustment is enabled (`FOG_RANGE[10]`, only when `fog_type != 0`).
+    pub fog_range_enabled: bool,
     /// True if fog is enabled (`fog_type != 0`).
     pub fog_enabled: bool,
+    /// Z-texture operation (`0` = Disabled, `1` = Add, `2` = Replace).
+    pub ztex_op: u8,
+    /// Z-texture format (`0` = U8, `1` = U16, `2` = U24, only when `ztex_op != 0`).
+    pub ztex_fmt: u8,
     /// True if fragment shader writes `gl_FragDepth` via Z-texture (`ztex_op != 0 && !early_z`).
     pub ztex_depth_write: bool,
     /// Depth test enabled (`ZMODE[0]`).
@@ -136,8 +314,115 @@ pub struct PipelineKey {
     pub dst_alpha_enable: bool,
     /// Cull mode (`GENMODE[15:14]`, forced to `0` for points and lines).
     pub cull_mode: u8,
-    /// True if using the full 16-stage ubershader instead of specialized shader.
+    /// True if using the full 16-stage hybrid ubershader instead of specialized shader.
     pub is_uber: bool,
+    /// Indirect stage references (`texmap | (texcoord << 3)` for `0..num_ind_stages`).
+    pub ind_ref: [u8; 4],
+    /// Specialized per-stage TEV configurations (`0..num_tev_stages` active when `!is_uber`).
+    pub stages: [TevStageUid; 16],
+}
+
+impl PartialEq for PipelineKey {
+    fn eq(&self, other: &Self) -> bool {
+        if self.is_uber != other.is_uber
+            || self.depth_test != other.depth_test
+            || self.depth_write != other.depth_write
+            || self.depth_func != other.depth_func
+            || self.blend_enable != other.blend_enable
+            || self.blend_subtract != other.blend_subtract
+            || self.src_factor != other.src_factor
+            || self.dst_factor != other.dst_factor
+            || self.logic_op_enable != other.logic_op_enable
+            || self.logic_mode != other.logic_mode
+            || self.color_write != other.color_write
+            || self.alpha_write != other.alpha_write
+            || self.target_has_alpha != other.target_has_alpha
+            || self.dst_alpha_enable != other.dst_alpha_enable
+            || self.cull_mode != other.cull_mode
+        {
+            return false;
+        }
+        if self.is_uber {
+            return true;
+        }
+        if self.num_tev_stages != other.num_tev_stages
+            || self.num_color_chans != other.num_color_chans
+            || self.num_tex_gens != other.num_tex_gens
+            || self.num_ind_stages != other.num_ind_stages
+            || self.prim_has_corner != other.prim_has_corner
+            || self.has_indirect != other.has_indirect
+            || self.has_tev_compare != other.has_tev_compare
+            || self.alpha_test_mode != other.alpha_test_mode
+            || self.alpha_test_ops != other.alpha_test_ops
+            || self.early_z != other.early_z
+            || self.fog_type != other.fog_type
+            || self.fog_ortho != other.fog_ortho
+            || self.fog_range_enabled != other.fog_range_enabled
+            || self.ztex_op != other.ztex_op
+            || self.ztex_fmt != other.ztex_fmt
+            || self.ztex_depth_write != other.ztex_depth_write
+            || self.ind_ref != other.ind_ref
+        {
+            return false;
+        }
+        let n = usize::from(self.num_tev_stages).min(16);
+        self.stages[..n] == other.stages[..n]
+    }
+}
+
+impl Eq for PipelineKey {}
+
+impl std::hash::Hash for PipelineKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let fixed_bits: u64 = u64::from(self.is_uber)
+            | (u64::from(self.depth_test) << 1)
+            | (u64::from(self.depth_write) << 2)
+            | (u64::from(self.depth_func) << 3)
+            | (u64::from(self.blend_enable) << 6)
+            | (u64::from(self.blend_subtract) << 7)
+            | (u64::from(self.src_factor) << 8)
+            | (u64::from(self.dst_factor) << 11)
+            | (u64::from(self.logic_op_enable) << 14)
+            | (u64::from(self.logic_mode) << 15)
+            | (u64::from(self.color_write) << 19)
+            | (u64::from(self.alpha_write) << 20)
+            | (u64::from(self.target_has_alpha) << 21)
+            | (u64::from(self.dst_alpha_enable) << 22)
+            | (u64::from(self.cull_mode) << 23);
+        state.write_u64(fixed_bits);
+        if self.is_uber {
+            return;
+        }
+        let shader_hdr: u64 = u64::from(self.num_tev_stages)
+            | (u64::from(self.num_color_chans) << 5)
+            | (u64::from(self.num_tex_gens) << 7)
+            | (u64::from(self.num_ind_stages) << 11)
+            | (u64::from(self.prim_has_corner) << 14)
+            | (u64::from(self.alpha_test_mode) << 15)
+            | (u64::from(self.alpha_test_ops) << 17)
+            | (u64::from(self.early_z) << 25)
+            | (u64::from(self.fog_type) << 26)
+            | (u64::from(self.fog_ortho) << 29)
+            | (u64::from(self.fog_range_enabled) << 30)
+            | (u64::from(self.ztex_op) << 31)
+            | (u64::from(self.ztex_fmt) << 33)
+            | (u64::from(self.ztex_depth_write) << 35);
+        state.write_u64(shader_hdr);
+        if self.num_ind_stages > 0 {
+            state.write_u32(u32::from_ne_bytes(self.ind_ref));
+        }
+        let n = usize::from(self.num_tev_stages).min(16);
+        for st in &self.stages[..n] {
+            state.write_u32(st.cc);
+            state.write_u32(st.ac);
+            state.write_u16(st.order);
+            state.write_u16(st.ksel);
+            state.write_u16(st.swaps);
+            if st.ind_cmd != 0 {
+                state.write_u32(st.ind_cmd);
+            }
+        }
+    }
 }
 
 impl PipelineKey {
@@ -152,25 +437,9 @@ impl PipelineKey {
     /// disabling face culling for `Points`, `Lines`, and `LineStrip` per Flipper hardware.
     #[must_use]
     pub fn from_bp_with_prim(bp: &BpState, prim: Primitive, is_uber: bool) -> Self {
-        let alpha_cmp = bp.regs[reg::ALPHA_COMPARE as usize];
-        let comp0 = (alpha_cmp >> 16) & 7;
-        let comp1 = (alpha_cmp >> 19) & 7;
-        let logic = (alpha_cmp >> 22) & 3;
-        let alpha_always = logic == 0 && comp0 == 7 && comp1 == 7;
-
-        let fog_type = (bp.regs[reg::FOG_PARAM_3 as usize] >> 21) & 7;
-        let ztex_op = (bp.regs[reg::ZTEX_2 as usize] >> 2) & 3;
         let zmode = bp.regs[reg::ZMODE as usize];
         let blend = bp.regs[reg::BLENDMODE as usize];
         let gen_mode = bp.regs[reg::GENMODE as usize];
-        let num_tev = bp.num_tev_stages();
-        let has_indirect = is_uber || bp.num_ind_stages() > 0;
-        let has_tev_compare = is_uber
-            || (0..num_tev).any(|s| {
-                let cc = bp.regs[reg::TEV_COLOR_ENV as usize + s * 2];
-                let ac = bp.regs[reg::TEV_ALPHA_ENV as usize + s * 2];
-                ((cc >> 16) & 3) == 3 || ((ac >> 16) & 3) == 3
-            });
 
         let blend_enable = (blend & 1) != 0;
         let logic_op_enable = !blend_enable && ((blend >> 1) & 1) != 0;
@@ -202,19 +471,156 @@ impl PipelineKey {
         };
         let logic_mode = if logic_op_enable { ((blend >> 12) & 0x0F) as u8 } else { 0 };
 
+        let prim_has_corner =
+            matches!(prim, Primitive::Lines | Primitive::LineStrip | Primitive::Points);
         let raw_cull = ((gen_mode >> 14) & 3) as u8;
-        let cull_mode = match prim {
-            Primitive::Lines | Primitive::LineStrip | Primitive::Points => 0,
-            _ => raw_cull,
-        };
+        let cull_mode = if prim_has_corner { 0 } else { raw_cull };
+
+        if is_uber {
+            return Self {
+                num_tev_stages: 16,
+                num_color_chans: 2,
+                num_tex_gens: 8,
+                num_ind_stages: 4,
+                prim_has_corner: true,
+                has_indirect: true,
+                has_tev_compare: true,
+                alpha_test_mode: 2,
+                alpha_test_ops: 0,
+                alpha_test_enabled: true,
+                early_z: false,
+                fog_type: 2,
+                fog_ortho: false,
+                fog_range_enabled: true,
+                fog_enabled: true,
+                ztex_op: 2,
+                ztex_fmt: 2,
+                ztex_depth_write: true,
+                depth_test,
+                depth_write,
+                depth_func,
+                blend_enable,
+                blend_subtract,
+                src_factor,
+                dst_factor,
+                logic_op_enable,
+                logic_mode,
+                color_write,
+                alpha_write,
+                target_has_alpha,
+                dst_alpha_enable,
+                cull_mode,
+                is_uber: true,
+                ind_ref: [0; 4],
+                stages: [TevStageUid::ZERO; 16],
+            };
+        }
+
+        let alpha_cmp = bp.regs[reg::ALPHA_COMPARE as usize];
+        let comp0 = (alpha_cmp >> 16) & 7;
+        let comp1 = (alpha_cmp >> 19) & 7;
+        let logic = (alpha_cmp >> 22) & 3;
+        let alpha_test_mode = alpha_test_pretest(comp0, comp1, logic);
+        let alpha_test_ops =
+            if alpha_test_mode == 2 { (comp0 | (comp1 << 3) | (logic << 6)) as u8 } else { 0 };
+
+        let fog_p3 = bp.regs[reg::FOG_PARAM_3 as usize];
+        let fog_type = ((fog_p3 >> 21) & 7) as u8;
+        let fog_ortho = fog_type != 0 && ((fog_p3 >> 20) & 1) != 0;
+        let fog_range_enabled =
+            fog_type != 0 && ((bp.regs[reg::FOG_RANGE as usize] >> 10) & 1) != 0;
+
+        let ztex2 = bp.regs[reg::ZTEX_2 as usize];
+        let ztex_op = ((ztex2 >> 2) & 3) as u8;
+        let ztex_fmt = if ztex_op != 0 { (ztex2 & 3) as u8 } else { 0 };
+        let early_z = bp.early_z();
+        let ztex_depth_write = ztex_op != 0 && !early_z;
+
+        let num_tev = bp.num_tev_stages().clamp(1, 16);
+        let num_color_chans = (((gen_mode >> 4) & 7).min(2)) as u8;
+        let num_tex_gens = (bp.num_tex_gens().min(8)) as u8;
+        let num_ind = bp.num_ind_stages().min(4);
+        let has_indirect = num_ind > 0;
+
+        let mut ind_ref = [0u8; 4];
+        if has_indirect {
+            let iref = bp.regs[reg::IREF as usize];
+            for (i, slot) in ind_ref.iter_mut().enumerate().take(num_ind) {
+                let tm = ((iref >> (i * 6)) & 7) as u8;
+                let tc_raw = ((iref >> (i * 6 + 3)) & 7) as u8;
+                let tc = if tc_raw < num_tex_gens { tc_raw } else { 0 };
+                *slot = tm | (tc << 3);
+            }
+        }
+
+        let swap_packed = [
+            pack_swap_table(bp.swap_table(0)),
+            pack_swap_table(bp.swap_table(1)),
+            pack_swap_table(bp.swap_table(2)),
+            pack_swap_table(bp.swap_table(3)),
+        ];
+
+        let mut stages = [TevStageUid::default(); 16];
+        let mut has_tev_compare = false;
+        for (s, dst) in stages.iter_mut().enumerate().take(num_tev) {
+            let cc = bp.regs[reg::TEV_COLOR_ENV as usize + s * 2] & 0x00FF_FFFF;
+            let raw_ac = bp.regs[reg::TEV_ALPHA_ENV as usize + s * 2] & 0x00FF_FFFF;
+            if ((cc >> 16) & 3) == 3 || ((raw_ac >> 16) & 3) == 3 {
+                has_tev_compare = true;
+            }
+            let ac = raw_ac & !0x0F;
+            let tref = bp.regs[reg::TREF as usize + (s >> 1)];
+            let odd = (s & 1) * 12;
+            let raw_order = (tref >> odd) & 0x3FF;
+            let tex_en = ((raw_order >> 6) & 1) != 0;
+            let texmap = if tex_en { (raw_order & 7) as u16 } else { 0 };
+            let raw_tc = ((raw_order >> 3) & 7) as u8;
+            let texcoord = if tex_en && raw_tc < num_tex_gens { u16::from(raw_tc) } else { 0 };
+            let raw_chan = ((raw_order >> 7) & 7) as u16;
+            let uses_ras = cc_uses_input(cc, 10) || cc_uses_input(cc, 11) || ac_uses_input(ac, 5);
+            let chan = if uses_ras { raw_chan } else { 7 };
+            let order = texmap | (texcoord << 3) | (u16::from(tex_en) << 6) | (chan << 7);
+
+            let kc = if cc_uses_input(cc, 14) { u16::from(bp.konst_color_sel(s)) } else { 0 };
+            let ka = if ac_uses_input(ac, 6) { u16::from(bp.konst_alpha_sel(s)) } else { 0 };
+            let ksel = kc | (ka << 8);
+
+            let ras_swap = if uses_ras && matches!(chan, 0 | 1) {
+                swap_packed[(raw_ac & 3) as usize]
+            } else {
+                TevStageUid::IDENTITY_SWAP
+            };
+            let tex_swap = if tex_en {
+                swap_packed[((raw_ac >> 2) & 3) as usize]
+            } else {
+                TevStageUid::IDENTITY_SWAP
+            };
+            let swaps = u16::from(ras_swap) | (u16::from(tex_swap) << 8);
+
+            let ind_cmd =
+                if has_indirect { bp.regs[reg::IND_CMD as usize + s] & 0x001F_FFFF } else { 0 };
+            *dst = TevStageUid { cc, ac, order, ksel, swaps, _pad: 0, ind_cmd };
+        }
 
         Self {
-            num_tev_stages: if is_uber { 16 } else { num_tev as u8 },
+            num_tev_stages: num_tev as u8,
+            num_color_chans,
+            num_tex_gens,
+            num_ind_stages: num_ind as u8,
+            prim_has_corner,
             has_indirect,
             has_tev_compare,
-            alpha_test_enabled: is_uber || !alpha_always,
-            fog_enabled: is_uber || fog_type != 0,
-            ztex_depth_write: is_uber || (ztex_op != 0 && !bp.early_z()),
+            alpha_test_mode,
+            alpha_test_ops,
+            alpha_test_enabled: alpha_test_mode != 0,
+            early_z,
+            fog_type,
+            fog_ortho,
+            fog_range_enabled,
+            fog_enabled: fog_type != 0,
+            ztex_op,
+            ztex_fmt,
+            ztex_depth_write,
             depth_test,
             depth_write,
             depth_func,
@@ -229,7 +635,9 @@ impl PipelineKey {
             target_has_alpha,
             dst_alpha_enable,
             cull_mode,
-            is_uber,
+            is_uber: false,
+            ind_ref,
+            stages,
         }
     }
 
@@ -243,6 +651,13 @@ impl PipelineKey {
             && (matches!(self.src_factor, 4 | 5) || matches!(self.dst_factor, 4 | 5))
     }
 
+    /// Returns true if `OpExecutionMode EarlyFragmentTests` should be emitted for
+    /// this specialized fragment shader (Dolphin `PixelShaderGen` `early_depth` rule).
+    #[must_use]
+    pub const fn uses_early_fragment_tests(&self) -> bool {
+        !self.is_uber && !self.ztex_depth_write && (self.alpha_test_mode == 0 || self.early_z)
+    }
+
     /// Returns the matching 16-stage TEV ubershader key sharing the exact same
     /// fixed-function rasterization, depth, blend, and logic-op state so an
     /// uncompiled specialized pipeline can immediately draw via the precompiled
@@ -251,12 +666,26 @@ impl PipelineKey {
     pub const fn to_uber_key(self) -> Self {
         Self {
             num_tev_stages: 16,
+            num_color_chans: 2,
+            num_tex_gens: 8,
+            num_ind_stages: 4,
+            prim_has_corner: true,
             has_indirect: true,
             has_tev_compare: true,
+            alpha_test_mode: 2,
+            alpha_test_ops: 0,
             alpha_test_enabled: true,
+            early_z: false,
+            fog_type: 2,
+            fog_ortho: false,
+            fog_range_enabled: true,
             fog_enabled: true,
+            ztex_op: 2,
+            ztex_fmt: 2,
             ztex_depth_write: true,
             is_uber: true,
+            ind_ref: [0; 4],
+            stages: [TevStageUid::ZERO; 16],
             ..self
         }
     }
