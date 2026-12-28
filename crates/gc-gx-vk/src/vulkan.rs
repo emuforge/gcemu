@@ -523,16 +523,61 @@ impl VkContext {
             let mem_fd = ash::khr::external_memory_fd::NAME;
             let sem_fd = ash::khr::external_semaphore_fd::NAME;
             let dma_buf = ash::ext::external_memory_dma_buf::NAME;
-            let sharing = has_ext(mem_fd) && has_ext(sem_fd);
-            if sharing {
+            let can_export_buf = |handle_type: vk::ExternalMemoryHandleTypeFlags,
+                                  usage: vk::BufferUsageFlags|
+             -> bool {
+                let info = vk::PhysicalDeviceExternalBufferInfo::default()
+                    .usage(usage)
+                    .handle_type(handle_type);
+                let mut ext_props = vk::ExternalBufferProperties::default();
+                // SAFETY: `physical` is valid and `info`/`ext_props` are valid Vulkan 1.1 structs.
+                unsafe {
+                    instance.get_physical_device_external_buffer_properties(
+                        physical,
+                        &info,
+                        &mut ext_props,
+                    );
+                }
+                ext_props
+                    .external_memory_properties
+                    .external_memory_features
+                    .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+            };
+            let can_export_sem = |handle_type: vk::ExternalSemaphoreHandleTypeFlags| -> bool {
+                let info =
+                    vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(handle_type);
+                let mut ext_props = vk::ExternalSemaphoreProperties::default();
+                // SAFETY: `physical` is valid and `info`/`ext_props` are valid Vulkan 1.1 structs.
+                unsafe {
+                    instance.get_physical_device_external_semaphore_properties(
+                        physical,
+                        &info,
+                        &mut ext_props,
+                    );
+                }
+                ext_props
+                    .external_semaphore_features
+                    .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
+            };
+            let sharing_usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC;
+            let dmabuf_usage =
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+            let sharing = has_ext(mem_fd)
+                && has_ext(sem_fd)
+                && can_export_buf(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD, sharing_usage)
+                && can_export_sem(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+            let dmabuf = has_ext(mem_fd)
+                && has_ext(dma_buf)
+                && can_export_buf(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, dmabuf_usage);
+            if sharing || dmabuf {
                 dev_exts.push(mem_fd.as_ptr());
+            }
+            if sharing {
                 dev_exts.push(sem_fd.as_ptr());
             }
-            let dmabuf = has_ext(mem_fd) && has_ext(dma_buf);
             if dmabuf {
-                if !sharing {
-                    dev_exts.push(mem_fd.as_ptr());
-                }
                 dev_exts.push(dma_buf.as_ptr());
             }
             (sharing, dmabuf)
@@ -1449,10 +1494,15 @@ impl PipelineCompileCtx {
         let ms = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
 
-        let depth_op = map_compare_op(key.depth_func);
+        // Always keep `depth_test_enable = true` (using `CompareOp::ALWAYS` + `depth_write = false`
+        // when Flipper `ZMODE[0] == 0`), which is semantically identical to `depthTestEnable = false`
+        // and avoids an ARM Mali Valhall (`Mali-G715`) hardware hang when `OpExecutionMode DepthReplacing`
+        // (`FragDepth`) executes with `depthTestEnable = false` on a depth-attached render pass.
+        let depth_op =
+            if key.depth_test { map_compare_op(key.depth_func) } else { vk::CompareOp::ALWAYS };
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(key.depth_test)
-            .depth_write_enable(key.depth_write)
+            .depth_test_enable(true)
+            .depth_write_enable(key.depth_test && key.depth_write)
             .depth_compare_op(depth_op);
 
         // Match Dolphin RenderState.cpp BlendingState::Generate exactly.
@@ -1678,11 +1728,13 @@ impl VkContext {
                     .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                     .line_width(1.0),
             );
+            let depth_op =
+                if key.depth_test { map_compare_op(key.depth_func) } else { vk::CompareOp::ALWAYS };
             depths.push(
                 vk::PipelineDepthStencilStateCreateInfo::default()
-                    .depth_test_enable(key.depth_test)
-                    .depth_write_enable(key.depth_write)
-                    .depth_compare_op(map_compare_op(key.depth_func)),
+                    .depth_test_enable(true)
+                    .depth_write_enable(key.depth_test && key.depth_write)
+                    .depth_compare_op(depth_op),
             );
 
             let color_update = key.color_write;

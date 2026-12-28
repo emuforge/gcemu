@@ -757,6 +757,7 @@ impl VulkanGxBackend {
         self.xf_cache.invalidate_batch();
         let replacement = self.recycle_rx.as_ref()?.recv().ok()?;
         let active = self.active_batch.as_mut()?;
+        active.pad_tail_for_idvs();
         Some(std::mem::replace(active, replacement))
     }
 }
@@ -902,6 +903,7 @@ impl VkBatchCollector<'_> {
         if self.batch.is_empty() {
             return;
         }
+        self.batch.pad_tail_for_idvs();
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
         let Ok(replacement) = self.recycle_rx.recv() else {
@@ -1229,6 +1231,7 @@ impl GxEventSink for VkBatchCollector<'_> {
 
             if needs_ram_sync {
                 let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
+                self.batch.pad_tail_for_idvs();
                 self.xf_cache.invalidate_batch();
                 let Ok(replacement) = self.recycle_rx.recv() else {
                     return;
@@ -1299,6 +1302,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             *self.efb_gpu_color_dirty = true;
             *self.efb_gpu_depth_dirty = true;
         }
+        self.batch.pad_tail_for_idvs();
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
         let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
@@ -4156,6 +4160,104 @@ mod tests {
             rgba3[f3_even] < 20 && rgba3[f3_even + 1] > 235 && rgba3[f3_even + 2] < 20,
             "Frame 3 GREEN after LOAD_OP_CLEAR mismatch: {:?}",
             &rgba3[f3_even..f3_even + 4]
+        );
+    }
+
+    #[test]
+    fn headless_vulkan_mali_idvs_zmode0_and_uber_11bit_tev_regression() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let mut vk_gx = shared_test_vk();
+        vk_gx.set_use_specialized_pipelines(false); // Exercise ubershader (`DepthReplacing` + `OpLoopMerge`)
+        let mut mem1 = vec![0u8; 0x20_0000];
+
+        let push_cp = |buf: &mut Vec<u8>, sub: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(sub);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val24: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.push(reg);
+            buf.push(((val24 >> 16) & 0xFF) as u8);
+            buf.push(((val24 >> 8) & 0xFF) as u8);
+            buf.push((val24 & 0xFF) as u8);
+        };
+        let push_xf = |buf: &mut Vec<u8>, base: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            let hdr = (((words.len() as u32) - 1) << 16) | u32::from(base);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let push_tev_reg = |buf: &mut Vec<u8>, idx: u8, rgba: [i16; 4]| {
+            let ra = (((rgba[3] as u32) & 0x7FF) << 12) | ((rgba[0] as u32) & 0x7FF);
+            let bg = (((rgba[1] as u32) & 0x7FF) << 12) | ((rgba[2] as u32) & 0x7FF);
+            push_bp(buf, 0xE0 + idx * 2, ra);
+            push_bp(buf, 0xE1 + idx * 2, bg);
+        };
+        let pack_tev_color = |a: u32, b: u32, c: u32, d: u32, clamp: u32| -> u32 {
+            (d & 0xF)
+                | ((c & 0xF) << 4)
+                | ((b & 0xF) << 8)
+                | ((a & 0xF) << 12)
+                | ((clamp & 1) << 19)
+        };
+        let pack_tev_alpha = |clamp: u32| -> u32 {
+            (7 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | ((clamp & 1) << 19)
+        };
+
+        // 1. Non-multiple-of-4 vertex count (3-vertex `0x90` triangle) + `ZMODE = 0` (`depth_test = false`)
+        //    under the ubershader (`DepthReplacing`) + 2-stage unclamped 11-bit signed TEV (`-200 + 150 = -50`,
+        //    then `-50 + 180 = 130` -> RGB `(130, 160, 100)`).
+        let mut fifo = Vec::new();
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0, 1],
+        );
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut fifo, xf::addr::COLOR_CHAN_0, &[1]);
+        push_xf(&mut fifo, xf::addr::ALPHA_CHAN_0, &[1]);
+        push_cp(&mut fifo, 0x50, (1 << 9) | (1 << 13));
+        push_cp(&mut fifo, 0x60, 0);
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (1 << 13) | (5 << 14) | (1 << 30));
+        push_bp(&mut fifo, bp::reg::ZCONTROL, 0);
+        push_bp(&mut fifo, bp::reg::ZMODE, 0); // depth_test = false!
+        push_bp(&mut fifo, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut fifo, bp::reg::TREF, 0);
+        push_tev_reg(&mut fifo, 1, [-200, -100, -50, 0]);
+        push_tev_reg(&mut fifo, 2, [180, 140, 90, 255]);
+        push_tev_reg(&mut fifo, 3, [150, 120, 60, 255]);
+        push_bp(&mut fifo, bp::reg::GENMODE, (1 << 4) | (1 << 10)); // 2 stages
+        push_bp(&mut fifo, bp::reg::TEV_COLOR_ENV, pack_tev_color(6, 15, 15, 2, 0));
+        push_bp(&mut fifo, bp::reg::TEV_ALPHA_ENV, pack_tev_alpha(1));
+        push_bp(&mut fifo, bp::reg::TEV_COLOR_ENV + 2, pack_tev_color(4, 15, 15, 0, 1));
+        push_bp(&mut fifo, bp::reg::TEV_ALPHA_ENV + 2, pack_tev_alpha(1));
+        fifo.push(0x90); // GX_DRAW_TRIANGLES (3 verts: non-multiple-of-4 IDVS packet)
+        fifo.extend_from_slice(&3u16.to_be_bytes());
+        for p in [[0.0f32, 0.8, -0.5], [-0.8, -0.8, -0.5], [0.8, -0.8, -0.5]] {
+            for x in p {
+                fifo.extend_from_slice(&x.to_be_bytes());
+            }
+            fifo.extend_from_slice(&[255, 255, 255, 255]);
+        }
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+        vk_gx.copy_efb_to_xfb(0, 640, 480);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w, h), (640, 480));
+        let center = (240 * 640 + 320) * 4;
+        assert_eq!(
+            &rgba[center..center + 4],
+            &[130, 160, 100, 255],
+            "Mali IDVS + ZMODE=0 + ubershader 11-bit signed TEV regression failed"
         );
     }
 }

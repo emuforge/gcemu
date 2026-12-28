@@ -300,11 +300,18 @@ fn emit_safe_div(b: &mut SpvBuilder, n: u32, d: u32) -> u32 {
 }
 
 /// Loads a 16-byte `uvec4` from the unified `XfPool` storage buffer (`set = 0, binding = 3`).
+///
+/// Clamps `word_idx` to `MAX_SLOT_XF_POOL_WORDS - 1` so speculative/padded vertex
+/// shader invocations (such as ARM Mali Valhall IDVS 4-wide/16-wide packets) can
+/// never trigger an out-of-bounds GPU MMU page fault.
 fn load_pool_uvec4(b: &mut SpvBuilder, xf_pool: u32, word_idx: u32) -> u32 {
+    let u32_ty = b.ty_u32();
     let uvec4_ty = b.ty_uvec4();
     let ptr_ty = b.ty_ptr(enums::SC_STORAGE_BUFFER, uvec4_ty);
     let c0_i = b.const_i32(0);
-    let p = b.access_chain(ptr_ty, xf_pool, &[c0_i, word_idx]);
+    let max_w = b.const_u32((crate::worker::MAX_SLOT_XF_POOL_WORDS as u32) - 1);
+    let safe_idx = b.glsl(u32_ty, enums::GLSL_UMIN, &[word_idx, max_w]);
+    let p = b.access_chain(ptr_ty, xf_pool, &[c0_i, safe_idx]);
     b.load(uvec4_ty, p)
 }
 
@@ -589,7 +596,10 @@ pub fn build_uber_vertex_spirv() -> Vec<u32> {
     b.store(out_c_vars[0], v4_zero);
     b.store(out_c_vars[1], v4_zero);
 
-    let idx = b.load(i32_ty, vtx_idx_var);
+    let idx_raw = b.load(i32_ty, vtx_idx_var);
+    let idx_u = b.emit_res(op::BITCAST, u32_ty, &[idx_raw]);
+    let max_vtx = b.const_u32((crate::worker::MAX_SLOT_VERTICES as u32) - 1);
+    let idx = b.glsl(u32_ty, enums::GLSL_UMIN, &[idx_u, max_vtx]);
 
     // Load compact 64-byte raw vertex attributes from binding 0
     let p_pos = b.access_chain(ptr_ssbo_vec3, vtx_ssbo, &[c0_i, idx, c0_i]);
@@ -2009,11 +2019,14 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>, emit_dual_src: bool) -
             reg_rgb
         };
 
+        // Compute dynamic [lo, hi] clamp bounds before a single `FClamp` so mobile
+        // compilers (ARM Mali Valhall) cannot fold a literal `FClamp(x, 0.0, 1.0)` into
+        // a `.sat` modifier on `res_rgb` across loop iterations when `clamp == 0`.
         let c_clamp = bitfield_u32(&mut b, cc, 19, 1);
         let do_c_clamp = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[c_clamp, c0_u]);
-        let clamped_01 = b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[res_rgb, v3_zero, v3_one]);
-        let clamped_11 = b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[res_rgb, v3_neg4, v3_pos4]);
-        res_rgb = select_vec(&mut b, 3, do_c_clamp, clamped_01, clamped_11);
+        let c_lo = select_vec(&mut b, 3, do_c_clamp, v3_zero, v3_neg4);
+        let c_hi = select_vec(&mut b, 3, do_c_clamp, v3_one, v3_pos4);
+        res_rgb = b.glsl(vec3_ty, enums::GLSL_FCLAMP, &[res_rgb, c_lo, c_hi]);
 
         let ac_d = bitfield_u32(&mut b, ac, 4, 7);
         let ac_c = bitfield_u32(&mut b, ac, 7, 7);
@@ -2061,9 +2074,9 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>, emit_dual_src: bool) -
 
         let a_clamp = bitfield_u32(&mut b, ac, 19, 1);
         let do_a_clamp = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[a_clamp, c0_u]);
-        let ac_01 = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[res_a, f0, f1]);
-        let ac_11 = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[res_a, fneg4, f4]);
-        res_a = b.emit_res(op::SELECT, f32_ty, &[do_a_clamp, ac_01, ac_11]);
+        let a_lo = b.emit_res(op::SELECT, f32_ty, &[do_a_clamp, f0, fneg4]);
+        let a_hi = b.emit_res(op::SELECT, f32_ty, &[do_a_clamp, f1, f4]);
+        res_a = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[res_a, a_lo, a_hi]);
 
         let c_dest = bitfield_u32(&mut b, cc, 22, 3);
         let a_dest = bitfield_u32(&mut b, ac, 22, 3);
@@ -2091,10 +2104,11 @@ fn build_fragment_spirv_inner(spec: Option<&PipelineKey>, emit_dual_src: bool) -
             b.store(rv, merged);
         }
 
-        if let Some((stage_var, cur_s, l_hdr, l_cont, l_merge)) = uber_loop {
+        if let Some((stage_var, _cur_s, l_hdr, l_cont, l_merge)) = uber_loop {
             b.emit(op::BRANCH, &[l_cont]);
             b.label(l_cont);
-            let next_s = b.emit_res(op::I_ADD, u32_ty, &[cur_s, c1_u]);
+            let cur_s_cont = b.load(u32_ty, stage_var);
+            let next_s = b.emit_res(op::I_ADD, u32_ty, &[cur_s_cont, c1_u]);
             b.store(stage_var, next_s);
             b.emit(op::BRANCH, &[l_hdr]);
             b.label(l_merge);

@@ -141,7 +141,22 @@ structural validator. `shaders.rs` generates six shader families, all verified a
     `LOAD_OP_CLEAR` TBDR clear render pass (`render_pass_clear`) for full color+depth post-copy
     clears, and full compute/transfer WAR barriers across `out_buf_a`, `out_buf_b`, and
     `prev_field_buf` for multi-EFB-copy + FXAA + Weave pipelines.
-  - Exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` (Linux desktop and
-    Android OpenGL ES 3.2 `GL_EXT_memory_object_fd` zero-copy sharing) and Linux DMA-BUF 4-slot
-    rings, falls back cleanly to host readback on macOS Metal (`Video::sharing == None`), and
-    falls back gracefully to `SoftwareGx` when no Vulkan 1.1+ ICD is available.
+  - **ARM Mali Valhall (`Mali-G715`) hardware/compiler hardening:**
+    - Always keeps `depth_test_enable = true` (using `CompareOp::ALWAYS` with `depth_write = false`
+      when Flipper `ZMODE[0] == 0`), avoiding a Mali Valhall hang when `OpExecutionMode DepthReplacing`
+      (`FragDepth`) executes with `depthTestEnable = false` on a depth-attached render pass.
+    - Clamps `VertexIndex` and every `XfPool` SSBO load with `GLSL_UMIN` in
+      `build_uber_vertex_spirv` and pads `GxFrameBatch::vertices` to 16-vertex boundaries
+      (`pad_tail_for_idvs`) so Mali Valhall IDVS 4-wide/16-wide vertex packets never read
+      uninitialized `xf_hdr_off` words past `max_vertex_index` into out-of-bounds GPU memory.
+    - Selects dynamic `[lo, hi]` TEV clamp bounds (`[0, 1]` vs `[-4, 4]`) before a single
+      `GLSL_FCLAMP` (and reloads the loop stage counter in `l_cont`) so Mali Valhall's `.sat`
+      peephole pass cannot clamp negative 11-bit signed TEV intermediates to `0.0` across loop
+      iterations.
+    - Queries Vulkan 1.1 `vkGetPhysicalDeviceExternalBufferProperties` and
+      `vkGetPhysicalDeviceExternalSemaphoreProperties` for `EXPORTABLE` support before enabling
+      `supports_sharing` (`OPAQUE_FD`) or `supports_dmabuf` (`DMA_BUF_EXT`), preventing
+      `VK_ERROR_INVALID_EXTERNAL_HANDLE` on Android Mali drivers.
+  - Exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` (when `EXPORTABLE`),
+    Linux DMA-BUF 4-slot rings, and macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` 4-slot rings,
+    and falls back gracefully to host readback or `SoftwareGx` when unavailable.

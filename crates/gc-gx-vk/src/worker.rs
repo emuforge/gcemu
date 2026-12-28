@@ -337,6 +337,26 @@ impl GxFrameBatch {
         self.ops.is_empty() && self.texture_uploads.is_empty()
     }
 
+    /// Pads the tail of `vertices` up to the next 16-vertex boundary with a copy of
+    /// the last valid vertex so mobile TBDR GPUs whose IDVS vertex shader executes
+    /// in 4-wide/16-wide packets (such as ARM Mali Valhall) never read uninitialized
+    /// `xf_hdr_off` or `pos` words from trailing lanes past `max_vertex_index`.
+    pub(crate) fn pad_tail_for_idvs(&mut self) {
+        let len = self.vertices.len();
+        if len == 0 {
+            return;
+        }
+        let target = len.next_multiple_of(16).min(MAX_SLOT_VERTICES);
+        if target > len {
+            let last = self.vertices.as_slice()[len - 1];
+            let pad_n = target - len;
+            let spare = self.vertices.spare_slice_mut();
+            let n = pad_n.min(spare.len());
+            spare[..n].fill(last);
+            self.vertices.advance_len(n);
+        }
+    }
+
     fn destroy_buffers(self, ctx: &VkContext) {
         ctx.destroy_buffer(self.vertices.into_buffer());
         ctx.destroy_buffer(self.indices.into_buffer());
