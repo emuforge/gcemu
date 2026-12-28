@@ -34,7 +34,7 @@ Every hardware subsystem has its own crate, shared interfaces in `gc-types`, ver
   analog L/R triggers and digital clicks, 16 flat settings with `dsp = LLE` default, multi-disc
   swapping, embedded studio-lit indigo GameCube controller SVG/layout, and Linux/macOS/Windows/
   Android packaging; [Using gcemu](using.md)).
-- `apps/gcemu-core`: Dual-ABI live core `cdylib` exporting both `forge-c` v0.6 (`emuforge_*`
+- `apps/gcemu-core`: Dual-ABI live core `cdylib` exporting both `forge-c` v0.7 (`emuforge_*`
   including zero-copy GPU frame handles and disc streaming) and `libretro` (`retro_*`) with
   embedded controller art, icon, and canonical `identify`.
 - `apps/gcemu-dev`: Headless developer runner implementing `info`, `run`, `verify`, and `hwtest`

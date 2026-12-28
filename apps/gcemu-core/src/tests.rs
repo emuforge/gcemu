@@ -100,7 +100,7 @@ unsafe extern "C" fn test_map_pixels(
 #[test]
 fn emuforge_hello_and_assets_expose_gamecube_metadata() {
     assert_eq!(emuforge_interface(), INTERFACE);
-    assert_eq!(INTERFACE, 6);
+    assert_eq!(INTERFACE, 7);
 
     let hello_ptr = emuforge_hello();
     assert!(!hello_ptr.is_null());
@@ -227,6 +227,8 @@ fn pace_own_memcard_savestate_and_reload_in_one_process() {
         accepts_iosurface_ring: None,
         show_iosurface_async: None,
         wait_iosurface: None,
+        accepts_hardware: None,
+        show_hardware: None,
     };
     // SAFETY: `session` and `host` are valid.
     assert_eq!(unsafe { emuforge_present(session, &raw const host) }, 1);
@@ -388,6 +390,8 @@ fn emuforge_present_streams_zero_copy_dmabuf_ring_on_vulkan() {
         accepts_iosurface_ring: None,
         show_iosurface_async: None,
         wait_iosurface: None,
+        accepts_hardware: None,
+        show_hardware: None,
     };
 
     // First present enables the DMA-BUF ring; poll until at least 4 async frames arrive

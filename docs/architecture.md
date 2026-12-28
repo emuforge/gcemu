@@ -152,7 +152,7 @@ Built on `forge-jit-memory` (`CodeMemory` W^X / `MAP_JIT` and 4 GiB `FastmemAren
   pushes frames through zero-copy GPU sharing (`Screen::share` / DMA-BUF / `IOSurface` /
   `AHardwareBuffer`) or triple-buffered RGBA, and publishes debounced off-UI-thread snapshots for
   Slot A and Slot B 16 MiB memory cards (`cards/slot_a.sav`, `cards/slot_b.sav`).
-- `apps/gcemu-core` exports both `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`emuforge_*` v0.6
+- `apps/gcemu-core` exports both `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`emuforge_*` v0.7
   ABI, including zero-copy GPU frame handles and disc streaming) and `libretro` (`retro_*` ABI)
   so `emuforge/frontend` and external front ends load `gcemu` dynamically with zero static core
   coupling.

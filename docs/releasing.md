@@ -21,7 +21,7 @@ Produced local release artifacts under `target/release/`:
 | Binary / Library | Crate | Purpose |
 |---|---|---|
 | `gcemu` (`.exe` on Windows) | `apps/gcemu` | Standalone Nintendo GameCube emulator (`--core`, `--control`, `--install-desktop`) |
-| `libgcemu_core.so` / `.dylib` / `gcemu_core.dll` | `apps/gcemu-core` | Dual-export `forge-c` v0.6 + `libretro` live core shared library (`emuforge_*` and `retro_*` exports + embedded assets) |
+| `libgcemu_core.so` / `.dylib` / `gcemu_core.dll` | `apps/gcemu-core` | Dual-export `forge-c` v0.7 + `libretro` live core shared library (`emuforge_*` and `retro_*` exports + embedded assets) |
 | `gcemu-dev` | `apps/gcemu-dev` | Headless developer CLI (`info`, `run`, `verify`, `--check-jit`, `--dump-frame`) |
 | `gcemu-lab` | `apps/gcemu-lab` | Unattended compatibility sweep and interactive lab (`forge-lab`) |
 

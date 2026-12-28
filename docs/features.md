@@ -7,13 +7,13 @@ emuforge core has, and emulates Nintendo GameCube hardware only. **State** is *d
 
 gcemu is a **live core** (`Pace::Own`, matching `ps2emu` and `xbemu`): it has no replay standard,
 so rewind, fast-forward, and deterministic movie tests are not in its base, and `apps/gcemu-core`
-exports both `forge-c` v0.6 and `libretro`.
+exports both `forge-c` v0.7 and `libretro`.
 
 ## The base
 
 | Feature | State |
 |---|---|
-| Standard wrapping: standalone (`apps/gcemu`), `--core`, `--control`, and `forge-c` v0.6 (`apps/gcemu-core`, with zero-copy GPU sharing and disc streaming) | done |
+| Standard wrapping: standalone (`apps/gcemu`), `--core`, `--control`, and `forge-c` v0.7 (`apps/gcemu-core`, with zero-copy GPU sharing and disc streaming) | done |
 | libretro (`retro_*` export in `apps/gcemu-core`) | done |
 | WebAssembly | not for this console: live core requiring Vulkan 1.1+ and native JITs |
 | Game loading straight from file or `ReadAt` stream (`.rvz`, `.wia`, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.dol`, `.elf`) and base CLI flags | done |

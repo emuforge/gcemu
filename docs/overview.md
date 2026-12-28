@@ -40,9 +40,9 @@ If somebody is missing or something is wrong in our attribution, please say so: 
   triggers + full-pull digital clicks + C-stick + rumble), and 16 MiB Slot A/B Memory Cards;
   pure-Rust RVZ/WIA/ISO/GCM/CISO/GCZ/DOL/ELF reader (`gc-dvd`); and built-in HLE IPL (`gc-ipl`)
   ([Architecture](architecture.md), [Status](status.md), [Performance](performance.md)).
-- **Standalone app, `forge-c` v0.6 live core, dev runner, and lab:** `apps/gcemu` (`Pace::Own`
+- **Standalone app, `forge-c` v0.7 live core, dev runner, and lab:** `apps/gcemu` (`Pace::Own`
   live core with brand-free logo, indigo GameCube controller SVG/layout, 16 flat settings,
   ten versioned savestate slots, and external Slot A/B memory cards preserved across savestates),
-  `apps/gcemu-core` (dual-export `forge-c` v0.6 + `libretro` shared library exporting 39 `emuforge_*` and 25 `retro_*` symbols),
+  `apps/gcemu-core` (dual-export `forge-c` v0.7 + `libretro` shared library exporting 39 `emuforge_*` and 25 `retro_*` symbols),
   `apps/gcemu-dev`, and `apps/gcemu-lab` ([Using gcemu](using.md), [Savestates](savestates.md),
   [Development](development.md)).
