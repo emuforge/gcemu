@@ -19,5 +19,5 @@ forge-disc.workspace = true
 forge-state.workspace = true
 gc-types.workspace = true
 lzma-rust2 = { version = "0.22", default-features = false, features = ["std"] }
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 sha1 = "0.10"

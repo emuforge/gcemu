@@ -27,5 +27,5 @@ gc-types.workspace = true
 
 [dev-dependencies]
 forge-disc.workspace = true
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 sha1 = "0.10"
