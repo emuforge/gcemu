@@ -235,6 +235,11 @@ impl DmabufRing {
         self.cursor = 0;
     }
 
+    pub(crate) fn has_capacity(&self, needed_bytes: u64) -> bool {
+        let aligned = needed_bytes.next_multiple_of(4096);
+        !self.slots.is_empty() && self.capacity_bytes >= aligned
+    }
+
     pub(crate) fn ensure_capacity(
         &mut self,
         vk: &VkContext,
@@ -346,6 +351,11 @@ impl IosurfaceRing {
         }
         self.dims = (0, 0);
         self.cursor = 0;
+    }
+
+    pub(crate) fn has_dimensions(&self, width: u32, height: u32) -> bool {
+        let target = (width.max(1), height.max(1));
+        !self.slots.is_empty() && self.dims == target
     }
 
     pub(crate) fn ensure_dimensions(

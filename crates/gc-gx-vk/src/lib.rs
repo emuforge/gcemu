@@ -348,6 +348,7 @@ pub struct VulkanGxBackend {
     xfb_scratch: XfbScratch,
     xfb_rgba_scratch: Vec<u8>,
     last_rgba: Vec<u8>,
+    last_rgba_valid: bool,
     last_width: u32,
     last_height: u32,
     odd_field: bool,
@@ -410,6 +411,7 @@ impl VulkanGxBackend {
             xfb_scratch: XfbScratch::default(),
             xfb_rgba_scratch: Vec::with_capacity((EFB_WIDTH as usize) * (EFB_HEIGHT as usize) * 4),
             last_rgba: vec![0u8; (init_w as usize) * (init_h as usize) * 4],
+            last_rgba_valid: true,
             last_width: init_w,
             last_height: init_h,
             odd_field: false,
@@ -487,6 +489,7 @@ impl VulkanGxBackend {
             xfb_scratch: &mut self.xfb_scratch,
             xfb_rgba_scratch: &mut self.xfb_rgba_scratch,
             last_rgba: &mut self.last_rgba,
+            last_rgba_valid: &mut self.last_rgba_valid,
             last_width: &mut self.last_width,
             last_height: &mut self.last_height,
             odd_field: &mut self.odd_field,
@@ -522,6 +525,7 @@ impl VulkanGxBackend {
             xfb_scratch: &mut self.xfb_scratch,
             xfb_rgba_scratch: &mut self.xfb_rgba_scratch,
             last_rgba: &mut self.last_rgba,
+            last_rgba_valid: &mut self.last_rgba_valid,
             last_width: &mut self.last_width,
             last_height: &mut self.last_height,
             odd_field: &mut self.odd_field,
@@ -822,19 +826,24 @@ impl GxBackend for VulkanGxBackend {
             self.last_width = w;
             self.last_height = h;
             self.last_rgba = rgba;
+            self.last_rgba_valid = true;
+            self.snapshot_dirty = false;
         }
     }
 
     fn readout_rgba(&mut self, out_rgba: &mut Vec<u8>) -> (u32, u32) {
-        if self.snapshot_dirty {
-            let out_buf = std::mem::take(&mut self.last_rgba);
+        if self.snapshot_dirty || !self.last_rgba_valid {
+            let out_buf = std::mem::take(out_rgba);
             let (tx, rx) = mpsc::sync_channel(1);
             if self.cmd_tx.send(GxCmd::ReadbackSnapshot { out_buf, reply: tx }).is_ok()
                 && let Ok(Ok((w, h, rgba))) = rx.recv()
             {
                 self.last_width = w;
                 self.last_height = h;
-                self.last_rgba = rgba;
+                *out_rgba = rgba;
+                self.snapshot_dirty = false;
+                self.last_rgba_valid = false;
+                return (self.last_width, self.last_height);
             }
             self.snapshot_dirty = false;
         }
@@ -869,6 +878,7 @@ impl GxBackend for VulkanGxBackend {
         self.last_height = 480 * scale;
         self.last_rgba.resize((self.last_width as usize) * (self.last_height as usize) * 4, 0);
         self.last_rgba.fill(0);
+        self.last_rgba_valid = true;
     }
 }
 
@@ -883,6 +893,7 @@ struct VkBatchCollector<'a> {
     xfb_scratch: &'a mut XfbScratch,
     xfb_rgba_scratch: &'a mut Vec<u8>,
     last_rgba: &'a mut Vec<u8>,
+    last_rgba_valid: &'a mut bool,
     last_width: &'a mut u32,
     last_height: &'a mut u32,
     odd_field: &'a mut bool,
@@ -1407,6 +1418,7 @@ impl GxEventSink for VkBatchCollector<'_> {
                 }
             }
             *self.last_rgba = rgba;
+            *self.last_rgba_valid = true;
         }
     }
 
@@ -2142,6 +2154,14 @@ fn build_clear_cmd(req: &EfbCopyRequest, bp: &BpState) -> EfbClearCmd {
     let gb = bp.regs[reg::CLEAR_GB as usize];
     let clear_z = bp.regs[reg::CLEAR_Z as usize] & 0x00FF_FFFF;
     let blend = bp.regs[reg::BLENDMODE as usize];
+    // Flipper RGB8_Z24 and RGB565_Z16 have no alpha plane (implicit 0xFF alpha); forcing
+    // clear alpha = 1.0 matches hardware semantics and keeps `efb_alpha_opaque` true for
+    // direct GPU scanout and EFB-to-Texture fast paths.
+    let clear_alpha = if bp.pixel_format() == PixelFormat::Rgba6Z24 {
+        f32::from(((ar >> 8) & 0xFF) as u8) / 255.0
+    } else {
+        1.0
+    };
     EfbClearCmd {
         left: req.src_left,
         top: req.src_top,
@@ -2151,7 +2171,7 @@ fn build_clear_cmd(req: &EfbCopyRequest, bp: &BpState) -> EfbClearCmd {
             f32::from((ar & 0xFF) as u8) / 255.0,
             f32::from(((gb >> 8) & 0xFF) as u8) / 255.0,
             f32::from((gb & 0xFF) as u8) / 255.0,
-            f32::from(((ar >> 8) & 0xFF) as u8) / 255.0,
+            clear_alpha,
         ],
         depth: (clear_z as f32) / 16_777_215.0,
         clear_color: ((blend >> 3) & 1) != 0 || ((blend >> 4) & 1) != 0,
@@ -4259,5 +4279,245 @@ mod tests {
             &[130, 160, 100, 255],
             "Mali IDVS + ZMODE=0 + ubershader 11-bit signed TEV regression failed"
         );
+    }
+
+    #[test]
+    fn headless_vulkan_4x_direct_bob_efb_tex_and_weave_switch() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+
+        let cfg = GxRenderConfig {
+            render_scale: 4,
+            fxaa: false,
+            deinterlace: DeinterlaceMode::Bob,
+            ..GxRenderConfig::default()
+        };
+        let mut vk_gx = match VulkanGxBackend::new(cfg) {
+            Ok(vk) => vk,
+            Err(e) => {
+                eprintln!("skipping 4x direct Bob Vulkan test: {e}");
+                return;
+            }
+        };
+        let mut mem1 = vec![0u8; 0x0040_0000];
+
+        let push_bp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_BP_REG);
+            fifo.extend_from_slice(&(((u32::from(r)) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+        let push_cp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_CP_REG);
+            fifo.push(r);
+            fifo.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_xf = |fifo: &mut Vec<u8>, addr: u16, words: &[u32]| {
+            fifo.push(opcode::LOAD_XF_REG);
+            fifo.extend_from_slice(&((words.len() as u16) - 1).to_be_bytes());
+            fifo.extend_from_slice(&addr.to_be_bytes());
+            for w in words {
+                fifo.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+
+        // 1. RGB8_Z24 frame at 4x: draw orange quad, EFB-to-Texture (Rgba8 full + Rgb565 half_scale
+        //    GPU-to-GPU image copy/blit fast paths), sample the half_scale EFB texture onto the
+        //    right half, then copy EFB -> XFB with `clear = 1` and `CLEAR_AR` alpha = 0 (must
+        //    keep `efb_alpha_opaque == true` on RGB8_Z24!).
+        let mut fifo = Vec::new();
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0, 1.0f32.to_bits(), 0, 1],
+        );
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut fifo, xf::addr::COLOR_CHAN_0, &[1]);
+        push_xf(&mut fifo, xf::addr::ALPHA_CHAN_0, &[1]);
+        push_xf(&mut fifo, xf::addr::NUM_TEX_GENS, &[1]);
+        push_xf(&mut fifo, xf::addr::TEX_MTX_INFO, &[5 << 7]); // direct tex0
+        push_cp(&mut fifo, 0x50, (1 << 9) | (1 << 13)); // pos + clr0
+        push_cp(&mut fifo, 0x60, 1); // tex0 direct
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (1 << 13) | (5 << 14) | (1 << 21) | (4 << 22));
+        push_bp(&mut fifo, bp::reg::ZCONTROL, 0); // RGB8_Z24
+        push_bp(&mut fifo, bp::reg::ZMODE, 1 | (7 << 1) | (1 << 4));
+        push_bp(&mut fifo, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut fifo, bp::reg::CLEAR_AR, 0x0000_0010); // alpha=0, R=16
+        push_bp(&mut fifo, bp::reg::CLEAR_GB, 0x0000_2030); // G=32, B=48
+        push_bp(&mut fifo, bp::reg::CLEAR_Z, 0x00FF_FFFF);
+        push_bp(&mut fifo, bp::reg::GENMODE, 1 | (1 << 4)); // 1 texgen, 1 color chan, 1 TEV stage
+        push_bp(&mut fifo, bp::reg::TREF, 0);
+        // Stage 0: output ras color (d = 10 = RASC)
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        // Draw solid orange quad covering the left half (x: -1..0, y: -1..1).
+        fifo.push(0x80); // QUADS
+        fifo.extend_from_slice(&4u16.to_be_bytes());
+        for (x, y) in [(-1.0f32, 1.0f32), (0.0, 1.0), (0.0, -1.0), (-1.0, -1.0)] {
+            for c in [x, y, -0.5] {
+                fifo.extend_from_slice(&c.to_be_bytes());
+            }
+            fifo.extend_from_slice(&[220, 110, 40, 255]);
+            fifo.extend_from_slice(&0.0f32.to_be_bytes());
+            fifo.extend_from_slice(&0.0f32.to_be_bytes());
+        }
+        // EFB-to-Texture copy of left half (320x480) -> half_scale Rgb565 (160x240) at 0x0010_0000.
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 319 | (479 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0010_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, (160 * 2) >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (4 << 4) | (1 << 10)); // Rgb565 + half_scale
+        // Bind that half_scale GPU EFB texture on unit 0 and draw it on the right half (x: 0..1).
+        push_bp(&mut fifo, bp::reg::SU_SSIZE, 159);
+        push_bp(&mut fifo, bp::reg::SU_SSIZE + 1, 239);
+        push_bp(&mut fifo, 0x80, 0); // TX_SETMODE0
+        push_bp(&mut fifo, 0x88, 159 | (239 << 10) | (4 << 20)); // TX_SETIMAGE0
+        push_bp(&mut fifo, 0x94, 0x0010_0000 >> 5); // TX_SETIMAGE3
+        push_bp(&mut fifo, bp::reg::TREF, 1 << 6); // enable texmap 0, texcoord 0
+        // Stage 0: output tex color (d = 8 = TEXC)
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            8 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (4 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        fifo.push(0x80); // QUADS
+        fifo.extend_from_slice(&4u16.to_be_bytes());
+        for (x, y, u, v) in [
+            (0.0f32, 1.0f32, 0.0f32, 0.0f32),
+            (1.0, 1.0, 1.0, 0.0),
+            (1.0, -1.0, 1.0, 1.0),
+            (0.0, -1.0, 0.0, 1.0),
+        ] {
+            for c in [x, y, -0.5] {
+                fifo.extend_from_slice(&c.to_be_bytes());
+            }
+            fifo.extend_from_slice(&[255, 255, 255, 255]);
+            fifo.extend_from_slice(&u.to_be_bytes());
+            fifo.extend_from_slice(&v.to_be_bytes());
+        }
+        // EFB-to-XFB copy (640x480) with `clear = 1`.
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 639 | (479 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0020_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 11) | (1 << 14)); // clear + XFB
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w, h), (640 * 4, 480 * 4));
+        let left_px = (((240 * 4) * (640 * 4) + (160 * 4)) as usize) * 4;
+        let right_px = (((240 * 4) * (640 * 4) + (480 * 4)) as usize) * 4;
+        assert_eq!(&rgba[left_px..left_px + 4], &[220, 110, 40, 255]);
+        assert_eq!(
+            &rgba[right_px..right_px + 4],
+            &[220, 110, 40, 255],
+            "4x half_scale GPU-to-GPU EFB-to-Texture blit mismatch"
+        );
+
+        // Repeat readout_rgba() without a new frame must return identical pixels (no lost staged slot).
+        let mut rgba_repeat = Vec::new();
+        let (rw, rh) = vk_gx.readout_rgba(&mut rgba_repeat);
+        assert_eq!((rw, rh), (w, h));
+        assert_eq!(&rgba_repeat[right_px..right_px + 4], &[220, 110, 40, 255]);
+
+        // 2. RGBA6_Z24 draw with alpha = 0 at 4x Bob: direct fast path must still force alpha = 255
+        //    on readout_rgba()!
+        let mut fifo2 = Vec::new();
+        push_bp(&mut fifo2, bp::reg::ZCONTROL, 1); // RGBA6_Z24
+        push_bp(&mut fifo2, bp::reg::TREF, 0);
+        push_bp(
+            &mut fifo2,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo2,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        fifo2.push(0x80);
+        fifo2.extend_from_slice(&4u16.to_be_bytes());
+        for (x, y) in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            for c in [x, y, -0.5] {
+                fifo2.extend_from_slice(&c.to_be_bytes());
+            }
+            fifo2.extend_from_slice(&[50, 180, 90, 0]); // alpha = 0!
+            fifo2.extend_from_slice(&0.0f32.to_be_bytes());
+            fifo2.extend_from_slice(&0.0f32.to_be_bytes());
+        }
+        push_bp(&mut fifo2, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo2, bp::reg::EFB_WH, 639 | (479 << 10));
+        push_bp(&mut fifo2, bp::reg::EFB_ADDR, 0x0020_0000 >> 5);
+        push_bp(&mut fifo2, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo2, bp::reg::TRIGGER_EFB_COPY, 1 << 14);
+        vk_gx.submit_fifo_with_mem(&fifo2, &mut mem1);
+
+        let (w2, h2) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w2, h2), (640 * 4, 480 * 4));
+        assert_eq!(
+            &rgba[left_px..left_px + 4],
+            &[50, 180, 90, 255],
+            "4x RGBA6_Z24 direct Bob readout must force opaque alpha = 255"
+        );
+
+        // 3. Live Bob -> Weave -> Bob switch must cleanly populate prev_field_buf in Weave mode.
+        vk_gx.set_config(GxRenderConfig { deinterlace: DeinterlaceMode::Weave, ..cfg });
+        vk_gx.submit_fifo_with_mem(&fifo2, &mut mem1);
+        let (w3, h3) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w3, h3), (640 * 4, 480 * 4));
+        vk_gx.set_config(cfg);
+        vk_gx.submit_fifo_with_mem(&fifo2, &mut mem1);
+        let (w4, h4) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w4, h4), (640 * 4, 480 * 4));
+        assert_eq!(&rgba[left_px..left_px + 4], &[50, 180, 90, 255]);
+
+        // 4. Pipelined 4x Linux DMA-BUF zero-copy presentation (Frame 1 fallback, Frame 2
+        //    pipelined directly inside CopyXfbGpuOnly, duplicate frame returning Ok(None),
+        //    and on-demand readout_rgba() reading from `last_dmabuf_snapshot`).
+        #[cfg(unix)]
+        if vk_gx.info.supports_dmabuf {
+            // Frame 1: activates dmabuf_active and copies staged frame.
+            let f1 = vk_gx
+                .present_dmabuf(640, 480, vec![])
+                .expect("present_dmabuf frame 1 failed")
+                .expect("expected dmabuf frame 1");
+            assert_eq!(f1.size, (640 * 4, 480 * 4));
+            // Frame 2: CopyXfbGpuOnly pipelines straight into DMA-BUF slot.
+            vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+            let f2 = vk_gx
+                .present_dmabuf(640, 480, vec![f1.id])
+                .expect("present_dmabuf frame 2 failed")
+                .expect("expected pipelined dmabuf frame 2");
+            assert_eq!(f2.size, (640 * 4, 480 * 4));
+            // Duplicate vblank with no new XFB copy rotates the ring with the last completed
+            // frame so 60 Hz streaming hosts keep delivering smoothly on static/30 FPS scenes.
+            let dup = vk_gx
+                .present_dmabuf(640, 480, vec![f2.id])
+                .expect("present_dmabuf duplicate frame failed")
+                .expect("expected repeated dmabuf frame on static vblank");
+            assert_eq!(dup.size, (640 * 4, 480 * 4));
+            assert_ne!(dup.id, f2.id);
+            // On-demand savestate/screenshot readout still sees Frame 2 from last_dmabuf_snapshot.
+            let mut snap_rgba = Vec::new();
+            let (sw, sh) = vk_gx.readout_rgba(&mut snap_rgba);
+            assert_eq!((sw, sh), (640 * 4, 480 * 4));
+            assert_eq!(&snap_rgba[right_px..right_px + 4], &[220, 110, 40, 255]);
+        }
     }
 }

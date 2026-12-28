@@ -52,11 +52,15 @@ structural validator. `shaders.rs` generates six shader families, all verified a
    `PipelineKey` miss during gameplay, draws immediately render with the matching pre-warmed
    ubershader (0 ms stall) while the background thread compiles the specialized pipeline and swaps
    it in seamlessly once ready; on shutdown, both caches merge into `<cache_dir>/vk-pipeline-cache.bin`.
-4. **GPU-Resident EFB-to-Texture Compute (`build_efb_copy_tex_spirv`):** `8x8` compute pass
-   converting raw EFB color (`R8G8B8A8_UNORM`) or depth (`D32_SFLOAT`) directly in GPU VRAM into
-   cached `R8G8B8A8_UNORM` textures, preserving exact alpha, channel swizzles (`R4`, `R8`, `RA4`,
-   `RA8`, `RGB565`, `RGB5A3`, `RGBA8`, `A8`, `G8`, `B8`, `RG8`, `GB8`), BT.601 `intensity_yuv`,
-   half-scale 2x2 box averaging, and depth formats with zero CPU readback or fence stall.
+4. **GPU-Resident EFB-to-Texture Fast Path & Compute (`record_efb_copy_to_tex`,
+   `build_efb_copy_tex_spirv`):** When copying EFB color in identity RGBA/RGB formats (`Rgba8` /
+   `Rgb5A3` when EFB alpha is preserved or opaque, or `Rgb565` when EFB alpha is opaque, with even
+   dimensions for `half_scale`), `record_efb_copy_to_tex` executes a single GPU-to-GPU
+   `vkCmdCopyImage` (full-size) or `vkCmdBlitImage` with `vk::Filter::LINEAR` (`half_scale`),
+   preserving hardware tile compression and avoiding all intermediate linear buffers and compute
+   barriers. All other formats (depth `D32_SFLOAT`, `R4`/`R8`/`RA4`/`RA8`/`A8`/`G8`/`B8`/
+   `RG8`/`GB8`, BT.601 `intensity_yuv`, or odd-sized half-scale copies) run the `8x8` compute pass
+   directly in GPU VRAM with zero CPU readback or fence stall.
 5. **Deinterlace and EFB-to-XFB Blit Compute (`build_deinterlace_blit_spirv`):** `8x8` compute
    pass supporting progressive copy, `Bob`, `Blend` (vertical 50/50 scanline blend), and `Weave`
    (interleaving current and previous field buffers), forcing opaque alpha (`0xFF`) to match
@@ -91,12 +95,29 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   generations, merging consecutive display-list draws even across XF matrix, light, and material
   register changes into single `vkCmdDrawIndexed` calls without rebuilding `TevUniforms` or
   querying `TextureCache`.
-- **XFB Snapshot Preservation & Async Pipelining:** `record_postprocess_copy` snapshots the
-  post-processed XFB output into `xfb_snapshot_buf` before any `post_clear` clears `efb_color`,
-  ensuring `PresentShared` and `PresentDmabuf` always display the complete frame (including 2D
-  HUD). Zero-copy presentation and `>1x`/FXAA runs submit XFB copies asynchronously
-  (`CopyXfbGpuOnly`) so GPU rendering overlaps with CPU/JIT and DSP execution, with lazy on-demand
-  snapshot readback for screenshots and savestates.
+- **Direct 2x/4x+ Scanout, Pipelined Zero-Copy Presentation, & Snapshot Preservation:**
+  - `GpuWorker` tracks `efb_alpha_opaque` across clears and draws (and `build_clear_cmd` forces
+    clear alpha `1.0` for Flipper's alpha-less `RGB8_Z24` / `RGB565_Z16` EFB formats). When
+    `DeinterlaceMode::Bob` (default progressive mode) and `!fxaa`, scanout completely bypasses
+    `out_buf_a`, `out_buf_b`, `cp_deint`, and `prev_field_buf`:
+    - **macOS `IOSurface`:** `CopyXfbGpuOnly` issues a single GPU-to-GPU
+      `vkCmdCopyImage(efb_color -> IOSurface VkImage)` directly on the active command buffer (safe
+      even for `RGBA6_Z24` because `video_metal.rs` forces `alpha = 1.0`) and stashes the in-flight
+      slot so `PresentIosurface` only waits on that already-in-flight fence with zero second
+      command buffer, zero second submit, and zero linear buffer round-trip.
+    - **Linux `DMA-BUF`:** `CopyXfbGpuOnly` copies directly into a free `DmabufRing` slot
+      (`vkCmdCopyImageToBuffer` in `Bob && !fxaa && efb_alpha_opaque`) on the same command buffer,
+      so `PresentDmabuf` only waits on that fence with zero second submit.
+    - **Unix `Shared` & Host Readback (`gcemu-dev`, Windows, Android):** Copies directly from
+      `efb_color` to `xfb_snapshot_buf` / `readback_buf` in a single pass; host readback forces
+      opaque `0xFF` alpha in-register only when `!efb_alpha_opaque`, and `VulkanGxBackend::readout_rgba`
+      writes directly into the caller's `out_rgba` buffer (eliminating a duplicate 20 MiB CPU
+      `memcpy` at 4x).
+  - `prev_field_buf` copies are skipped completely unless `DeinterlaceMode::Weave` is active.
+  - On-demand `ReadbackSnapshot` (for screenshots and savestates) reads cleanly from the staged
+    readback slot, `xfb_snapshot_buf`, `last_iosurface_snapshot`, or `last_dmabuf_snapshot`, and
+    static or 30 FPS even vblanks repeat the last completed ring slot into the next free slot so
+    60 Hz streaming hosts keep rotating smoothly without presenting a half-drawn EFB.
 - **On-Demand EFB CPU Peek, `PE_BBOX`, and Adaptive EFB-to-Texture MEM1 Sync:**
   - `VulkanGxBackend::read_efb32` and `write_efb32` track per-plane dirty flags
     (`efb_gpu_color_dirty`, `efb_gpu_depth_dirty`) and sync `efb_color` (`R8G8B8A8_UNORM`) or
