@@ -6,8 +6,8 @@ Gekko JIT stay decoupled and fast.
 
 ## Crate Dependency DAG
 
-gcemu splits the Nintendo GameCube into ten library crates and four application crates arranged in
-five strictly acyclic layers. Cross-crate communication goes exclusively through the frozen
+gcemu splits the Nintendo GameCube into eleven library crates and four application crates arranged
+in five strictly acyclic layers. Cross-crate communication goes exclusively through the frozen
 contracts in `gc-types`, enabling parallel subsystem development without circular dependencies or
 file collisions.
 
@@ -15,18 +15,20 @@ file collisions.
 Layer 0:  gc-types (clocks, map, irq, sched, pad, config, bus/dma/gx/dsp/dvd traits)
               |
 Layer 1:  gc-cpu    gc-dvd    gc-dsp    gc-gx    gc-ipl
-              \        |        |        |        /
-Layer 2:  gc-jit   gc-bus  (owns DI/DSP/GX/IPL)  gc-gx-vk
-              \        |                         /
+              \        |      /   \      |        /
+Layer 2:  gc-jit   gc-bus  gc-dsp-jit  gc-gx-vk
+              \        |      |          /
 Layer 3:            gc-core (Machine, forge-state savestates)
                        |
 Layer 4:  apps/gcemu   apps/gcemu-core   apps/gcemu-dev   apps/gcemu-lab
 ```
 
 - **`#![forbid(unsafe_code)]` everywhere except named crates:** Only `gc-jit` (executable code
-  emission on `forge-jit-memory`), `gc-gx-vk` (Vulkan 1.1+ FFI via `ash`), the Android `activity`
-  entry point in `apps/gcemu`, and the `forge_c::export!` FFI macro in `apps/gcemu-core` use
-  `unsafe`. Every `unsafe` block carries an explicit `// SAFETY:` comment.
+  emission and fastmem signal/VEH handling on `forge-jit-memory`), `gc-dsp-jit` (native Macronix
+  DSP code emission on `forge-jit-memory`), `gc-gx-vk` (Vulkan 1.1+ FFI via `ash`), the Android
+  `activity` / ADPF entry points in `apps/gcemu`, and the `forge_c::export!` / `libretro` FFI
+  macros in `apps/gcemu-core` use `unsafe`. Every `unsafe` block carries an explicit `// SAFETY:`
+  comment.
 - **Isolated local forge (`../gcemu-forge`):** During bring-up, `Cargo.toml` references the
   isolated local clone of `emuforge/forge` at `../gcemu-forge` so `repos/forge` remains untouched.
   GameCube-specific enhancements (thresholded analog L/R trigger pressure handling in `Controls`
@@ -89,48 +91,68 @@ Following the proven emuforge single-clock scheduler pattern (`ps2emu`, `n64emu`
 - **Interrupts:** All peripherals signal `PiIrq` lines into `gc-bus` (`PI_INTERRUPT_CAUSE` /
   `PI_INTERRUPT_MASK`), which asserts `Bus::external_irq_pending()` to Gekko (`MSR.EE`).
 - **Macronix DSP:** `gc-dsp` runs low-level Macronix DSP emulation with Dolphin's legal
-  `free_dsp_rom` v0.4 by default (`DspMode::Lle`), with optional GameCube DSP HLE (`DspMode::Hle`,
+  `free_dsp_rom` v0.4 by default (`DspMode::Lle`), accelerated by `gc-dsp-jit` on `x86_64` and
+  `AArch64` hosts when JIT CPU execution is active, with optional GameCube DSP HLE (`DspMode::Hle`,
   covering AX, Zelda, Card, Init, and GBA ucodes) selectable via setting.
+- **Disc streaming (`gc-dvd`):** `DiscImage` (driven through `DiscDrive`) reads ISO/GCM, CISO,
+  GCZ, and compressed RVZ/WIA images over any `ReadAt` random-access source (files, memory, or HTTP
+  Range/callback streams) backed by a bounded LRU block cache and sequential read-ahead, without
+  buffering full 1.4 GiB discs in RAM.
 - **Built-in HLE IPL:** `gc-ipl` boots discs and DOL/ELF executables directly (BS1/BS2,
   `OSLowMem`, Apploader, SRAM/RTC setup, and legal Droid Sans replacement Shift-JIS/ANSI fonts)
   with no proprietary Nintendo IPL ROM required.
 
-## Threaded Vulkan 1.1+ Renderer Plan (`gc-gx-vk`)
+## Threaded Vulkan 1.1+ Renderer (`gc-gx-vk`)
 
 Mirroring the proven `ps2-gs-vk` and `nx2-render` architecture:
 
-- **Dedicated render thread:** `gc-gx` parses CP FIFO commands and maintains authoritative state;
-  `gc-gx-vk` consumes recycled command/draw batches on a dedicated Vulkan worker thread with
-  1-frame async pipelining so GPU work overlaps the next frame's CPU emulation.
-- **Zero-stutter pure-Rust shader pipeline:** Pure-Rust SPIR-V generation for Flipper XF/TEV
-  programs backed by a hybrid ubershader fallback and disk-persisted `VkPipelineCache`, plus
-  extended dynamic state where available to minimize pipeline permutations.
+- **Dedicated render thread:** `gc-gx` parses CP FIFO commands and decodes compact 64-byte
+  `RawGpuVertex` records straight into 4 recycled host-visible mapped Vulkan slabs; `gc-gx-vk`
+  consumes batches on a dedicated Vulkan worker thread with async pipelining so GPU work overlaps
+  the next frame's CPU emulation.
+- **Dolphin-style specialized SPIR-V 1.3 + Hybrid Async Ubershaders:** Pure-Rust SPIR-V 1.3
+  emission (zero C/C++ shader compiler dependencies, validated by `spirv-val`) builds specialized
+  SSA fragment (`PixelShaderUid` with `OpExecutionMode EarlyFragmentTests` whenever early-Z is
+  valid) and compact-varying vertex (`VertexShaderUid`) pipelines on a background compiler thread,
+  using a compact looped TEV ubershader on cache misses with zero frame stalls and persisting
+  compiled pipelines to `vk-pipeline-cache.bin`.
 - **3D base enhancements:** 1x to 8x EFB internal resolution scaling, FXAA post-processing, 2x to
-  16x anisotropic filtering, hardware EFB-to-XFB / EFB-to-Texture / CPU EFB peek/poke support, and
-  optional deinterlacing (`Bob`/`Blend`/`Weave`) and texture filtering overrides.
+  16x anisotropic filtering, hardware GPU EFB-to-Texture compute copies, on-demand EFB color/Z24
+  CPU peek and `PE_BBOX`, and optional deinterlacing (`Bob`/`Blend`/`Weave`) and texture filtering
+  overrides.
 - **Cross-platform & zero-copy presentation:** MoltenVK portability (`VK_KHR_portability_subset`)
-  for macOS/iOS, plus Unix `VK_KHR_external_memory_fd` (`Screen::share`) and Linux DRM PRIME
-  dmabuf export for `emuserver-session` streaming, with automatic triple-buffered CPU RGBA8888
-  fallback everywhere.
+  with zero-copy macOS `IOSurface` (`VK_EXT_metal_objects`), Android `AHardwareBuffer` + `SYNC_FD`
+  zero-copy export, Linux `VK_KHR_external_memory_fd` (`Screen::share`) and DRM PRIME DMA-BUF
+  export for `emuserver-session` streaming, and automatic triple-buffered CPU RGBA8888 fallback
+  everywhere.
 
-## Native Gekko JIT Plan (`gc-jit`)
+## Native Gekko and Macronix DSP JITs (`gc-jit`, `gc-dsp-jit`)
 
-Built on `forge-jit-memory` (`CodeMemory` W^X / `MAP_JIT` and `FastmemArena`):
+Built on `forge-jit-memory` (`CodeMemory` W^X / `MAP_JIT` and 4 GiB `FastmemArena`):
 
-- **Targets:** Native `x86_64` (SSE2/AVX2 for Paired Singles) and `AArch64` (128-bit NEON for
-  Paired Singles) across Linux, macOS Apple Silicon, Windows, and Android.
-- **Design:** Ring-partitioned code cache (oldest-partition eviction without full flushes),
-  direct 2-way branch chaining and self-loop back-edges, register caching across hot blocks,
-  2-level exact-word SMC invalidation + `icbi` handling, hardware fastmem with masked MEM1
-  fallback, and `--check-jit` differential equivalence testing against `gc-cpu`.
+- **Targets:** Native `x86_64` (SSE2/FMA3/MOVBE) and `AArch64` (128-bit NEON, 4 KiB and 16 KiB
+  Apple Silicon host-page SMC protection) across Linux, macOS Apple Silicon, Windows (`+crt-static`
+  with masked software-fastmem fallback), and Android `arm64-v8a`.
+- **Gekko JIT (`gc-jit`):** 32 MiB ring-partitioned code cache, Hardware Fastmem with
+  async-signal-safe `SIGSEGV` fault redirection/backpatching, O(N) basic-block GPR/FPR `RegCache`,
+  4 KiB bulk inline WGP staging, `BLR` hardware RSB, inline `mftb`/`rfi`/`sc`/`mtmsr`/`HID0`,
+  direct C-ABI MMIO + Locked-L1 trampolines, 2-level exact-word SMC invalidation, and `--check-jit`
+  differential equivalence testing against `gc-cpu`.
+- **Macronix DSP JIT (`gc-dsp-jit`):** 2 MiB `CodeMemory` with 8,192-slot direct IRAM+IROM
+  dispatch, 118/125 `MainOp`s and all 25 `ExtOp`s natively compiled on both `x86_64` and `AArch64`,
+  self-looping `BLOOP`/`BLOOPI` burst kernels, inline IFX callbacks, and automatic `iram_gen`
+  invalidation.
 
 ## Live-Core App Architecture (`apps/gcemu` & `apps/gcemu-core`)
 
 `apps/gcemu` implements `forge_app::standalone::Console` as a `Pace::Own` live core:
 - A background emulation worker thread paces frames against `SoundFeed` audio consumption (with a
-  bounded wall-clock fallback when headless), pushes frames through a triple-buffered RGBA or
-  zero-copy Unix GPU-sharing mailbox, and publishes debounced off-UI-thread snapshots for Slot A
-  and Slot B 16 MiB memory cards (`cards/slot_a.sav`, `cards/slot_b.sav`).
-- `apps/gcemu-core` exports `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`emuforge_*` v0.2 ABI)
+  bounded wall-clock fallback when headless), uses dynamic `libandroid.so` ADPF
+  (`APerformanceHint`) + prime/big-core CPU affinity on Android to prevent mobile EAS throttling,
+  pushes frames through zero-copy GPU sharing (`Screen::share` / DMA-BUF / `IOSurface` /
+  `AHardwareBuffer`) or triple-buffered RGBA, and publishes debounced off-UI-thread snapshots for
+  Slot A and Slot B 16 MiB memory cards (`cards/slot_a.sav`, `cards/slot_b.sav`).
+- `apps/gcemu-core` exports both `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`emuforge_*` v0.6
+  ABI, including zero-copy GPU frame handles and disc streaming) and `libretro` (`retro_*` ABI)
   so `emuforge/frontend` and external front ends load `gcemu` dynamically with zero static core
   coupling.

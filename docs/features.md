@@ -6,17 +6,17 @@ emuforge core has, and emulates Nintendo GameCube hardware only. **State** is *d
 *planned*, or *not for this console* with the reason.
 
 gcemu is a **live core** (`Pace::Own`, matching `ps2emu` and `xbemu`): it has no replay standard,
-so rewind, fast-forward, and deterministic movie tests are not in its base, and it exports
-`forge-c` v0.2 from `apps/gcemu-core`.
+so rewind, fast-forward, and deterministic movie tests are not in its base, and `apps/gcemu-core`
+exports both `forge-c` v0.6 and `libretro`.
 
 ## The base
 
 | Feature | State |
 |---|---|
-| Standard wrapping: standalone (`apps/gcemu`), `--core`, `--control`, and `forge-c` v0.2 (`apps/gcemu-core`) | done |
-| libretro | planned, through forge's live-core adapter (no libretro dual-export; live core uses `forge-c`) |
+| Standard wrapping: standalone (`apps/gcemu`), `--core`, `--control`, and `forge-c` v0.6 (`apps/gcemu-core`, with zero-copy GPU sharing and disc streaming) | done |
+| libretro (`retro_*` export in `apps/gcemu-core`) | done |
 | WebAssembly | not for this console: live core requiring Vulkan 1.1+ and native JITs |
-| Game loading straight from file on the command line (`.rvz`, `.wia`, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.dol`, `.elf`) and base CLI flags | done |
+| Game loading straight from file or `ReadAt` stream (`.rvz`, `.wia`, `.iso`, `.gcm`, `.ciso`, `.gcz`, `.dol`, `.elf`) and base CLI flags | done |
 | Shared `forge-menu` overlay: pause, savestates, controls, flat settings, reset, and quit | done |
 | Window and fullscreen, aspect ratio (`4:3`, `Console`, `Stretch`, `16:9`), integer scaling, VSync, on-screen FPS, screenshots | done |
 | Sound output (32/48 kHz stereo resampled to 48 kHz host feed) and volume | done |
@@ -41,10 +41,10 @@ so rewind, fast-forward, and deterministic movie tests are not in its base, and 
 |---|---|
 | Disc images: `.rvz` (Zstd/Bzip2/LZMA/LZMA2/Purge + CC0-1.0 lossless RVZ packing), `.wia`, `.iso`, `.gcm`, `.ciso`, `.gcz`, and standalone `.dol` / `.elf` | done ([DVD](hw/dvd.md)) |
 | Gekko CPU (PowerPC 750CXe, 486 MHz): integer, FPU, Paired Singles (`ps_*`, `psq_*` + GQR0-7), BAT + Segment/Page MMU, 16 KiB Locked L1 + DMA, Write Gather Pipe, exceptions, DEC/TB | done ([CPU](hw/cpu.md)) |
-| Native `x86_64` (+ SSE2) and `AArch64` (+ NEON) Gekko JIT (`gc-jit`) on `forge-jit-memory` | started (architecture complete and verified; idle-loop and hot-opcode optimization in progress; [JIT](hw/jit.md)) |
+| Native `x86_64` (+ SSE2/FMA3) and `AArch64` (+ NEON) Gekko JIT (`gc-jit`) on `forge-jit-memory` | done ([JIT](hw/jit.md)) |
 | Unified 24 MiB MEM1 + 16 MiB ARAM bus, PI, MI, VI (NTSC 480i/480p, PAL 576i/PAL60 BT.601 YUV422 scanout), SI, EXI, AI, and DI | done ([Bus](hw/bus.md)) |
-| Flipper GX (CP FIFO, XF transform/lighting/texgen, BP 16-stage TEV combiner, PE 640x528 EFB, EFB copies/readback): exact 1x software renderer (`gc-gx`) and Vulkan 1.1+ threaded hardware renderer (`gc-gx-vk`) | done ([GX](hw/gx.md), [Vulkan GX](hw/gx-vk.md)) |
-| Macronix 16-bit DSP (81 MHz): hardware-accurate DSP LLE with legal `free_dsp_rom` v0.4 (default) plus optional GC-only DSP HLE (ROM, INIT, Zelda, AX, CARD, GBA ucodes), ARAM DMA, AI DMA, and DTK ADPCM | done ([DSP](hw/dsp.md)) |
+| Flipper GX (CP FIFO, XF transform/lighting/texgen, BP 16-stage TEV combiner, PE 640x528 EFB, EFB copies/readback): exact 1x software renderer (`gc-gx`) and Vulkan 1.1+ threaded hardware renderer (`gc-gx-vk`) with Dolphin-style specialized SPIR-V 1.3 shaders, hybrid async ubershaders, and zero-copy GPU sharing (Linux, macOS `IOSurface`, Android `AHardwareBuffer`) | done ([GX](hw/gx.md), [Vulkan GX](hw/gx-vk.md)) |
+| Macronix 16-bit DSP (81 MHz): hardware-accurate DSP LLE with legal `free_dsp_rom` v0.4 (default) accelerated by native `x86_64` and `AArch64` `gc-dsp-jit`, plus optional GC-only DSP HLE (ROM, INIT, Zelda, AX, CARD, GBA ucodes), ARAM DMA, AI DMA, and DTK ADPCM | done ([DSP](hw/dsp.md), [DSP JIT](hw/dsp-jit.md)) |
 | Built-in HLE IPL (`gc-ipl`): BS1/BS2 boot, `OSLowMem`, Apploader/DOL/ELF loading, SRAM/RTC init, and legal Apache-2.0 Droid Sans replacement Shift-JIS/ANSI fonts | done ([HLE IPL](hw/ipl.md)) |
 | Four-port GameCube controllers (buttons, Main Stick, C-Stick, analog L/R triggers with digital click, rumble) | done ([Controllers](hw/controllers.md)) |
 | Slot A and Slot B 16 MiB raw flash Memory Cards | done ([Bus](hw/bus.md)) |

@@ -8,7 +8,11 @@ and do not show.
 ## Measurement setup
 
 - **Date:** 2026-12-27
-- **Host:** Linux `x86_64` with NVIDIA GeForce RTX 3060 (Vulkan 1.1+).
+- **Hosts measured:**
+  - Linux `x86_64` with NVIDIA GeForce RTX 3060 (Vulkan 1.1+).
+  - macOS `arm64` Apple Silicon M2 (MoltenVK + `IOSurface` zero-copy).
+  - Android `arm64-v8a` Google Pixel 8 Pro (Tensor G3 Cortex-X3 + Mali-G715 Vulkan 1.3 +
+    `AHardwareBuffer` zero-copy + ADPF).
 - **Build:** `cargo build --release -p gcemu-dev` (`lto = "thin"`, `codegen-units = 1`).
 - **Workload:** Mario Kart: Double Dash!! (`GM4E01`, NTSC-U, `.rvz` Zstd 128 KiB chunks, read-only)
   used strictly as a repeatable benchmark workload spanning boot, Progressive Scan UI, 3D Lakitu
@@ -42,6 +46,7 @@ target/release/gcemu-dev verify /path/to/game.rvz --frames 60 --cpu interpreter 
 | 15 | `0168aa7` | `gc-gx`, `gc-gx-vk` | Shrunk `RawGpuVertex` 2.25x (`144 B -> 64 B`, spilling optional NBT/`tex2..7` into `XfPool`), decoded vertices directly into 4 recycled coherent mapped Vulkan slabs (eliminating `vtx`/`idx`/`xf`/`ubo` `memcpy` on `gc-gx-vk`), deduplicated `TevUniforms` UBOs, and replaced hot-path SipHash `HashMap`s with zero-dep `FxHasher` + 1-entry inline pipeline/descriptor caches | `spirv-val --target-env vulkan1.1` validates the 64B vertex shader and all 7 SPIR-V modules; Slot 0 1x/2x and Melee frame hashes match bit-for-bit; `SoftwareGx` keeps exact pinned `GXXB` shape hash |
 | 16 | `eb61296` | `gc-dsp-jit`, `gc-dsp` | Added direct C-ABI inline IFX callbacks + `DspLle::read_ifx_hot` (`0xFFD3`/`0xFFDD`), pinned `AC0`/`AC1` globally in `RSI`/`RDI`, added inline `emit_test_cond`, same-region `jmp rel32` block chaining, native `SI`/`$ST0..1`/`$SR`, and 8-way compile-time `SrMode` (`0xE000`) specialization for DRAM/COEF `AR3` and circular-WR FIR burst loops | 10/10 differential `gc-dsp-jit` tests and 120f/300f Slot 0 runs match `DspLle` bit-for-bit (`fb_hash = 0xC96E725493E245FF`, `128,128` / `320,320` 32 kHz audio samples); `DSP0` shape hash unchanged |
 | 17 | `fc7fdd2` | `gc-jit` | Stopped forcing interpreter on masked `ASYNC_EXCS` while `MSR.EE == 0`, hoisted `JitContext` sync across consecutive native exits, lowered `sc`, `MtmsrExit`, and `DMAU`/`MMCR*`/`PMC*`/`SIA` natively, added VEX-128 3-operand FP/PS + inline `force_25bit` + out-of-line Ole Moller 2Sum FMA tie-breaker stubs, and added single-instruction Path A fastmem stores + out-of-line quantized `psq_*` stubs | 24/24 differential `run_checked` tests (including 6 exact 29-bit halfway-tie FMA cases) and 6/6 bare-metal `.dol` tests (`--check-jit`) match `gc-cpu` bit-for-bit; Slot 0 300f `fb_hash = 0x3A2800CA17917A52` unchanged |
+| 18 | `f53d64d` to `864518f` | `gc-jit`, `gc-dsp-jit`, `gc-gx-vk`, `apps/gcemu`, `apps/gcemu-dev` | Ported native `AArch64` Gekko JIT (`JitArm64`, 128-bit NEON, 4 KiB/16 KiB host-page SMC) and native `AArch64` Macronix DSP JIT (`DSP/Jit/arm64`), ported Dolphin SSA specialized fragment/vertex SPIR-V (`PixelShaderUid` + `VertexShaderUid` + `OpExecutionMode EarlyFragmentTests` + Vulkan `StateTracker` dirty tracking), wired macOS `IOSurface` and Android `AHardwareBuffer` zero-copy GPU sharing, fixed Mali-G715 Valhall IDVS/`ZMODE=0`/`.sat` TEV edge cases, and added Android ADPF (`APerformanceHint`) + prime/big-core affinity | 26/26 `gc-jit` + 14/14 `gc-dsp-jit` tests pass bit-exact on both `x86_64` and real `AArch64` hardware (Apple M2 and Pixel 8 Pro); `spirv-val` validates all specialized and ubershader SPIR-V modules; 6/6 bare-metal `.dol` `hwtests` pass across all backends |
 
 ## Measured headless results
 
@@ -127,30 +132,43 @@ Luigi Circuit 3D race (`300f`, Vulkan 2x + FXAA):
 | `cpu_jit` (`fc7fdd2`, 300f, 2x + FXAA + DSP LLE) | `3.542 ms/f` (`3,096 interp/f`, `3,672 entries/f`) | **`2.59 to 2.71 ms/f`** (`135.4 interp/f`, `2,430.8 entries/f`) | **23x** fewer fallbacks; **`150.15 to 156.57 fps`** (`total = 5.65 to 5.93 ms/f`, `p50 = 5.32 ms`) |
 | `cpu_jit` & total (`fc7fdd2`, 300f, 2x + FXAA + DSP HLE) | not isolated | **`2.04 to 2.17 ms/f`** (`62.8 interp/f`, `1,554.9 entries/f`) | **`183.81 to 185.19 fps`** (`total = 4.55 to 4.67 ms/f`) |
 
+### Multi-platform real-hardware results (Linux `x86_64`, macOS Apple M2, Android Pixel 8 Pro)
+
+Measured on the active 3D Luigi Circuit racing workload (`Double-Dash.rvz`, default `DspMode::Lle`
+with native `gc-dsp-jit`, `--disc-speed fast`) and live standalone `apps/gcemu`:
+
+| Platform / Hardware | Configuration | Measured speed / CPU | Notes |
+|---|---|---|---|
+| **Linux `x86_64`** (RTX 3060, live standalone `gcemu`) | 60 Hz real-time, Vulkan 1x, DSP LLE (`DspJit`), zero-copy GPU sharing | **`31.8%` total process CPU** | Down from `54.82%` before Round 3; `0` late frames, `0` audio underruns |
+| **macOS `arm64`** (Apple M2, MoltenVK + `IOSurface` zero-copy) | Headless `gcemu-dev`, `AArch64` Gekko JIT + `AArch64` DSP JIT, 1x / 2x / 4x | **1x: `249.6 fps`**, **2x: `210.3 fps`**, **4x: `93.4 fps`** | Specialized Dolphin SSA SPIR-V + `EarlyFragmentTests` + 16 KiB host-page Fastmem SMC |
+| **Android `arm64-v8a`** (Pixel 8 Pro, Tensor G3 + Mali-G715) | Unpinned `gcemu-dev` / APK, 1x Vulkan, DSP LLE (`AArch64` `DspJit`), `adpf=true`, `ahb_zero_copy=true` | **`80.04 fps`** (`p50 = 10.30 ms/f`) | Up from `8.62 fps` before ADPF + prime/big-core affinity (`9.3x` unpinned real-device gain); `AArch64` DSP JIT microbench hits **`1,259 MOPS` (`7.11x`)** |
+
 ## Equivalence verification
 
-- **`gc-jit`:** 24/24 unit tests including `run_checked` differential state comparison (GPRs,
-  FPRs, CR, XER, FPSCR, LR, CTR, PC, cycles, and 24 MiB MEM1) against `gc-cpu`, covering live
-  `FastmemArena` zero-check Path A loads/stores, MMIO `SIGSEGV` backpatching, mixed-page L2 SMC
-  RW resume and true SMC invalidation/unprotect, >8 GPR / >12 FPR `RegCache` spill pressure,
-  4 KiB bulk WGP + `sync`, `BLR` RSB + >64 recursion cap, extended `Rc=1` branch fusion,
-  `mftb`/`rfi`/`sc`/`MtmsrExit`/`HID0`, direct MMIO + Locked-L1 trampolines, VEX-128 FP/PS +
-  inline `force_25bit` + 6 exact 29-bit halfway-tie 2Sum FMA cases, `FPSCR.C` preservation,
-  branchless `NI=1` FTZ, quantized `psq_*`, and `aarch64` clippy verification.
-- **`gc-dsp` and `gc-dsp-jit`:** 21/21 `gc-dsp` + 10/10 `gc-dsp-jit` differential unit tests
-  matching `DspLle::step` bit-for-bit across ALU, saturation, `BLOOP`/`BLOOPI` DRAM/COEF `AR3`
-  FIR kernels, circular `WR`, inline IFX callbacks, block chaining, `$SR`/`$ST0..1`/`SI`, and
-  `free_dsp_rom` boot, with pinned `DSP0` v1 shape hash (`0xea63_86ff_2085_cdc1`) intact.
+- **`gc-jit`:** 26/26 unit tests (verified on both Linux `x86_64` and real `AArch64` on Apple M2
+  and Pixel 8 Pro) including `run_checked` differential state comparison (GPRs, FPRs, CR, XER,
+  FPSCR, LR, CTR, PC, cycles, and 24 MiB MEM1) against `gc-cpu`, covering live `FastmemArena`
+  zero-check Path A loads/stores, MMIO `SIGSEGV` backpatching, 4 KiB and 16 KiB host-page SMC,
+  >8 GPR / >12 FPR `RegCache` spill pressure, 4 KiB bulk WGP + `sync`, `BLR` RSB, extended `Rc=1`
+  branch fusion, `mftb`/`rfi`/`sc`/`MtmsrExit`/`HID0`, direct MMIO + Locked-L1 trampolines,
+  VEX-128 / NEON FP/PS + 2Sum FMA ties, `FPSCR.C` preservation, branchless `NI=1` FTZ, and
+  quantized `psq_*`.
+- **`gc-dsp` and `gc-dsp-jit`:** 21/21 `gc-dsp` + 14/14 `gc-dsp-jit` differential unit tests
+  (verified on both `x86_64` and `AArch64`) matching `DspLle::step` bit-for-bit across ALU,
+  saturation, `BLOOP`/`BLOOPI` DRAM/COEF `AR3` FIR kernels, circular `WR`, inline IFX callbacks,
+  block chaining, `$SR`/`$ST0..1`/`SI`, and `free_dsp_rom` boot, with pinned `DSP0` v1 shape hash
+  (`0xea63_86ff_2085_cdc1`) intact.
 - **`gc-gx`:** 21/21 unit tests including `CompiledVat` and `XfCompiledCache` savestate reload
   equivalence, 64B `RawGpuVertex` + `Index8` + `XfPool` NBT/`tex2` spill,
   `GxEventSink::needs_cpu_efb_clear()`, and pinned `SoftwareGx` shape hash
   (`0x087F_185A_F64F_6B7B`).
-- **`gc-gx-vk`:** 13/13 unit and headless GPU tests including Khronos `spirv-val --target-env
-  vulkan1.1` validation on all 7 generated SPIR-V 1.3 modules (including 64B vertex shader),
-  Hybrid Async Ubershader compile and seamless swap, UBO deduplication, GPU-XF lighting/Dual-Tex/
-  coalescing parity, on-demand EFB color/Z24 peek, `PE_BBOX`, GPU EFB-to-Texture alpha/MEM1
-  parity, TEV compare, perspective fog vs `SoftwareGx`, `PresentShared` post-clear snapshot, and
-  1x pixel + MEM1 YUV422 XFB parity against `SoftwareGx`.
+- **`gc-gx-vk`:** 16/16 unit and headless GPU tests including Khronos `spirv-val --target-env
+  vulkan1.1` validation on all specialized SSA and ubershader SPIR-V 1.3 modules, Hybrid Async
+  Ubershader compile and seamless swap, `OpExecutionMode EarlyFragmentTests` rules, compact
+  `VertexShaderUid` varyings, UBO deduplication, GPU-XF lighting/Dual-Tex/coalescing parity,
+  on-demand EFB color/Z24 peek, `PE_BBOX`, GPU EFB-to-Texture alpha/MEM1 parity, TEV compare,
+  perspective fog vs `SoftwareGx`, `PresentShared` post-clear snapshot, and 1x pixel + MEM1
+  YUV422 XFB parity against `SoftwareGx`.
 - **Clean-room bare-metal `.dol` hardware accuracy tests (`gcemu-dev hwtest tools/hwtests/build`):**
   **6/6 PASS (26/26 subtests)** covering `cpu_fpu_fprf`, `cpu_paired_singles`, `cpu_int_mmu`,
   `gx_tev_efb`, `gx_lighting_fog_ind`, and `bus_vi_exi_dsp` across Software 1x, Vulkan 1x, Vulkan
@@ -161,9 +179,8 @@ Luigi Circuit 3D race (`300f`, Vulkan 2x + FXAA):
 ## What these numbers do not show
 
 - Headless `gcemu-dev` throughput excludes desktop window presentation, compositor latency, VSync,
-  and live host audio pacing overhead in standalone `apps/gcemu` or `apps/gcemu-core`.
-- Native `AArch64` (+ NEON) JIT performance on Apple Silicon and Android ARM64 hardware has not
-  been benchmarked yet (only cross-compiled/linted from Linux `x86_64`), and `gc-dsp-jit`
-  currently targets `x86_64` with transparent `DspLle` fallback on `AArch64`.
-- Frame #1 cold JIT compilation on a fresh savestate load (`~63 ms` on frame #1 before settling to
-  `p50 = 8.2 ms` / `p99 = 9.6 ms` across frames 2..300) is a one-time cold-cache warmup spike.
+  and live host audio pacing overhead (except where explicitly marked as live standalone `gcemu`).
+- Mobile GPU performance outside Mali-G715 (such as Qualcomm Adreno or PowerVR) and Windows
+  `aarch64` have not been benchmarked on physical hardware yet.
+- Frame #1 cold JIT compilation on a fresh savestate load is a one-time cold-cache warmup spike
+  before steady-state `p50`/`p99` frame times settle across subsequent frames.
