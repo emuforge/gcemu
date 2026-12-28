@@ -424,6 +424,9 @@ pub struct WorkerInitInfo {
     /// Whether Android `VK_ANDROID_external_memory_android_hardware_buffer` + `SYNC_FD`
     /// zero-copy export is supported.
     pub supports_android_ahb: bool,
+    /// Linux/Android kernel thread ID (`gettid()`) of the `"gc-gx-vk"` render thread,
+    /// used on Android to register the render worker with ADPF (`APerformanceHintSession`).
+    pub worker_tid: Option<i32>,
 }
 
 /// Readback result `(width, height, rgba8888)`.
@@ -549,6 +552,107 @@ pub(crate) struct SpawnedWorker {
     pub(crate) info: WorkerInitInfo,
 }
 
+/// Writes an informational startup line to Android `logcat` (and `stderr` for CLI runs).
+#[cfg(target_os = "android")]
+fn android_log_info(msg: &str) {
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(
+            prio: std::ffi::c_int,
+            tag: *const std::ffi::c_char,
+            text: *const std::ffi::c_char,
+        ) -> std::ffi::c_int;
+    }
+    const ANDROID_LOG_INFO: std::ffi::c_int = 4;
+    if let Ok(cmsg) = std::ffi::CString::new(msg) {
+        // SAFETY: `c"gcemu"` and `cmsg` are valid NUL-terminated C strings.
+        unsafe {
+            let _ = __android_log_write(ANDROID_LOG_INFO, c"gcemu".as_ptr(), cmsg.as_ptr());
+        }
+    }
+    eprintln!("{msg}");
+}
+
+/// Pins the `"gc-gx-vk"` thread to the Android big/mid performance CPU cluster
+/// (staying off little efficiency cores and avoiding contention with `gcemu-worker`
+/// on a single-core prime cluster) and raises its nice priority to `-4`.
+///
+/// Returns `(tid, pinned_cpus)`.
+#[cfg(target_os = "android")]
+fn configure_android_worker_thread() -> (i32, Vec<usize>) {
+    unsafe extern "C" {
+        fn gettid() -> std::ffi::c_int;
+        fn setpriority(which: std::ffi::c_int, who: u32, prio: std::ffi::c_int) -> std::ffi::c_int;
+        fn sched_setaffinity(
+            pid: std::ffi::c_int,
+            cpusetsize: usize,
+            mask: *const u64,
+        ) -> std::ffi::c_int;
+    }
+    const PRIO_PROCESS: std::ffi::c_int = 0;
+
+    let read_scores = |suffix: &str| -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        for cpu in 0..64usize {
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/{suffix}");
+            if let Ok(text) = std::fs::read_to_string(path)
+                && let Ok(val) = text.trim().parse::<u64>()
+                && val > 0
+            {
+                out.push((cpu, val));
+            }
+        }
+        out
+    };
+
+    let mut scores = read_scores("cpu_capacity");
+    if scores.is_empty() {
+        scores = read_scores("cpufreq/cpuinfo_max_freq");
+    }
+
+    let target_cpus: Vec<usize> = if !scores.is_empty() {
+        let mut tiers: Vec<u64> = scores.iter().map(|&(_, v)| v).collect();
+        tiers.sort_unstable_by(|a, b| b.cmp(a));
+        tiers.dedup();
+        if tiers.len() >= 2 {
+            let top_count = scores.iter().filter(|&&(_, v)| v == tiers[0]).count();
+            let chosen_tier = if top_count == 1 && tiers.len() >= 3 { tiers[1] } else { tiers[0] };
+            scores.iter().filter(|&&(_, v)| v == chosen_tier).map(|&(cpu, _)| cpu).collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        // SELinux-safe fallback when untrusted_app cannot read sysfs CPU capacity/freq:
+        // on >= 8-core ARM64 big.LITTLE / tri-cluster SoCs, cpus `4..ncpus-1` are the
+        // big/mid performance cluster (leaving `ncpus-1` for `gcemu-worker` and avoiding
+        // little cores `0..4`).
+        let ncpus = std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get);
+        if ncpus >= 8 { (4..(ncpus - 1)).collect() } else { Vec::new() }
+    };
+
+    // SAFETY: `gettid` has no preconditions and returns the calling thread's kernel TID.
+    let tid = unsafe { gettid() };
+    // SAFETY: Best-effort priority boost (`nice = -4`) for the calling thread (`who = 0`).
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, -4);
+    }
+
+    let mut pinned = Vec::new();
+    if !target_cpus.is_empty() {
+        let mut mask = [0u64; 16];
+        for &cpu in &target_cpus {
+            if cpu < mask.len() * 64 {
+                mask[cpu / 64] |= 1u64 << (cpu % 64);
+            }
+        }
+        // SAFETY: `mask` is a valid 128-byte Linux/Bionic `cpu_set_t` bitmask for `pid = 0`.
+        if unsafe { sched_setaffinity(0, std::mem::size_of_val(&mask), mask.as_ptr()) } == 0 {
+            pinned = target_cpus;
+        }
+    }
+    (tid, pinned)
+}
+
 /// Spawns the dedicated `"gc-gx-vk"` OS render thread and initializes Vulkan 1.1+.
 pub(crate) fn spawn_worker(
     config: GxRenderConfig,
@@ -562,8 +666,24 @@ pub(crate) fn spawn_worker(
     let handle = thread::Builder::new()
         .name("gc-gx-vk".into())
         .spawn(move || {
+            #[cfg(target_os = "android")]
+            let (worker_tid, pinned_cpus) = {
+                let (tid, cpus) = configure_android_worker_thread();
+                (Some(tid), cpus)
+            };
+            #[cfg(not(target_os = "android"))]
+            let worker_tid = None;
+
             let mut worker = match GpuWorker::new(config, cache_dir.as_deref(), recycle_tx) {
                 Ok((w, initial_batch)) => {
+                    #[cfg(target_os = "android")]
+                    android_log_info(&format!(
+                        "[gc-gx-vk] android worker tid={} pinned_cpus={:?} gpu={:?} ahb_zero_copy={}",
+                        worker_tid.unwrap_or(0),
+                        pinned_cpus,
+                        w.ctx.device_info.name,
+                        w.ctx.supports_android_ahb,
+                    ));
                     let info = WorkerInitInfo {
                         device_info: w.ctx.device_info.clone(),
                         device_uuid: w.ctx.device_uuid,
@@ -572,6 +692,7 @@ pub(crate) fn spawn_worker(
                         supports_dmabuf: w.ctx.supports_dmabuf,
                         supports_iosurface: w.ctx.supports_iosurface,
                         supports_android_ahb: w.ctx.supports_android_ahb,
+                        worker_tid,
                     };
                     let _ = init_tx.send(Ok((info, initial_batch)));
                     w
