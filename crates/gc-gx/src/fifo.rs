@@ -238,6 +238,24 @@ impl GxFrontend {
         if end < base {
             return;
         }
+        let ring_size = (end - base).saturating_add(32);
+        let write_ptr = self.state.cp.fifo_write_ptr & CP_ADDR_MASK;
+        let unlinked = (self.state.cp.ctrl & ctrl_bits::GP_LINK_ENABLE) == 0;
+        // When an unlinked FIFO has wrapped (`wtPtr < rdPtr`), the GameCube SDK can write
+        // a wrap-biased distance exceeding `ring_size` (e.g. `(PI_FIFO_WPTR - rdPtr) & mask`,
+        // where `PI_FIFO_WPTR` carries wrap bit 29). Recompute the true unread ring distance
+        // from `(read_ptr, write_ptr)` so the CP never reads past `write_ptr` into stale RAM.
+        if unlinked && self.state.cp.fifo_rw_distance > ring_size {
+            let r = self.state.cp.fifo_read_ptr & CP_ADDR_MASK;
+            let dist = if write_ptr >= r {
+                write_ptr - r
+            } else if r >= base && r <= end && write_ptr >= base && write_ptr <= end {
+                (end - r).saturating_add(32).saturating_add(write_ptr - base)
+            } else {
+                0
+            };
+            self.state.cp.fifo_rw_distance = dist & !31;
+        }
 
         let bp_enabled = (self.state.cp.ctrl & ctrl_bits::BP_ENABLE) != 0;
         let bp_addr = self.state.cp.fifo_breakpoint;
@@ -259,6 +277,11 @@ impl GxFrontend {
             } else {
                 u32::MAX
             };
+            let to_write = if unlinked && write_ptr > read_ptr && write_ptr <= end {
+                (write_ptr - read_ptr) & !31
+            } else {
+                u32::MAX
+            };
             let rptr = (read_ptr as usize) % mem_len;
             let to_mem_end = mem_len - rptr;
 
@@ -272,8 +295,12 @@ impl GxFrontend {
                 continue;
             }
 
-            let max_span =
-                rw_aligned.min(to_end).min(to_bp).min((to_mem_end & !31) as u32).clamp(32, 4096);
+            let max_span = rw_aligned
+                .min(to_end)
+                .min(to_bp)
+                .min(to_write)
+                .min((to_mem_end & !31) as u32)
+                .clamp(32, 4096);
             let span = max_span as usize;
 
             let next_ptr = if read_ptr.saturating_add(max_span) == end.saturating_add(32) {
@@ -762,4 +789,55 @@ fn build_efb_copy_request(bp: &BpState) -> Option<EfbCopyRequest> {
         clamp_top,
         clamp_bottom,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::NoopSink;
+
+    #[test]
+    fn unlinked_wrapped_fifo_with_wrap_biased_distance_stops_at_write_ptr() {
+        let mut fe = GxFrontend::default();
+        let mut mem1 = vec![0xFFu8; 0x2000];
+        let base = 0x1000u32;
+        let end = 0x1060u32; // 128-byte ring: slots at 0x1000, 0x1020, 0x1040, 0x1060
+        let rptr = 0x1060u32;
+        let wptr = 0x1020u32; // wrapped around past end -> base
+
+        // Fill valid unread region [0x1060, 0x1080) and [0x1000, 0x1020) with NOPs and a
+        // DRAW_DONE command; fill stale region [0x1020, 0x1060) with bogus primitive header.
+        for b in &mut mem1[0x1060..0x1080] {
+            *b = opcode::NOP;
+        }
+        for b in &mut mem1[0x1000..0x1020] {
+            *b = opcode::NOP;
+        }
+        mem1[0x1000] = opcode::LOAD_BP_REG;
+        mem1[0x1001] = reg::SET_DRAW_DONE;
+        mem1[0x1002] = 0;
+        mem1[0x1003] = 0;
+        mem1[0x1004] = 2;
+        // Stale RAM right at wptr: would stall the FIFO forever if CP reads past wptr.
+        mem1[0x1020] = 0xBD;
+        mem1[0x1021] = 0xCC;
+        mem1[0x1022] = 0xCC;
+
+        fe.state.cp.fifo_base = base;
+        fe.state.cp.fifo_end = end;
+        fe.state.cp.fifo_read_ptr = rptr;
+        fe.state.cp.fifo_write_ptr = wptr;
+        // Simulate wrap-biased distance from `(PI_FIFO_WPTR - rdPtr) & CP_ADDR_MASK`
+        // where `PI_FIFO_WPTR` carried bit 29 (matching Super Monkey Ball 2).
+        fe.state.cp.fifo_rw_distance = ((0x2000_0000u32 | wptr).wrapping_sub(rptr)) & CP_ADDR_MASK;
+        fe.state.cp.ctrl = ctrl_bits::GP_READ_ENABLE; // unlinked (`GP_LINK_ENABLE == 0`)
+
+        let mut sink = NoopSink;
+        fe.process_gp_fifo_to(&mut mem1, &mut sink);
+
+        assert_eq!(fe.state.cp.fifo_read_ptr, wptr);
+        assert_eq!(fe.state.cp.fifo_rw_distance, 0);
+        assert!(fe.state.fifo.unread().is_empty());
+        assert!(fe.state.pe.finish_irq);
+    }
 }
