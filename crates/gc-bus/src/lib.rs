@@ -24,8 +24,8 @@ use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, Fast
 use forge_state::{StateIo, Stateful};
 use gc_types::map::{
     AI_BASE, ARAM_SIZE, CP_BASE, DI_BASE, DSP_BASE, EXI_BASE, GX_FIFO_PHYSICAL_BASE,
-    MEM1_CACHED_BASE, MEM1_SIZE, MEM1_UNCACHED_BASE, MI_BASE, MMIO_UNCACHED_BASE, PE_BASE, PI_BASE,
-    SI_BASE, VI_BASE,
+    LOCKED_L1_BASE, LOCKED_L1_SIZE, MEM1_CACHED_BASE, MEM1_SIZE, MEM1_UNCACHED_BASE, MI_BASE,
+    MMIO_UNCACHED_BASE, PE_BASE, PI_BASE, SI_BASE, VI_BASE,
 };
 use gc_types::{
     Bus, Cost, Cycle, Deadline, DeinterlaceMode, DmaMemory, DspInterface, GxBackend, IrqLine,
@@ -212,13 +212,15 @@ pub struct MemoryBacking {
     pub mem1: BusMem,
     /// 16 MiB Auxiliary RAM (`ARAM`).
     pub aram: Vec<u8>,
+    /// Canonical RW view of the 16 KiB Locked L1 Data Cache inside the active fastmem arena.
+    locked_l1: Option<FastmemRegion>,
     /// Shared control handle for the active 4 GiB hardware fastmem arena (non-serialized).
     fastmem: Option<FastmemControl>,
 }
 
 impl Clone for MemoryBacking {
     fn clone(&self) -> Self {
-        Self { mem1: self.mem1.clone(), aram: self.aram.clone(), fastmem: None }
+        Self { mem1: self.mem1.clone(), aram: self.aram.clone(), locked_l1: None, fastmem: None }
     }
 }
 
@@ -242,12 +244,19 @@ impl MemoryBacking {
     /// Allocates zeroed 24 MiB MEM1 and 16 MiB ARAM buffers once at power-on.
     #[must_use]
     pub fn new() -> Self {
-        Self { mem1: BusMem::Heap(vec![0; MEM1_SIZE]), aram: vec![0; ARAM_SIZE], fastmem: None }
+        Self {
+            mem1: BusMem::Heap(vec![0; MEM1_SIZE]),
+            aram: vec![0; ARAM_SIZE],
+            locked_l1: None,
+            fastmem: None,
+        }
     }
 
     /// Promotes 24 MiB `mem1` into a 4 GiB hardware fastmem arena aliasing
     /// MEM1 at physical `0x0000_0000`, cached `0x8000_0000`, and uncached
-    /// `0xC000_0000`, returning the arena base pointer (or `None` on unsupported hosts).
+    /// `0xC000_0000`, plus the 16 KiB Locked L1 Data Cache at `0xE000_0000`
+    /// (initially `AliasProt::None` until `HID2.LCE == 1` and DBAT-mapped).
+    /// Returns the arena base pointer (or `None` on unsupported hosts).
     pub fn ensure_fastmem(&mut self) -> Option<*mut u8> {
         if let Some(ctrl) = &self.fastmem {
             return Some(ctrl.arena_base());
@@ -259,15 +268,43 @@ impl MemoryBacking {
             ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
             ArenaAlias { guest_offset: MEM1_CACHED_BASE, region_index: 0 },
             ArenaAlias { guest_offset: MEM1_UNCACHED_BASE, region_index: 0 },
+            ArenaAlias { guest_offset: LOCKED_L1_BASE, region_index: 1 },
         ];
-        let arena = FastmemArena::new(&[MEM1_SIZE], &aliases).ok()?;
+        let arena = FastmemArena::new(&[MEM1_SIZE, LOCKED_L1_SIZE], &aliases).ok()?;
         let (ctrl, mut regions) = arena.into_parts();
+        let locked_l1_reg = regions.pop()?;
         let mut mem1_reg = regions.pop()?;
         mem1_reg.copy_from_slice(self.mem1.as_slice());
+        // Keep Locked L1 faulted until the JIT confirms `HID2.LCE == 1` and a matching DBAT.
+        let _ = ctrl.protect_region_aliases(1, 0, LOCKED_L1_SIZE, AliasProt::None);
         let base = ctrl.arena_base();
         self.mem1 = BusMem::Arena(mem1_reg);
+        self.locked_l1 = Some(locked_l1_reg);
         self.fastmem = Some(ctrl);
         Some(base)
+    }
+
+    /// Canonical read-only view of the fastmem-backed Locked L1 Data Cache, if active.
+    #[inline]
+    #[must_use]
+    pub fn fastmem_locked_l1(&self) -> Option<&[u8]> {
+        self.locked_l1.as_deref()
+    }
+
+    /// Canonical mutable view of the fastmem-backed Locked L1 Data Cache, if active.
+    #[inline]
+    pub fn fastmem_locked_l1_mut(&mut self) -> Option<&mut [u8]> {
+        self.locked_l1.as_deref_mut()
+    }
+
+    /// Sets access protection on the `0xE000_0000..=0xE000_3FFF` arena alias
+    /// for the 16 KiB Locked L1 Data Cache.
+    #[inline]
+    pub fn fastmem_protect_locked_l1(&self, read_write: bool) {
+        if let Some(ctrl) = &self.fastmem {
+            let prot = if read_write { AliasProt::ReadWrite } else { AliasProt::None };
+            let _ = ctrl.protect_region_aliases(1, 0, LOCKED_L1_SIZE, prot);
+        }
     }
 
     /// Host virtual memory page size of the active fastmem arena (`4096` if inactive).
@@ -287,10 +324,13 @@ impl MemoryBacking {
         }
     }
 
-    /// Zeroes both MEM1 and ARAM in place without reallocating.
+    /// Zeroes MEM1, ARAM, and any active fastmem-backed Locked L1 buffer in place.
     pub fn clear(&mut self) {
         self.mem1.fill(0);
         self.aram.fill(0);
+        if let Some(l1) = &mut self.locked_l1 {
+            l1.fill(0);
+        }
     }
 
     /// Fast big-endian 8-bit MEM1 read.
@@ -1083,6 +1123,21 @@ impl Bus for SystemBus {
     #[inline]
     fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
         self.mem.fastmem_protect_mem1_page(phys_page_4k, read_only);
+    }
+
+    #[inline]
+    fn fastmem_locked_l1(&self) -> Option<&[u8]> {
+        self.mem.fastmem_locked_l1()
+    }
+
+    #[inline]
+    fn fastmem_locked_l1_mut(&mut self) -> Option<&mut [u8]> {
+        self.mem.fastmem_locked_l1_mut()
+    }
+
+    #[inline]
+    fn fastmem_protect_locked_l1(&self, read_write: bool) {
+        self.mem.fastmem_protect_locked_l1(read_write);
     }
 }
 

@@ -77,6 +77,26 @@ pub trait Bus {
     /// physical MEM1 page `phys_page_4k` (no-op when hardware fastmem is inactive).
     #[inline]
     fn fastmem_protect_mem1_page(&self, _phys_page_4k: usize, _read_only: bool) {}
+
+    /// Immutable view of the 16 KiB Locked L1 Data Cache backing store when
+    /// mapped into the active hardware fastmem arena (`None` when stored in `Gekko`).
+    #[inline]
+    fn fastmem_locked_l1(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Mutable view of the 16 KiB Locked L1 Data Cache backing store when
+    /// mapped into the active hardware fastmem arena (`None` when stored in `Gekko`).
+    #[inline]
+    fn fastmem_locked_l1_mut(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+
+    /// Sets access permission on the `0xE000_0000` Locked L1 Data Cache arena
+    /// alias (`read_write = true` when `HID2.LCE == 1` and DBAT maps `0xE000_0000`
+    /// 1:1; `false` marks the alias inaccessible so accesses trap).
+    #[inline]
+    fn fastmem_protect_locked_l1(&self, _read_write: bool) {}
 }
 
 /// Memory DMA interface used by DI, DSP, EXI, SI, and GX to transfer blocks

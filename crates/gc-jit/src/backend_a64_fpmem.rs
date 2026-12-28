@@ -60,9 +60,23 @@ pub(crate) struct PsqIntStoreStub {
     pub v_fs: VReg,
 }
 
-/// Collection of out-of-line quantized PSQ stubs owned by one [`BlockCompiler`].
+/// Deferred out-of-line fault handler for FP/PS loads (`lfs`, `lfd`, `psq_l*` type 0):
+/// handles 16 KiB Locked L1 Data Cache (`0xE000_0000..=0xE000_3FFF`) and polymorphic
+/// MEM1 accesses without poisoning a shared load site to the interpreter.
+pub(crate) struct FpLoadFaultStub {
+    pub stub_label: Label64,
+    pub resume_label: Label64,
+    pub slow_label: Label64,
+    pub ea_reg: Reg64,
+    pub size: u32,
+    pub check_align: bool,
+    pub check_mem1: bool,
+}
+
+/// Collection of out-of-line FP/PS memory stubs owned by one [`BlockCompiler`].
 #[derive(Default)]
 pub(crate) struct FpMemStubs {
+    pub fp_loads: Vec<FpLoadFaultStub>,
     pub psq_loads: Vec<PsqIntLoadStub>,
     pub psq_stores: Vec<PsqIntStoreStub>,
 }
@@ -133,16 +147,28 @@ impl BlockCompiler {
                 self.a.tst32_const(ea_reg, 3, X16);
                 self.a.b_cond(Cond::Ne, slow_lbl);
             }
+            let fault_stub_lbl = self.a.label();
+            let resume_lbl = self.a.label();
             let fault_word = self.a.word_len();
             if double {
                 self.a.ldr64_uxtw(X2, R_MEM, ea_reg);
             } else {
                 self.a.ldr32_uxtw(X2, R_MEM, ea_reg);
             }
+            self.a.bind(resume_lbl);
             self.pending_fastmem_sites.push(PendingFastmemSite {
                 fault_word,
-                stub_label: slow_lbl,
+                stub_label: fault_stub_lbl,
                 is_store: false,
+            });
+            self.fpmem_stubs.fp_loads.push(FpLoadFaultStub {
+                stub_label: fault_stub_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                ea_reg,
+                size,
+                check_align: false,
+                check_mem1: true,
             });
             if double {
                 self.a.rev64(X2, X2);
@@ -153,16 +179,29 @@ impl BlockCompiler {
             if ea_reg != X0 {
                 self.a.mov32(X0, ea_reg);
             }
-            self.emit_soft_mem1_check(size, slow_lbl);
+            let l1_load_lbl = self.a.label();
+            let resume_lbl = self.a.label();
+            self.emit_soft_mem1_check(size, l1_load_lbl);
             self.a.tst32_const(X1, 3, X16);
             self.a.b_cond(Cond::Ne, slow_lbl);
             if double {
                 self.a.ldr64_uxtw(X2, R_MEM, X1);
+                self.a.bind(resume_lbl);
                 self.a.rev64(X2, X2);
             } else {
                 self.a.ldr32_uxtw(X2, R_MEM, X1);
+                self.a.bind(resume_lbl);
                 self.a.rev32(X2, X2);
             }
+            self.fpmem_stubs.fp_loads.push(FpLoadFaultStub {
+                stub_label: l1_load_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                ea_reg: X0,
+                size,
+                check_align: true,
+                check_mem1: false,
+            });
         }
 
         if double {
@@ -449,27 +488,52 @@ impl BlockCompiler {
             if !skip_high {
                 self.a.tbz(ea_reg, 31, slow_lbl);
             }
+            let fault_stub_lbl = self.a.label();
+            let resume_lbl = self.a.label();
             let fault_word = self.a.word_len();
             if scalar {
                 self.a.ldr32_uxtw(X2, R_MEM, ea_reg);
             } else {
                 self.a.ldr64_uxtw(X2, R_MEM, ea_reg);
             }
+            self.a.bind(resume_lbl);
             self.pending_fastmem_sites.push(PendingFastmemSite {
                 fault_word,
-                stub_label: slow_lbl,
+                stub_label: fault_stub_lbl,
                 is_store: false,
+            });
+            self.fpmem_stubs.fp_loads.push(FpLoadFaultStub {
+                stub_label: fault_stub_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                ea_reg,
+                size: if scalar { 4 } else { 8 },
+                check_align: false,
+                check_mem1: true,
             });
         } else {
             if ea_reg != X0 {
                 self.a.mov32(X0, ea_reg);
             }
-            self.emit_soft_mem1_check(if scalar { 4 } else { 8 }, slow_lbl);
+            let size = if scalar { 4 } else { 8 };
+            let l1_load_lbl = self.a.label();
+            let resume_lbl = self.a.label();
+            self.emit_soft_mem1_check(size, l1_load_lbl);
             if scalar {
                 self.a.ldr32_uxtw(X2, R_MEM, X1);
             } else {
                 self.a.ldr64_uxtw(X2, R_MEM, X1);
             }
+            self.a.bind(resume_lbl);
+            self.fpmem_stubs.fp_loads.push(FpLoadFaultStub {
+                stub_label: l1_load_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                ea_reg: X0,
+                size,
+                check_align: false,
+                check_mem1: false,
+            });
         }
 
         if scalar {
@@ -690,9 +754,55 @@ impl BlockCompiler {
         LowerOutcome::Continue
     }
 
-    /// Emits all deferred out-of-line quantized `psq_l*` / `psq_st*` stubs (GQR types 4..=7).
+    /// Emits all deferred out-of-line FP/PS load fault and quantized `psq_l*` / `psq_st*` stubs.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn emit_fpmem_stubs(&mut self) {
+        let mem1_len = self.cfg.mem1_len;
+        // 0. FP/PS load fault stubs (Locked L1 + polymorphic MEM1 fallback).
+        for stub in core::mem::take(&mut self.fpmem_stubs.fp_loads) {
+            self.a.bind(stub.stub_label);
+            let ea = stub.ea_reg;
+            if stub.check_align {
+                self.a.tst32_const(ea, 3, X16);
+                self.a.b_cond(Cond::Ne, stub.slow_label);
+            }
+            let check_mem1_lbl = if stub.check_mem1 { self.a.label() } else { stub.slow_label };
+            self.a.ldr64(X16, R_CTX, off!(locked_l1_ptr));
+            self.a.cbz(true, X16, check_mem1_lbl);
+            self.a.and32_const(X1, ea, 0xFFFF_C000, X17);
+            self.a.mov_imm32(X3, 0xE000_0000);
+            self.a.cmp32(X1, X3);
+            self.a.b_cond(Cond::Ne, check_mem1_lbl);
+            self.a.and32_const(X1, ea, 0x3FFF, X17);
+            if stub.size > 1 {
+                self.a.cmp32_const(X1, 0x4000 - stub.size, X17);
+                self.a.b_cond(Cond::Hi, stub.slow_label);
+            }
+            if stub.size == 8 {
+                self.a.ldr64_uxtw(X2, X16, X1);
+            } else {
+                self.a.ldr32_uxtw(X2, X16, X1);
+            }
+            self.a.b(stub.resume_label);
+
+            if stub.check_mem1 {
+                self.a.bind(check_mem1_lbl);
+                self.a.tbz(ea, 31, stub.slow_label);
+                self.a.and32_const(X1, ea, 0xBFFF_FFFF, X17);
+                self.a.eor32_const(X1, X1, 0x8000_0000, X17);
+                let max_start = mem1_len.saturating_sub(stub.size - 1);
+                self.a.cmp32_const(X1, max_start, X17);
+                self.a.b_cond(Cond::Cs, stub.slow_label);
+                self.a.ldr64(X16, R_CTX, off!(mem1_ptr));
+                if stub.size == 8 {
+                    self.a.ldr64_uxtw(X2, X16, X1);
+                } else {
+                    self.a.ldr32_uxtw(X2, X16, X1);
+                }
+                self.a.b(stub.resume_label);
+            }
+        }
+
         // 1. Quantized integer `psq_l*` (entry: `X2 = GQR[gqr_idx]`, `ea_reg` = raw EA).
         for psq in core::mem::take(&mut self.fpmem_stubs.psq_loads) {
             self.a.bind(psq.stub_label);
@@ -703,12 +813,29 @@ impl BlockCompiler {
             if psq.ea_reg != X0 {
                 self.a.mov32(X0, psq.ea_reg);
             }
-            self.emit_soft_mem1_check(4, psq.slow_label);
             if psq.update {
                 self.a.str32(X0, R_CTX, off!(smc_phys));
             }
+            let psq_l_l1 = self.a.label();
+            let psq_l_have_base = self.a.label();
+            self.emit_soft_mem1_check(4, psq_l_l1);
             self.a.ldr64(X3, R_CTX, off!(mem1_ptr));
             self.a.add64_uxtw(X3, X3, X1, 0);
+            self.a.b(psq_l_have_base);
+
+            self.a.bind(psq_l_l1);
+            self.a.ldr64(X16, R_CTX, off!(locked_l1_ptr));
+            self.a.cbz(true, X16, psq.slow_label);
+            self.a.and32_const(X1, X0, 0xFFFF_C000, X17);
+            self.a.mov_imm32(X3, 0xE000_0000);
+            self.a.cmp32(X1, X3);
+            self.a.b_cond(Cond::Ne, psq.slow_label);
+            self.a.and32_const(X1, X0, 0x3FFF, X17);
+            self.a.cmp32_const(X1, 0x3FFC, X17);
+            self.a.b_cond(Cond::Hi, psq.slow_label);
+            self.a.add64_uxtw(X3, X16, X1, 0);
+
+            self.a.bind(psq_l_have_base);
 
             let lbl_u16 = self.a.label();
             let lbl_i8 = self.a.label();
@@ -802,11 +929,29 @@ impl BlockCompiler {
             if psq.ea_reg != X0 {
                 self.a.mov32(X0, psq.ea_reg);
             }
-            self.emit_soft_mem1_check(4, psq.slow_label);
+            let psq_s_l1 = self.a.label();
+            let psq_s_scale = self.a.label();
+            self.emit_soft_mem1_check(4, psq_s_l1);
             self.a.and32_const(X3, X1, 0xFFF, X16);
             self.a.cmp32_const(X3, 4092, X16);
             self.a.b_cond(Cond::Hi, psq.slow_label);
+            self.a.str32(ZR, R_CTX, off!(mmio_val));
+            self.a.b(psq_s_scale);
 
+            self.a.bind(psq_s_l1);
+            self.a.ldr64(X16, R_CTX, off!(locked_l1_ptr));
+            self.a.cbz(true, X16, psq.slow_label);
+            self.a.and32_const(X1, X0, 0xFFFF_C000, X17);
+            self.a.mov_imm32(X3, 0xE000_0000);
+            self.a.cmp32(X1, X3);
+            self.a.b_cond(Cond::Ne, psq.slow_label);
+            self.a.and32_const(X1, X0, 0x3FFF, X17);
+            self.a.cmp32_const(X1, 0x3FFC, X17);
+            self.a.b_cond(Cond::Hi, psq.slow_label);
+            self.a.mov_imm32(X3, 1);
+            self.a.str32(X3, R_CTX, off!(mmio_val));
+
+            self.a.bind(psq_s_scale);
             self.a.ldr64(X16, R_CTX, off!(spr_ptr));
             self.a.ldr32(X3, X16, ((spr::GQR0 + psq.gqr_idx) * 4) as u32);
             self.a.ubfx(false, X3, X3, 8, 6);
@@ -825,9 +970,13 @@ impl BlockCompiler {
                 self.a.b_cond(Cond::Vs, psq.slow_label);
             }
 
-            // L1 + out-of-line L2 SMC check using the snapshot captured at `psq_st`.
+            // L1 + out-of-line L2 SMC check for MEM1 only (skip for Locked L1).
             let check_label = self.a.label();
             let smc_resume = self.a.label();
+            let psq_s_use_l1 = self.a.label();
+            let psq_s_have_base = self.a.label();
+            self.a.ldr32(X16, R_CTX, off!(mmio_val));
+            self.a.cbnz(false, X16, psq_s_use_l1);
             self.emit_code_page_check(X1, check_label);
             self.a.bind(smc_resume);
             self.smc_l2_checks.push(SmcL2Check {
@@ -836,14 +985,19 @@ impl BlockCompiler {
                 smc_exit_label: psq.smc_exit_label,
                 size: 4,
             });
+            self.a.ldr64(X3, R_CTX, off!(mem1_ptr));
+            self.a.b(psq_s_have_base);
 
+            self.a.bind(psq_s_use_l1);
+            self.a.ldr64(X3, R_CTX, off!(locked_l1_ptr));
+
+            self.a.bind(psq_s_have_base);
             if psq.update {
                 self.a.str32(X0, R_CTX, off!(smc_phys));
             }
             self.a.ldr64(X16, R_CTX, off!(spr_ptr));
             self.a.ldr32(X2, X16, ((spr::GQR0 + psq.gqr_idx) * 4) as u32);
             self.a.and32_const(X2, X2, 7, X16);
-            self.a.ldr64(X3, R_CTX, off!(mem1_ptr));
             self.a.add64_uxtw(X3, X3, X1, 0);
 
             let lbl_u16 = self.a.label();

@@ -3396,7 +3396,7 @@ impl BlockCompiler {
             self.a.cmp32_const(X1, max_start, X16);
             let mmio_eligible = stub.can_be_mmio_or_wgp
                 && matches!(stub.kind, StoreStubKind::Int { byte_reversed: false, .. });
-            let not_mem1 = if mmio_eligible { self.a.label() } else { stub.slow_label };
+            let not_mem1 = self.a.label();
             self.a.b_cond(Cond::Cs, not_mem1);
 
             self.a.mov_imm32(X2, size);
@@ -3413,10 +3413,10 @@ impl BlockCompiler {
             }
             self.a.b(stub.resume_label);
 
+            self.a.bind(not_mem1);
             if mmio_eligible
                 && let StoreStubKind::Int { size: mmio_size, byte_reversed: false, src } = stub.kind
             {
-                self.a.bind(not_mem1);
                 emit_load_gpr_src(&mut self.a, X1, src);
                 self.a.str32(X1, R_CTX, off!(mmio_val));
                 self.a.ldr32(X0, R_CTX, off!(smc_phys));
@@ -3450,6 +3450,27 @@ impl BlockCompiler {
                     emit_cold_deferred_fprf(&mut self.a, f, is_ps1);
                 }
                 emit_exit_imm(&mut self.a, stub.pc.wrapping_add(4), exit_reason::LIMIT);
+            } else {
+                // Non-MMIO-trampoline store (FP/PS or byte-reversed int): handle 16 KiB Locked L1
+                // Data Cache (`0xE000_0000..=0xE000_3FFF`) directly without SMC checks.
+                self.a.ldr64(X16, R_CTX, off!(locked_l1_ptr));
+                self.a.cbz(true, X16, stub.slow_label);
+                self.a.ldr32(X0, R_CTX, off!(smc_phys));
+                self.a.and32_const(X1, X0, 0xFFFF_C000, X17);
+                self.a.mov_imm32(X2, 0xE000_0000);
+                self.a.cmp32(X1, X2);
+                self.a.b_cond(Cond::Ne, stub.slow_label);
+                self.a.and32_const(X1, X0, 0x3FFF, X17);
+                if size > 1 {
+                    self.a.cmp32_const(X1, 0x4000 - size, X17);
+                    self.a.b_cond(Cond::Hi, stub.slow_label);
+                }
+                self.a.add64_uxtw(X3, X16, X1, 0);
+                emit_store_payload_at(&mut self.a, X3, stub.kind, stub.slow_label);
+                if stub.update {
+                    self.a.ldr32(X0, R_CTX, off!(smc_phys));
+                }
+                self.a.b(stub.resume_label);
             }
         }
 
@@ -3460,7 +3481,8 @@ impl BlockCompiler {
             self.a.and32_const(X1, X0, 0xFFFF_F000, X16);
             self.a.ldr32(X2, R_CTX, off!(wgp_fast_ea));
             self.a.cmp32(X1, X2);
-            self.a.b_cond(Cond::Ne, stub.slow_label);
+            let check_l1 = self.a.label();
+            self.a.b_cond(Cond::Ne, check_l1);
             if matches!(stub.kind, StoreStubKind::Stfs { .. } | StoreStubKind::Stfd { .. }) {
                 self.a.tst32_const(X0, 3, X16);
                 self.a.b_cond(Cond::Ne, stub.slow_label);
@@ -3484,6 +3506,32 @@ impl BlockCompiler {
             self.a.cmp32(X2, X1);
             let flush = self.a.label();
             self.a.b_cond(Cond::Cs, flush);
+            if stub.update {
+                self.a.ldr32(X0, R_CTX, off!(smc_phys));
+            }
+            self.a.b(stub.resume_label);
+
+            self.a.bind(check_l1);
+            self.a.ldr64(X16, R_CTX, off!(locked_l1_ptr));
+            self.a.cbz(true, X16, stub.slow_label);
+            self.a.and32_const(X1, X0, 0xFFFF_C000, X17);
+            self.a.mov_imm32(X2, 0xE000_0000);
+            self.a.cmp32(X1, X2);
+            self.a.b_cond(Cond::Ne, stub.slow_label);
+            if matches!(stub.kind, StoreStubKind::Stfs { .. } | StoreStubKind::Stfd { .. }) {
+                self.a.tst32_const(X0, 3, X17);
+                self.a.b_cond(Cond::Ne, stub.slow_label);
+            }
+            self.a.and32_const(X1, X0, 0x3FFF, X17);
+            if size > 1 {
+                self.a.cmp32_const(X1, 0x4000 - size, X17);
+                self.a.b_cond(Cond::Hi, stub.slow_label);
+            }
+            if stub.update {
+                self.a.str32(X0, R_CTX, off!(smc_phys));
+            }
+            self.a.add64_uxtw(X3, X16, X1, 0);
+            emit_store_payload_at(&mut self.a, X3, stub.kind, stub.slow_label);
             if stub.update {
                 self.a.ldr32(X0, R_CTX, off!(smc_phys));
             }

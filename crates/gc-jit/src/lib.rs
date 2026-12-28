@@ -421,6 +421,10 @@ pub struct GekkoJit {
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     active_fastmem_page_size: usize,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    fastmem_l1_prot_rw: Option<bool>,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    fastmem_l1_seeded_base: usize,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     protected_pages: Box<[bool; MEM1_PAGES]>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     pending_unprotect: Vec<usize>,
@@ -499,6 +503,8 @@ impl GekkoJit {
                 fault_ctx: Box::new(FaultHandlerCtx::default()),
                 active_fastmem_base: 0,
                 active_fastmem_page_size: 4096,
+                fastmem_l1_prot_rw: None,
+                fastmem_l1_seeded_base: 0,
                 protected_pages: Box::new([false; MEM1_PAGES]),
                 pending_unprotect: Vec::new(),
                 need_unprotect_all: false,
@@ -616,6 +622,7 @@ impl GekkoJit {
             }
             self.pending_unprotect.clear();
             self.need_unprotect_all = true;
+            self.fastmem_l1_prot_rw = None;
             if let Some(tramp) = self.trampolines {
                 self.dispatch.fill(DispatchEntry::empty(tramp.uncompiled));
             }
@@ -1213,6 +1220,7 @@ impl GekkoJit {
             if base_usize != self.active_fastmem_base || page_sz != self.active_fastmem_page_size {
                 self.active_fastmem_base = base_usize;
                 self.active_fastmem_page_size = page_sz;
+                self.fastmem_l1_prot_rw = None;
                 self.protected_pages.fill(false);
                 self.pending_unprotect.clear();
                 self.need_unprotect_all = false;
@@ -1230,6 +1238,12 @@ impl GekkoJit {
                 }
             }
             if base_usize != 0 {
+                if self.fastmem_l1_seeded_base != base_usize {
+                    if let Some(l1) = bus.fastmem_locked_l1_mut() {
+                        l1.copy_from_slice(&*cpu.locked_l1);
+                    }
+                    self.fastmem_l1_seeded_base = base_usize;
+                }
                 self.sync_fastmem_unprotects(bus);
             }
         }
@@ -1258,6 +1272,10 @@ impl GekkoJit {
         self.ctx.mem1_ptr = mem1_ptr;
         let mem1_len_clamped = mem1.len().min(MEM1_SIZE) as u32;
         self.ctx.mem1_len = mem1_len_clamped;
+        let locked_l1_base_ptr = bus
+            .fastmem_locked_l1_mut()
+            .map_or_else(|| cpu.locked_l1.as_mut_ptr(), |l| l.as_mut_ptr());
+        let fastmem_active_base = arena_base.map_or(0, |p| p as usize);
 
         // Asynchronous PowerPC exceptions are masked when `MSR.EE == 0`: only
         // synchronous exceptions (or async exceptions while `EE == 1`) require stepping
@@ -1337,13 +1355,15 @@ impl GekkoJit {
                     0
                 };
                 let lce = (cpu.spr[spr::HID2] & hid2_bits::LCE) != 0;
-                self.ctx.locked_l1_ptr = if lce
-                    && (f.fast_mem1_mode == 1 || (f.fast_mem1_mode == 2 && self.dbat_l1_ok))
-                {
-                    cpu.locked_l1.as_mut_ptr()
-                } else {
-                    core::ptr::null_mut()
-                };
+                let l1_enabled =
+                    lce && (f.fast_mem1_mode == 1 || (f.fast_mem1_mode == 2 && self.dbat_l1_ok));
+                let want_l1_prot = f.use_fastmem && l1_enabled;
+                if fastmem_active_base != 0 && self.fastmem_l1_prot_rw != Some(want_l1_prot) {
+                    bus.fastmem_protect_locked_l1(want_l1_prot);
+                    self.fastmem_l1_prot_rw = Some(want_l1_prot);
+                }
+                self.ctx.locked_l1_ptr =
+                    if l1_enabled { locked_l1_base_ptr } else { core::ptr::null_mut() };
                 self.ctx.fast_mem1_mode = f.fast_mem1_mode;
                 self.ctx.mode = m;
                 (m, f)

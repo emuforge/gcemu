@@ -80,19 +80,26 @@ size in `4 KiB..=64 KiB` (4 KiB on Linux/Android `x86_64` and `AArch64`; 16 KiB 
    `0xCC00_8000`, EFB, Locked L1 `0xE000_0000..=0xE000_3FFF`, or a write-protected MEM1 code
    page), `fastmem_fault_callback` locates the owning partition, binary-searches its fault slice,
    records up to 64 events for post-exit backpatching, and redirects `RIP` (`x86_64`) or `PC`
-   (`AArch64`) to the block's out-of-line stub.
-3. **In-Place Backpatching:** After native exit, non-MEM1 sites (MMIO, WGP, Locked L1) backpatch
-   on first fault and mixed-page ReadOnly MEM1 store sites backpatch after 4 hits:
+   (`AArch64`) to the block's out-of-line stub. The 16 KiB Locked L1 Data Cache
+   (`0xE000_0000..=0xE000_3FFF`) is mapped directly into the arena as Region 1 (starting at
+   `AliasProt::None` and toggled to `AliasProt::ReadWrite` only while `HID2.LCE == 1` and a DBAT
+   maps `0xE000_0000`), so aligned integer, FP, and paired-single Type 0 accesses execute as a
+   single host instruction with zero fault or backpatch.
+3. **In-Place Backpatching:** After native exit, non-MEM1 sites (MMIO, WGP, Locked L1 fallback)
+   backpatch on first fault and mixed-page ReadOnly MEM1 store sites backpatch after 4 hits:
    - `x86_64`: 5-byte `jmp rel32` (faulting instruction padded to `>= 5` bytes at compile time).
    - `AArch64`: single 4-byte `b rel26` directly overwriting the 4-byte `ldr`/`str` word.
-4. **Direct C-ABI MMIO & Locked-L1 Trampolines:** Backpatched integer load/store stubs call
+4. **Direct C-ABI MMIO & Locked-L1 Stubs:** Backpatched integer load/store stubs call
    partition-0 `mmio_read` / `mmio_write` trampolines (saving all live caller-saved GPRs and
    XMM/NEON vectors across System V, Win64, and AAPCS64). Aligned MMIO reads (`0xCC00_0000..7FFF`
    / `0x0C00_0000..7FFF`) and non-DMA MMIO writes (`CP`, `PE`, `VI`, `MI`, `SI`, `AI`,
    `PI_INTSR`/`PI_INTMR`, non-DMA `DSP`) run directly on `Bus` without exiting `run_slice_native`
    (exiting cleanly with `LIMIT` if an immediate `MSR.EE == 1` IRQ asserts, and deferring
    `CP`/`PE`/`PI` accesses while WGP bytes are staged). Locked L1 (`0xE000_0000..3FFF`) and
-   polymorphic MEM1 reloads run inline inside the trampoline with zero Rust call.
+   polymorphic MEM1 reloads run inline inside the integer trampolines and FP/PS fault stubs
+   (`FpLoadFaultStub`, `FastmemStoreStub`, `WgpStoreStub`, `PsqIntLoadStub`, `PsqIntStoreStub`)
+   so shared sites never poison subsequent MEM1 accesses and quantized `psq_l`/`psq_st`
+   (`u8`/`u16`/`i8`/`i16`) on Locked L1 stay native.
 5. **Host-Page-Granularity `mprotect` + Two-Level SMC Bitmap:**
    - Compiled MEM1 blocks mark 4 KiB pages in `code_pages[6145]` and individual instruction words
      in `word_bitmap[98_304]` (1 bit per 32-bit word).

@@ -2053,3 +2053,330 @@ fn round3_masked_async_exc_inline_sc_mtmsr_force25bit_and_fast_stores_match_inte
         jit.stats().interp_steps
     );
 }
+
+#[test]
+fn locked_l1_fp_ps_fastmem_and_quantized_stubs_match_interpreter_without_poisoning() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    use forge_jit_memory::{AliasProt, ArenaAlias, FastmemArena, FastmemControl, FastmemRegion};
+    use gc_types::map::{LOCKED_L1_BASE, LOCKED_L1_SIZE, MEM1_SIZE};
+
+    struct L1TestBus {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        fastmem: Option<(FastmemRegion, FastmemRegion, FastmemControl)>,
+        mem1_fallback: Vec<u8>,
+        l1_fallback: Box<[u8; LOCKED_L1_SIZE]>,
+        use_arena: bool,
+    }
+    impl L1TestBus {
+        fn new(use_arena: bool) -> Self {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if use_arena {
+                let aliases = [
+                    ArenaAlias { guest_offset: 0x0000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: 0x8000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: 0xC000_0000, region_index: 0 },
+                    ArenaAlias { guest_offset: LOCKED_L1_BASE, region_index: 1 },
+                ];
+                if let Ok(arena) = FastmemArena::new(&[MEM1_SIZE, LOCKED_L1_SIZE], &aliases) {
+                    let (ctrl, mut regions) = arena.into_parts();
+                    if let (Some(l1), Some(mem1)) = (regions.pop(), regions.pop()) {
+                        let _ = ctrl.protect_region_aliases(1, 0, LOCKED_L1_SIZE, AliasProt::None);
+                        return Self {
+                            fastmem: Some((mem1, l1, ctrl)),
+                            mem1_fallback: Vec::new(),
+                            l1_fallback: Box::new([0; LOCKED_L1_SIZE]),
+                            use_arena,
+                        };
+                    }
+                }
+            }
+            Self {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                fastmem: None,
+                mem1_fallback: vec![0; MEM1_SIZE],
+                l1_fallback: Box::new([0; LOCKED_L1_SIZE]),
+                use_arena,
+            }
+        }
+        fn write_code(&mut self, phys: u32, words: &[u32]) {
+            let mem = self.mem1_mut();
+            for (i, &w) in words.iter().enumerate() {
+                let off = (phys as usize) + i * 4;
+                mem[off..off + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+    impl Clone for L1TestBus {
+        fn clone(&self) -> Self {
+            let mut copy = Self::new(self.use_arena);
+            copy.mem1_mut().copy_from_slice(self.mem1());
+            if let Some(src) = self.fastmem_locked_l1() {
+                copy.fastmem_locked_l1_mut().expect("l1").copy_from_slice(src);
+            } else {
+                copy.l1_fallback.copy_from_slice(&*self.l1_fallback);
+            }
+            copy
+        }
+    }
+    impl Bus for L1TestBus {
+        fn read8(&mut self, addr: u32, _: Cycle) -> (u8, Cost) {
+            (self.mem1().get(addr as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, addr: u32, _: Cycle) -> (u16, Cost) {
+            let m = self.mem1();
+            let a = addr as usize;
+            let v = if a + 2 <= m.len() { u16::from_be_bytes([m[a], m[a + 1]]) } else { 0 };
+            (v, 0)
+        }
+        fn read32(&mut self, addr: u32, _: Cycle) -> (u32, Cost) {
+            let m = self.mem1();
+            let a = addr as usize;
+            let v = if a + 4 <= m.len() {
+                u32::from_be_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read64(&mut self, addr: u32, now: Cycle) -> (u64, Cost) {
+            let (hi, c0) = self.read32(addr, now);
+            let (lo, c1) = self.read32(addr.wrapping_add(4), now);
+            ((u64::from(hi) << 32) | u64::from(lo), c0 + c1)
+        }
+        fn write8(&mut self, addr: u32, val: u8, _: Cycle) -> Cost {
+            if let Some(slot) = self.mem1_mut().get_mut(addr as usize) {
+                *slot = val;
+            }
+            0
+        }
+        fn write16(&mut self, addr: u32, val: u16, _: Cycle) -> Cost {
+            let m = self.mem1_mut();
+            let a = addr as usize;
+            if a + 2 <= m.len() {
+                m[a..a + 2].copy_from_slice(&val.to_be_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, addr: u32, val: u32, _: Cycle) -> Cost {
+            let m = self.mem1_mut();
+            let a = addr as usize;
+            if a + 4 <= m.len() {
+                m[a..a + 4].copy_from_slice(&val.to_be_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, addr: u32, value: u64, now: Cycle) -> Cost {
+            self.write32(addr, (value >> 32) as u32, now)
+                + self.write32(addr.wrapping_add(4), value as u32, now)
+        }
+        fn mem1(&self) -> &[u8] {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((ref m, _, _)) = self.fastmem {
+                return m;
+            }
+            &self.mem1_fallback
+        }
+        fn mem1_mut(&mut self) -> &mut [u8] {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((ref mut m, _, _)) = self.fastmem {
+                return m;
+            }
+            &mut self.mem1_fallback
+        }
+        fn write_gather_pipe(&mut self, _: &[u8; 32], _: Cycle) {}
+        fn external_irq_pending(&self) -> bool {
+            false
+        }
+        fn fastmem_arena_base(&mut self) -> Option<*mut u8> {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((_, _, ref ctrl)) = self.fastmem {
+                return Some(ctrl.arena_base());
+            }
+            None
+        }
+        fn fastmem_page_size(&self) -> usize {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((_, _, ref ctrl)) = self.fastmem {
+                return ctrl.page_size();
+            }
+            4096
+        }
+        fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((_, _, ref ctrl)) = self.fastmem {
+                let prot = if read_only { AliasProt::ReadOnly } else { AliasProt::ReadWrite };
+                let _ = ctrl.protect_region_aliases(0, phys_page_4k * 4096, 4096, prot);
+            }
+        }
+        fn fastmem_locked_l1(&self) -> Option<&[u8]> {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((_, ref l1, _)) = self.fastmem {
+                return Some(l1);
+            }
+            None
+        }
+        fn fastmem_locked_l1_mut(&mut self) -> Option<&mut [u8]> {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((_, ref mut l1, _)) = self.fastmem {
+                return Some(l1);
+            }
+            None
+        }
+        fn fastmem_protect_locked_l1(&self, read_write: bool) {
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if let Some((_, _, ref ctrl)) = self.fastmem {
+                let prot = if read_write { AliasProt::ReadWrite } else { AliasProt::None };
+                let _ = ctrl.protect_region_aliases(1, 0, LOCKED_L1_SIZE, prot);
+            }
+        }
+    }
+
+    let psq_op = |op: u32, fr: u32, ra: u32, w: u32, i: u32, disp: i16| -> u32 {
+        (op << 26)
+            | (fr << 21)
+            | (ra << 16)
+            | (w << 15)
+            | (i << 12)
+            | ((disp as u16) as u32 & 0xFFF)
+    };
+    let blr = x_form(19, 20, 0, 0, 16, false);
+
+    // 1. Hardware fastmem + software fastmem: FP/PS + quantized u8/u16/i8/i16 on 0xE000_0000
+    //    AND shared helper called with 0xE000_0000 first then MEM1 (no backpatch poisoning!).
+    for use_arena in [true, false] {
+        let mut bus = L1TestBus::new(use_arena);
+        let mut cpu = Gekko::new();
+        cpu.pc = 0x8000_1000;
+        cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+        cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+        cpu.spr[spr::IBAT0L] = 0x0000_0002;
+        cpu.spr[spr::DBAT0U] = 0x8000_01FE; // 16 MiB MEM1 cached at 0x8000_0000
+        cpu.spr[spr::DBAT0L] = 0x0000_0002;
+        cpu.spr[spr::DBAT2U] = 0x8100_00FE; // upper 8 MiB MEM1 cached at 0x8100_0000
+        cpu.spr[spr::DBAT2L] = 0x0100_0002;
+        cpu.spr[spr::DBAT1U] = 0xC000_01FE; // 16 MiB MEM1 uncached at 0xC000_0000
+        cpu.spr[spr::DBAT1L] = 0x0000_002A;
+        cpu.spr[spr::DBAT3U] = 0xC100_00FE; // upper 8 MiB MEM1 uncached at 0xC100_0000
+        cpu.spr[spr::DBAT3L] = 0x0100_002A;
+        cpu.spr[spr::HID4] = gc_cpu::regs::hid4_bits::SBE;
+        cpu.spr[spr::DBAT5U] = 0xE000_0002; // 128 KiB Locked L1 at 0xE000_0000
+        cpu.spr[spr::DBAT5L] = 0xE000_0002;
+        cpu.rebuild_bats();
+        cpu.spr[spr::HID2] = hid2_bits::LCE | hid2_bits::PSE | hid2_bits::LSQE;
+        // GQR1: ld=u8 (type 4, scale 0), st=u8 (type 4, scale 0)
+        cpu.spr[spr::GQR0 + 1] = (4 << 16) | 4;
+        // GQR2: ld=u16 (type 5, scale 0), st=u16 (type 5, scale 0)
+        cpu.spr[spr::GQR0 + 2] = (5 << 16) | 5;
+        // GQR3: ld=i8 (type 6, scale 0), st=i8 (type 6, scale 0)
+        cpu.spr[spr::GQR0 + 3] = (6 << 16) | 6;
+        // GQR4: ld=i16 (type 7, scale 0), st=i16 (type 7, scale 0)
+        cpu.spr[spr::GQR0 + 4] = (7 << 16) | 7;
+
+        let l1_init = |buf: &mut [u8]| {
+            buf[0x00..0x04].copy_from_slice(&1.5_f32.to_bits().to_be_bytes());
+            buf[0x04..0x08].copy_from_slice(&(-2.25_f32).to_bits().to_be_bytes());
+            buf[0x08..0x10].copy_from_slice(&std::f64::consts::PI.to_bits().to_be_bytes());
+            buf[0x20..0x22].copy_from_slice(&[12, 200]); // u8 pair
+            buf[0x24..0x26].copy_from_slice(&1000_u16.to_be_bytes());
+            buf[0x26..0x28].copy_from_slice(&50000_u16.to_be_bytes());
+            buf[0x28..0x2A].copy_from_slice(&[(-15_i8) as u8, 42]); // i8 pair
+            buf[0x2C..0x2E].copy_from_slice(&(-1234_i16).to_be_bytes());
+            buf[0x2E..0x30].copy_from_slice(&5678_i16.to_be_bytes());
+        };
+        if let Some(l1) = bus.fastmem_locked_l1_mut() {
+            l1_init(l1);
+        } else {
+            l1_init(&mut *bus.l1_fallback);
+        }
+        l1_init(&mut *cpu.locked_l1);
+        // Mirror test float pair in MEM1 at 0x8000_4000 for polymorphic shared-helper call.
+        {
+            let m = bus.mem1_mut();
+            m[0x4000..0x4004].copy_from_slice(&7.5_f32.to_bits().to_be_bytes());
+            m[0x4004..0x4008].copy_from_slice(&(-8.25_f32).to_bits().to_be_bytes());
+        }
+
+        // Helper at 0x8000_2000: `psq_l f10, 0(r3), 0, 0; psq_st f10, 0(r4), 0, 0; blr`
+        bus.write_code(0x2000, &[psq_op(56, 10, 3, 0, 0, 0), psq_op(60, 10, 4, 0, 0, 0), blr]);
+        let main_code = [
+            // Shared helper called on Locked L1 first, then MEM1!
+            i_form(0x1000, false, true), // bl 0x8000_2000 (r3=0xE000_0000, r4=0xE000_0040)
+            d_form(52, 10, 4, 8),        // stfs f10, 8(r4)
+            d_form(48, 11, 3, 0),        // lfs f11, 0(r3)
+            d_form(50, 12, 3, 8),        // lfd f12, 8(r3)
+            d_form(54, 12, 4, 16),       // stfd f12, 16(r4)
+            // Quantized u8/u16/i8/i16 load + store on Locked L1!
+            psq_op(56, 13, 3, 0, 1, 0x20), // psq_l u8 pair
+            psq_op(60, 13, 4, 0, 1, 0x20), // psq_st u8 pair
+            psq_op(56, 14, 3, 0, 2, 0x24), // psq_l u16 pair
+            psq_op(60, 14, 4, 0, 2, 0x24), // psq_st u16 pair
+            psq_op(56, 15, 3, 0, 3, 0x28), // psq_l i8 pair
+            psq_op(60, 15, 4, 0, 3, 0x28), // psq_st i8 pair
+            psq_op(56, 16, 3, 0, 4, 0x2C), // psq_l i16 pair
+            psq_op(60, 16, 4, 0, 4, 0x2C), // psq_st i16 pair
+            // Now call the exact same helper on MEM1 (r3=r5, r4=r6)!
+            x_form(31, 5, 3, 5, 444, false), // mr r3, r5
+            x_form(31, 6, 4, 6, 444, false), // mr r4, r6
+            i_form(0x0FC4, false, true),     // bl 0x8000_2000
+            i_form(0, false, false),         // b .
+        ];
+        bus.write_code(0x1000, &main_code);
+        cpu.gpr[3] = 0xE000_0000;
+        cpu.gpr[4] = 0xE000_0040;
+        cpu.gpr[5] = 0x8000_4000;
+        cpu.gpr[6] = 0x8000_4040;
+
+        let mut ref_cpu = cpu.clone();
+        let mut ref_bus = bus.clone();
+        let mut jit = GekkoJit::new();
+        jit.run_checked(&mut cpu, &mut bus, 200)
+            .expect("Locked L1 FP/PS and quantized accesses must match interpreter");
+        ref_cpu.run_slice(&mut ref_bus, 200);
+
+        if let (Some(j_l1), Some(r_l1)) = (bus.fastmem_locked_l1(), ref_bus.fastmem_locked_l1()) {
+            assert_eq!(j_l1, r_l1, "Locked L1 bytes diverged (use_arena={use_arena})");
+        }
+        assert_eq!(
+            &bus.mem1()[0x4040..0x4048],
+            &ref_bus.mem1()[0x4040..0x4048],
+            "MEM1 bytes diverged after Locked L1 call (use_arena={use_arena})"
+        );
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        assert_eq!(
+            jit.stats().interp_steps,
+            0,
+            "expected 0 interp_steps for Locked L1 FP/PS + quantized (use_arena={use_arena}), got {}",
+            jit.stats().interp_steps
+        );
+    }
+
+    // 2. With HID2.LCE == 0, Region 1 stays AliasProt::None and 0xE000_0000 faults cleanly.
+    let mut bus = L1TestBus::new(true);
+    let mut cpu = Gekko::new();
+    cpu.pc = 0x8000_1000;
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT2U] = 0x8100_00FE;
+    cpu.spr[spr::DBAT2L] = 0x0100_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.spr[spr::DBAT3U] = 0xC100_00FE;
+    cpu.spr[spr::DBAT3L] = 0x0100_002A;
+    cpu.spr[spr::HID4] = gc_cpu::regs::hid4_bits::SBE;
+    cpu.spr[spr::DBAT5U] = 0xE000_0002;
+    cpu.spr[spr::DBAT5L] = 0xE000_0002;
+    cpu.rebuild_bats();
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE; // LCE == 0!
+    cpu.gpr[3] = 0xE000_0000;
+    bus.write_code(0x1000, &[psq_op(56, 1, 3, 0, 0, 0), i_form(0, false, false)]);
+    let mut jit = GekkoJit::new();
+    let _ = jit.run_slice(&mut cpu, &mut bus, 20);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    assert!(
+        jit.stats().interp_steps > 0,
+        "HID2.LCE == 0 must not serve Locked L1 directly from fastmem"
+    );
+}

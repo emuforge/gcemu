@@ -8,7 +8,7 @@ use gc_cpu::decode;
 use gc_cpu::regs::{Fpr, fpscr_bits, spr};
 
 use crate::backend_x64::{
-    BlockCompiler, FastmemStoreStub, FmaTieStub, LowerOutcome, PendingFastmemSite,
+    BlockCompiler, FastmemStoreStub, FmaTieStub, FpLoadFaultStub, LowerOutcome, PendingFastmemSite,
     PreconvertedPayload, PsqIntLoadStub, PsqIntStoreStub, StoreStubKind, WgpStoreStub,
     emit_ftz_conv_be, emit_update_fprf_normal_or_zero_asm,
 };
@@ -81,6 +81,8 @@ impl BlockCompiler {
         if fast_direct {
             let r_a = self.gpr.lock_read(&mut self.a, ra, &gpr_nu);
             let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+            let fault_stub_lbl = self.a.label();
+            let resume_lbl = self.a.label();
             let fault_offset = self.a.len();
             if double {
                 if self.cfg.has_movbe {
@@ -94,10 +96,21 @@ impl BlockCompiler {
                 self.a.mov32_rm_sib_disp(Reg::Rdx, Reg::R13, r_a, simm);
             }
             self.a.pad_to_min_bytes(fault_offset, 5);
+            self.a.bind(resume_lbl);
             self.pending_fastmem_sites.push(PendingFastmemSite {
                 fault_offset,
-                stub_label: slow_lbl,
+                stub_label: fault_stub_lbl,
                 is_store: false,
+            });
+            self.fp_load_fault_stubs.push(FpLoadFaultStub {
+                stub_label: fault_stub_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                size,
+                use_movbe: self.cfg.has_movbe,
+                check_align: false,
+                check_mem1: true,
+                base_disp: Some((r_a, simm)),
             });
             if !self.cfg.has_movbe {
                 if double {
@@ -143,6 +156,8 @@ impl BlockCompiler {
                 self.a.jcc(Cc::Ne, slow_lbl);
             }
 
+            let fault_stub_lbl = self.a.label();
+            let resume_lbl = self.a.label();
             let fault_offset = self.a.len();
             if double {
                 if self.cfg.has_movbe {
@@ -156,10 +171,21 @@ impl BlockCompiler {
                 self.a.mov32_rm_sib(Reg::Rdx, Reg::R13, Reg::Rax);
             }
             self.a.pad_to_min_bytes(fault_offset, 5);
+            self.a.bind(resume_lbl);
             self.pending_fastmem_sites.push(PendingFastmemSite {
                 fault_offset,
-                stub_label: slow_lbl,
+                stub_label: fault_stub_lbl,
                 is_store: false,
+            });
+            self.fp_load_fault_stubs.push(FpLoadFaultStub {
+                stub_label: fault_stub_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                size,
+                use_movbe: self.cfg.has_movbe,
+                check_align: false,
+                check_mem1: true,
+                base_disp: None,
             });
 
             if !self.cfg.has_movbe {
@@ -170,22 +196,38 @@ impl BlockCompiler {
                 }
             }
         } else {
-            self.emit_soft_mem1_check(size, false, slow_lbl);
+            let l1_load_lbl = self.a.label();
+            let resume_lbl = self.a.label();
+            self.emit_soft_mem1_check(size, false, l1_load_lbl);
             self.a.test32_ri(Reg::Rcx, 3);
             self.a.jcc(Cc::Ne, slow_lbl);
             if double {
                 if self.cfg.has_movbe {
                     self.a.movbe64_rm_sib_disp(Reg::Rdx, Reg::R13, Reg::Rcx, 0);
+                    self.a.bind(resume_lbl);
                 } else {
                     self.a.mov64_rm_sib(Reg::Rdx, Reg::R13, Reg::Rcx);
+                    self.a.bind(resume_lbl);
                     self.a.bswap64(Reg::Rdx);
                 }
             } else if self.cfg.has_movbe {
                 self.a.movbe32_rm_sib_disp(Reg::Rdx, Reg::R13, Reg::Rcx, 0);
+                self.a.bind(resume_lbl);
             } else {
                 self.a.mov32_rm_sib(Reg::Rdx, Reg::R13, Reg::Rcx);
+                self.a.bind(resume_lbl);
                 self.a.bswap32(Reg::Rdx);
             }
+            self.fp_load_fault_stubs.push(FpLoadFaultStub {
+                stub_label: l1_load_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                size,
+                use_movbe: self.cfg.has_movbe,
+                check_align: true,
+                check_mem1: false,
+                base_disp: None,
+            });
         }
 
         if double {
@@ -549,6 +591,8 @@ impl BlockCompiler {
                     self.a.jcc(Cc::Ns, slow_lbl);
                 }
             }
+            let fault_stub_lbl = self.a.label();
+            let resume_lbl = self.a.label();
             let fault_offset = self.a.len();
             if scalar {
                 if self.cfg.has_movbe {
@@ -562,10 +606,21 @@ impl BlockCompiler {
                 self.a.mov64_rm_sib_disp(Reg::Rdx, Reg::R13, idx_reg, disp);
             }
             self.a.pad_to_min_bytes(fault_offset, 5);
+            self.a.bind(resume_lbl);
             self.pending_fastmem_sites.push(PendingFastmemSite {
                 fault_offset,
-                stub_label: slow_lbl,
+                stub_label: fault_stub_lbl,
                 is_store: false,
+            });
+            self.fp_load_fault_stubs.push(FpLoadFaultStub {
+                stub_label: fault_stub_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                size: if scalar { 4 } else { 8 },
+                use_movbe: self.cfg.has_movbe,
+                check_align: false,
+                check_mem1: true,
+                base_disp: if use_base_disp { Some((idx_reg, disp)) } else { None },
             });
 
             if scalar {
@@ -604,9 +659,12 @@ impl BlockCompiler {
             }
         } else {
             let size = if scalar { 4 } else { 8 };
-            self.emit_soft_mem1_check(size, false, slow_lbl);
+            let l1_load_lbl = self.a.label();
+            let resume_lbl = self.a.label();
+            self.emit_soft_mem1_check(size, false, l1_load_lbl);
             if scalar {
                 self.a.mov32_rm_sib(Reg::Rdx, Reg::R13, Reg::Rcx);
+                self.a.bind(resume_lbl);
                 self.a.bswap32(Reg::Rdx);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rdx);
                 self.a.and32_ri(Reg::Rcx, 0x7F80_0000);
@@ -619,6 +677,7 @@ impl BlockCompiler {
                 self.a.unpcklpd(Xmm::Xmm0, Xmm::Xmm1);
             } else {
                 self.a.mov64_rm_sib(Reg::Rdx, Reg::R13, Reg::Rcx);
+                self.a.bind(resume_lbl);
                 self.a.bswap64(Reg::Rdx);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rdx);
                 self.a.and32_ri(Reg::Rcx, 0x7F80_0000);
@@ -635,6 +694,16 @@ impl BlockCompiler {
                 self.a.cvtss2sd(Xmm::Xmm1, Xmm::Xmm1);
                 self.a.unpcklpd(Xmm::Xmm0, Xmm::Xmm1);
             }
+            self.fp_load_fault_stubs.push(FpLoadFaultStub {
+                stub_label: l1_load_lbl,
+                resume_label: resume_lbl,
+                slow_label: slow_lbl,
+                size,
+                use_movbe: false,
+                check_align: false,
+                check_mem1: false,
+                base_disp: None,
+            });
         }
 
         self.a.bind(done_lbl);

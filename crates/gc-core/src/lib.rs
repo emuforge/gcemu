@@ -1103,7 +1103,19 @@ impl Stateful for Machine {
             self.deinterlace.state(io);
             self.last_field_even.state(io);
             self.frame_count.state(io);
+            // Keep `cpu.locked_l1` and the fastmem arena's Region 1 view in sync without
+            // changing the `CPU0` or `BUS0` savestate shape hashes.
+            if !io.loading()
+                && let Some(l1) = self.bus.mem.fastmem_locked_l1()
+            {
+                self.cpu.locked_l1.copy_from_slice(l1);
+            }
             self.cpu.state(io);
+            if io.loading()
+                && let Some(l1) = self.bus.mem.fastmem_locked_l1_mut()
+            {
+                l1.copy_from_slice(&*self.cpu.locked_l1);
+            }
             self.bus.state(io);
             self.di.state(io);
             self.dsp.state_section(io);

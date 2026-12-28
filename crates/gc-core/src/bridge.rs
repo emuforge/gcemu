@@ -1118,4 +1118,19 @@ impl Bus for CoreBus<'_, '_> {
     fn fastmem_protect_mem1_page(&self, phys_page_4k: usize, read_only: bool) {
         self.bus.fastmem_protect_mem1_page(phys_page_4k, read_only);
     }
+
+    #[inline]
+    fn fastmem_locked_l1(&self) -> Option<&[u8]> {
+        self.bus.mem.fastmem_locked_l1()
+    }
+
+    #[inline]
+    fn fastmem_locked_l1_mut(&mut self) -> Option<&mut [u8]> {
+        self.bus.mem.fastmem_locked_l1_mut()
+    }
+
+    #[inline]
+    fn fastmem_protect_locked_l1(&self, read_write: bool) {
+        self.bus.mem.fastmem_protect_locked_l1(read_write);
+    }
 }

@@ -443,8 +443,13 @@ impl Gekko {
                 self.pending_bus_cost = self.pending_bus_cost.saturating_add(cost);
                 let lc_idx = ((req.lc_addr as usize).wrapping_add(offset)) & (LOCKED_L1_SIZE - 1);
                 let bytes = word.to_be_bytes();
+                let l1 = if let Some(l) = bus.fastmem_locked_l1_mut() {
+                    l
+                } else {
+                    &mut *self.locked_l1
+                };
                 for (i, &b) in bytes.iter().enumerate() {
-                    self.locked_l1[(lc_idx + i) & (LOCKED_L1_SIZE - 1)] = b;
+                    l1[(lc_idx + i) & (LOCKED_L1_SIZE - 1)] = b;
                 }
                 offset += 4;
             }
@@ -453,12 +458,15 @@ impl Gekko {
             let mut offset = 0usize;
             while offset < total_bytes {
                 let lc_idx = ((req.lc_addr as usize).wrapping_add(offset)) & (LOCKED_L1_SIZE - 1);
-                let word = u32::from_be_bytes([
-                    self.locked_l1[lc_idx],
-                    self.locked_l1[(lc_idx + 1) & (LOCKED_L1_SIZE - 1)],
-                    self.locked_l1[(lc_idx + 2) & (LOCKED_L1_SIZE - 1)],
-                    self.locked_l1[(lc_idx + 3) & (LOCKED_L1_SIZE - 1)],
-                ]);
+                let word = {
+                    let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
+                    u32::from_be_bytes([
+                        l1[lc_idx],
+                        l1[(lc_idx + 1) & (LOCKED_L1_SIZE - 1)],
+                        l1[(lc_idx + 2) & (LOCKED_L1_SIZE - 1)],
+                        l1[(lc_idx + 3) & (LOCKED_L1_SIZE - 1)],
+                    ])
+                };
                 let cost = bus.write32(req.mem_addr.wrapping_add(offset as u32), word, self.cycles);
                 self.pending_bus_cost = self.pending_bus_cost.saturating_add(cost);
                 offset += 4;
@@ -490,11 +498,12 @@ impl Gekko {
 
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
+            let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
             return Some(u32::from_be_bytes([
-                self.locked_l1[idx],
-                self.locked_l1[(idx + 1) & (LOCKED_L1_SIZE - 1)],
-                self.locked_l1[(idx + 2) & (LOCKED_L1_SIZE - 1)],
-                self.locked_l1[(idx + 3) & (LOCKED_L1_SIZE - 1)],
+                l1[idx],
+                l1[(idx + 1) & (LOCKED_L1_SIZE - 1)],
+                l1[(idx + 2) & (LOCKED_L1_SIZE - 1)],
+                l1[(idx + 3) & (LOCKED_L1_SIZE - 1)],
             ]));
         }
 
@@ -507,7 +516,8 @@ impl Gekko {
     pub fn read8<B: Bus>(&mut self, bus: &mut B, ea: u32) -> Option<u8> {
         let (phys, _) = self.translate_data(bus, ea, false)?;
         if self.is_locked_l1(phys) {
-            return Some(self.locked_l1[(phys - LOCKED_L1_BASE) as usize]);
+            let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
+            return Some(l1[(phys - LOCKED_L1_BASE) as usize]);
         }
         if phys as usize >= MEM1_SIZE {
             self.wait_watch.mark_mmio_read();
@@ -527,10 +537,8 @@ impl Gekko {
         let (phys, _) = self.translate_data(bus, ea, false)?;
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
-            return Some(u16::from_be_bytes([
-                self.locked_l1[idx],
-                self.locked_l1[(idx + 1) & (LOCKED_L1_SIZE - 1)],
-            ]));
+            let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
+            return Some(u16::from_be_bytes([l1[idx], l1[(idx + 1) & (LOCKED_L1_SIZE - 1)]]));
         }
         if phys as usize >= MEM1_SIZE {
             self.wait_watch.mark_mmio_read();
@@ -552,11 +560,12 @@ impl Gekko {
         let (phys, _) = self.translate_data(bus, ea, false)?;
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
+            let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
             return Some(u32::from_be_bytes([
-                self.locked_l1[idx],
-                self.locked_l1[(idx + 1) & (LOCKED_L1_SIZE - 1)],
-                self.locked_l1[(idx + 2) & (LOCKED_L1_SIZE - 1)],
-                self.locked_l1[(idx + 3) & (LOCKED_L1_SIZE - 1)],
+                l1[idx],
+                l1[(idx + 1) & (LOCKED_L1_SIZE - 1)],
+                l1[(idx + 2) & (LOCKED_L1_SIZE - 1)],
+                l1[(idx + 3) & (LOCKED_L1_SIZE - 1)],
             ]));
         }
         if phys as usize >= MEM1_SIZE {
@@ -577,9 +586,10 @@ impl Gekko {
         let (phys, _) = self.translate_data(bus, ea, false)?;
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
+            let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
             let mut bytes = [0u8; 8];
             for (i, slot) in bytes.iter_mut().enumerate() {
-                *slot = self.locked_l1[(idx + i) & (LOCKED_L1_SIZE - 1)];
+                *slot = l1[(idx + i) & (LOCKED_L1_SIZE - 1)];
             }
             return Some(u64::from_be_bytes(bytes));
         }
@@ -602,7 +612,9 @@ impl Gekko {
             return true;
         }
         if self.is_locked_l1(phys) {
-            self.locked_l1[(phys - LOCKED_L1_BASE) as usize] = val;
+            let l1 =
+                if let Some(l) = bus.fastmem_locked_l1_mut() { l } else { &mut *self.locked_l1 };
+            l1[(phys - LOCKED_L1_BASE) as usize] = val;
             return true;
         }
         let cost = bus.write8(phys, val, self.cycles);
@@ -628,8 +640,10 @@ impl Gekko {
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
             let bytes = val.to_be_bytes();
-            self.locked_l1[idx] = bytes[0];
-            self.locked_l1[(idx + 1) & (LOCKED_L1_SIZE - 1)] = bytes[1];
+            let l1 =
+                if let Some(l) = bus.fastmem_locked_l1_mut() { l } else { &mut *self.locked_l1 };
+            l1[idx] = bytes[0];
+            l1[(idx + 1) & (LOCKED_L1_SIZE - 1)] = bytes[1];
             return true;
         }
         let cost = bus.write16(phys, val, self.cycles);
@@ -658,8 +672,10 @@ impl Gekko {
         }
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
+            let l1 =
+                if let Some(l) = bus.fastmem_locked_l1_mut() { l } else { &mut *self.locked_l1 };
             for (i, &b) in val.to_be_bytes().iter().enumerate() {
-                self.locked_l1[(idx + i) & (LOCKED_L1_SIZE - 1)] = b;
+                l1[(idx + i) & (LOCKED_L1_SIZE - 1)] = b;
             }
             return true;
         }
@@ -684,8 +700,10 @@ impl Gekko {
         }
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
+            let l1 =
+                if let Some(l) = bus.fastmem_locked_l1_mut() { l } else { &mut *self.locked_l1 };
             for (i, &b) in val.to_be_bytes().iter().enumerate() {
-                self.locked_l1[(idx + i) & (LOCKED_L1_SIZE - 1)] = b;
+                l1[(idx + i) & (LOCKED_L1_SIZE - 1)] = b;
             }
             return true;
         }
@@ -716,8 +734,10 @@ impl Gekko {
 
         if self.is_locked_l1(phys) {
             let idx = (phys - LOCKED_L1_BASE) as usize;
+            let l1 =
+                if let Some(l) = bus.fastmem_locked_l1_mut() { l } else { &mut *self.locked_l1 };
             for i in 0..32 {
-                self.locked_l1[(idx + i) & (LOCKED_L1_SIZE - 1)] = 0;
+                l1[(idx + i) & (LOCKED_L1_SIZE - 1)] = 0;
             }
             return;
         }
