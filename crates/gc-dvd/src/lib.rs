@@ -787,7 +787,7 @@ mod tests {
         di.write_reg32(reg::LENGTH, 0x20, t1, &mut mem, Some(&mut drive));
         di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, t1, &mut mem, Some(&mut drive));
         let t2 = di.next_event();
-        assert_eq!(t2 - t1, 486); // Fast speed = 1 us
+        assert_eq!(t2 - t1, 145_800); // Fast speed = 300 us minimum command latency
         let id_res = di.catch_up_with_dma(t2, &mut mem, Some(&mut drive));
         assert_eq!(id_res.completed_dma, Some((0x0000, 0x20)));
         assert_eq!(di.drive_state(), DriveState::ReadyNoReadsMade);

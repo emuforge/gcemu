@@ -197,9 +197,11 @@ Direct streaming APIs are also exposed for any `Arc<dyn forge_disc::opened::Read
     (`BUFFER_BACKWARD_SEEK_LIMIT = 64 KiB`), and all already-prefetched blocks
     ahead so consecutive sub-32 KiB sequential reads and 1-block backward
     re-reads hit at `32 MiB/s` with zero extra seeks.
-- **`DiscSpeed::Fast`:** Completes commands after a fixed `1 us` (`486` Gekko
-  cycles) latency so guest software still observes `TSTART` and `TCINT`
-  handshakes deterministically.
+- **`DiscSpeed::Fast`:** Completes commands after a fixed `300 us` (`145,800`
+  Gekko cycles, matching `MINIMUM_COMMAND_LATENCY_CYCLES`) latency so guest
+  software observes `TSTART` and `TCINT` handshakes deterministically without
+  triggering async DVD audio-streaming races seen with near-instant (`< 60 us`)
+  completion.
 - **Drive reset state:** `DvdInterface::reset()` transitions a mounted disc
   into `DriveState::DiscIdNotRead` (matching Dolphin
   `DVDInterface::ResetDrive(spinup=true)`), requiring `ReadDiscID` before

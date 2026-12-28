@@ -76,8 +76,10 @@ pub mod cr_bits {
 const MINIMUM_COMMAND_LATENCY_CYCLES: Cycle = (GEKKO_HZ / 1_000_000) * 300;
 /// Read command startup latency in `Console` timing mode (600 us).
 const READ_COMMAND_LATENCY_CYCLES: Cycle = (GEKKO_HZ / 1_000_000) * 600;
-/// Minimal non-zero completion latency in `Fast` timing mode (1 us).
-const FAST_COMMAND_LATENCY_CYCLES: Cycle = GEKKO_HZ / 1_000_000;
+/// Minimum completion latency in `Fast` timing mode (`300 us`, matching
+/// `MINIMUM_COMMAND_LATENCY_CYCLES` so async DVD readers such as GameCube DSP
+/// ADPCM audio streamers do not drop streams from sub-100 us `TCINT` delivery).
+const FAST_COMMAND_LATENCY_CYCLES: Cycle = MINIMUM_COMMAND_LATENCY_CYCLES;
 /// Drive internal read-ahead streaming buffer size (1 MiB).
 const STREAMING_BUFFER_SIZE: u64 = 1024 * 1024;
 /// Single DVD ECC block size (16 * 2048 = 32 KiB).
