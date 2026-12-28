@@ -198,6 +198,11 @@ impl SharedRing {
         }
         None
     }
+
+    #[cfg(test)]
+    pub(crate) fn buffer_for_id(&self, id: u32) -> Option<vk::Buffer> {
+        self.slots.iter().find(|s| s.id == id).map(|s| s.buffer.handle)
+    }
 }
 
 #[cfg(unix)]

@@ -467,6 +467,9 @@ pub(crate) enum GxCmd {
     /// On-demand readback of the latest GPU XFB snapshot (for screenshots/savestates
     /// after asynchronous `CopyXfbGpuOnly`).
     ReadbackSnapshot { out_buf: Vec<u8>, reply: mpsc::SyncSender<ReadbackResult> },
+    /// Test-only readback of a `SharedRing` slot buffer to assert exact presented pixels.
+    #[cfg(all(test, unix))]
+    ReadbackSharedSlot { id: u32, width: u32, height: u32, reply: mpsc::SyncSender<ReadbackResult> },
     /// Flushes `batch`, copies an EFB color (`R8G8B8A8_UNORM`) or depth (`D32_SFLOAT`)
     /// rectangle downsampled to 1x (`src_width * src_height * 4` bytes) for CPU EFB peek
     /// or CPU-visible EFB-to-Texture MEM1 encoding, and optionally applies `post_clear`.
@@ -1006,6 +1009,11 @@ impl GpuWorker {
                 }
                 GxCmd::ReadbackSnapshot { out_buf, reply } => {
                     let res = self.execute_readback_snapshot(out_buf);
+                    let _ = reply.send(res);
+                }
+                #[cfg(all(test, unix))]
+                GxCmd::ReadbackSharedSlot { id, width, height, reply } => {
+                    let res = self.execute_readback_shared_slot(id, width, height);
                     let _ = reply.send(res);
                 }
                 GxCmd::SyncEfbRectToCpu {
@@ -3944,6 +3952,67 @@ impl GpuWorker {
         Ok((w, h, out_buf))
     }
 
+    #[cfg(all(test, unix))]
+    fn execute_readback_shared_slot(&mut self, id: u32, width: u32, height: u32) -> ReadbackResult {
+        let src_buf = self
+            .shared_ring
+            .buffer_for_id(id)
+            .ok_or_else(|| format!("shared ring slot {id} not found"))?;
+        let byte_len = (width as usize) * (height as usize) * 4;
+        let slot_idx = self.next_slot_ready()?;
+        let cmd = self.slots[slot_idx].cmd;
+        let fence = self.slots[slot_idx].fence;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is idle after fence wait and `src_buf` holds `byte_len` RGBA bytes.
+        unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
+            self.ctx
+                .device
+                .begin_command_buffer(cmd, &begin)
+                .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                src_buf,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let copy_rb = vk::BufferCopy { src_offset: 0, dst_offset: 0, size: byte_len as u64 };
+            self.ctx.device.cmd_copy_buffer(
+                cmd,
+                src_buf,
+                self.slots[slot_idx].readback_buf.handle,
+                &[copy_rb],
+            );
+            self.ctx
+                .device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("end_command_buffer failed: {e}"))?;
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], fence)
+                .map_err(|e| format!("queue_submit(readback_shared) failed: {e}"))?;
+            self.ctx
+                .device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| format!("wait_for_fences(readback_shared) failed: {e}"))?;
+        }
+        let mut out_buf = Vec::new();
+        if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
+            copy_readback_bytes(&mut out_buf, mapped, byte_len, false);
+        } else {
+            out_buf.resize(byte_len, 0);
+        }
+        Ok((width, height, out_buf))
+    }
+
     #[cfg(unix)]
     fn execute_present_shared(
         &mut self,
@@ -3960,8 +4029,13 @@ impl GpuWorker {
                 Some(batch),
             );
         }
-        let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot && batch.is_empty() {
+        // Always present the completed XFB snapshot when one exists, even if the next
+        // frame has already queued trailing draws in `batch`. Submit those draws separately
+        // via `submit_draws_only` after signaling `ready_sem` so the compositor never waits
+        // on next-frame work and never displays a half-drawn working EFB.
+        let had_batch = !batch.is_empty();
+        let use_snapshot = self.has_xfb_snapshot;
+        let staged_rb = if !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
@@ -4008,8 +4082,7 @@ impl GpuWorker {
             return (Err(e), Some(batch));
         }
 
-        let used_existing_src =
-            use_snapshot || staged_rb.is_some_and(|(rb_slot, _, _)| rb_slot != slot_idx);
+        let used_existing_src = use_snapshot || staged_rb.is_some();
         let (out_w, out_h, direct_copied) = if use_snapshot {
             buf_barrier(
                 &self.ctx,
@@ -4035,9 +4108,7 @@ impl GpuWorker {
                 );
             }
             (target_w, target_h, true)
-        } else if let Some((rb_slot, rw, rh)) = staged_rb
-            && rb_slot != slot_idx
-        {
+        } else if let Some((rb_slot, rw, rh)) = staged_rb {
             let src_rb = self.slots[rb_slot].readback_buf.handle;
             buf_barrier(
                 &self.ctx,
@@ -4119,7 +4190,7 @@ impl GpuWorker {
         }
 
         let unattached = if used_existing_src {
-            Some(batch)
+            if had_batch { self.submit_draws_only(batch) } else { Some(batch) }
         } else {
             self.slots[slot_idx].attached_batch = Some(batch);
             None
@@ -4150,10 +4221,9 @@ impl GpuWorker {
         self.dmabuf_active = true;
 
         // Pipelined fast path: `CopyXfbGpuOnly` already copied the finished frame directly
-        // into a DMA-BUF ring slot on the GPU while CPU/DSP ran. Just wait on its fence!
-        if batch.is_empty()
-            && let Some(st) = self.staged_dmabuf.take()
-        {
+        // into a DMA-BUF ring slot on the GPU while CPU/DSP ran. Wait on its fence, then
+        // flush any trailing next-frame draws into the working EFB separately.
+        if let Some(st) = self.staged_dmabuf.take() {
             if !st.fence_waited {
                 let fence = self.slots[st.slot_idx].fence;
                 // SAFETY: Waiting on the already-in-flight GPU submission for this DMA-BUF slot.
@@ -4167,7 +4237,9 @@ impl GpuWorker {
                     return (Err(e), Some(batch));
                 }
             }
-            return (Ok(Some(st.frame)), Some(batch));
+            let unattached =
+                if batch.is_empty() { Some(batch) } else { self.submit_draws_only(batch) };
+            return (Ok(Some(st.frame)), unattached);
         }
 
         // Duplicate / 30 FPS even vblank or static frame: no new XFB copy occurred since the
@@ -4275,8 +4347,9 @@ impl GpuWorker {
             );
         }
 
-        let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot && batch.is_empty() {
+        let had_batch = !batch.is_empty();
+        let use_snapshot = self.has_xfb_snapshot;
+        let staged_rb = if !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
@@ -4353,10 +4426,12 @@ impl GpuWorker {
                     &[copy_reg],
                 );
             }
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.dmabuf_ring.mark_released(id);
+                return (Err(e), Some(batch));
+            }
             (target_w, target_h)
-        } else if let Some((rb_slot, rw, rh)) = staged_rb
-            && rb_slot != slot_idx
-        {
+        } else if let Some((rb_slot, rw, rh)) = staged_rb {
             let src_rb = self.slots[rb_slot].readback_buf.handle;
             buf_barrier(
                 &self.ctx,
@@ -4375,6 +4450,10 @@ impl GpuWorker {
             // SAFETY: Copying Frame 1 staged readback buffer into the exported DMA-BUF slot.
             unsafe {
                 self.ctx.device.cmd_copy_buffer(cmd, src_rb, dst_buf, &[copy_reg]);
+            }
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.dmabuf_ring.mark_released(id);
+                return (Err(e), Some(batch));
             }
             (rw, rh)
         } else {
@@ -4458,10 +4537,9 @@ impl GpuWorker {
         self.iosurface_active = true;
 
         // Pipelined fast path: `CopyXfbGpuOnly` already copied the finished frame directly
-        // into an IOSurface-backed `VkImage` on the GPU while CPU/DSP ran. Just wait on its fence!
-        if batch.is_empty()
-            && let Some(st) = self.staged_iosurface.take()
-        {
+        // into an IOSurface-backed `VkImage` on the GPU while CPU/DSP ran. Wait on its fence,
+        // then flush any trailing next-frame draws into the working EFB separately.
+        if let Some(st) = self.staged_iosurface.take() {
             if !st.fence_waited {
                 let fence = self.slots[st.slot_idx].fence;
                 // SAFETY: Waiting on the already-in-flight GPU submission for this IOSurface slot.
@@ -4475,7 +4553,9 @@ impl GpuWorker {
                     return (Err(e), Some(batch));
                 }
             }
-            return (Ok(Some(st.frame)), Some(batch));
+            let unattached =
+                if batch.is_empty() { Some(batch) } else { self.submit_draws_only(batch) };
+            return (Ok(Some(st.frame)), unattached);
         }
 
         // Duplicate / 30 FPS even vblank or static frame: no new XFB copy occurred since the
@@ -4643,8 +4723,9 @@ impl GpuWorker {
             );
         }
 
-        let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot && batch.is_empty() {
+        let had_batch = !batch.is_empty();
+        let use_snapshot = self.has_xfb_snapshot;
+        let staged_rb = if !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
@@ -4708,7 +4789,7 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            self.record_buffer_to_image(
+            let dims = self.record_buffer_to_image(
                 cmd,
                 self.xfb_snapshot_buf.handle,
                 target_w,
@@ -4717,10 +4798,13 @@ impl GpuWorker {
                 old_layout,
                 target_w,
                 target_h,
-            )
-        } else if let Some((rb_slot, rw, rh)) = staged_rb
-            && rb_slot != slot_idx
-        {
+            );
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.iosurface_ring.mark_released(id);
+                return (Err(e), Some(batch));
+            }
+            dims
+        } else if let Some((rb_slot, rw, rh)) = staged_rb {
             let src_rb = self.slots[rb_slot].readback_buf.handle;
             buf_barrier(
                 &self.ctx,
@@ -4731,9 +4815,14 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            self.record_buffer_to_image(
+            let dims = self.record_buffer_to_image(
                 cmd, src_rb, rw, rh, dst_img, old_layout, target_w, target_h,
-            )
+            );
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.iosurface_ring.mark_released(id);
+                return (Err(e), Some(batch));
+            }
+            dims
         } else {
             if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
                 self.iosurface_ring.mark_released(id);
@@ -4815,11 +4904,12 @@ impl GpuWorker {
 
         // Pipelined fast path: `CopyXfbGpuOnly` already copied the finished frame directly
         // into an AHB-backed `VkImage`, signaled `ready_sem`, and exported `ready_fd`.
-        // Hand it straight to OpenGL ES with ZERO CPU-GPU fence wait!
-        if batch.is_empty()
-            && let Some(st) = self.staged_ahb.take()
-        {
-            return (Ok(Some(st.frame)), Some(batch));
+        // Hand it straight to OpenGL ES with ZERO CPU-GPU fence wait, and flush any
+        // trailing next-frame draws into the working EFB separately.
+        if let Some(st) = self.staged_ahb.take() {
+            let unattached =
+                if batch.is_empty() { Some(batch) } else { self.submit_draws_only(batch) };
+            return (Ok(Some(st.frame)), unattached);
         }
 
         // Duplicate / 30 FPS even vblank or static frame: no new XFB copy occurred since the
@@ -4989,8 +5079,9 @@ impl GpuWorker {
             return (Ok(Some(AhbFrame::new(id, ahb, (prev_w, prev_h), ready_fd))), unattached);
         }
 
-        let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot && batch.is_empty() {
+        let had_batch = !batch.is_empty();
+        let use_snapshot = self.has_xfb_snapshot;
+        let staged_rb = if !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
@@ -5044,8 +5135,6 @@ impl GpuWorker {
             return (Err(e), Some(batch));
         }
 
-        let used_existing_src =
-            use_snapshot || staged_rb.is_some_and(|(rb_slot, _, _)| rb_slot != slot_idx);
         let (copy_w, copy_h) = if use_snapshot {
             buf_barrier(
                 &self.ctx,
@@ -5056,7 +5145,7 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            self.record_buffer_to_image(
+            let dims = self.record_buffer_to_image(
                 cmd,
                 self.xfb_snapshot_buf.handle,
                 target_w,
@@ -5065,10 +5154,13 @@ impl GpuWorker {
                 old_layout,
                 target_w,
                 target_h,
-            )
-        } else if let Some((rb_slot, rw, rh)) = staged_rb
-            && rb_slot != slot_idx
-        {
+            );
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            dims
+        } else if let Some((rb_slot, rw, rh)) = staged_rb {
             let src_rb = self.slots[rb_slot].readback_buf.handle;
             buf_barrier(
                 &self.ctx,
@@ -5079,9 +5171,14 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            self.record_buffer_to_image(
+            let dims = self.record_buffer_to_image(
                 cmd, src_rb, rw, rh, dst_img, old_layout, target_w, target_h,
-            )
+            );
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            dims
         } else {
             if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
                 self.ahb_ring.mark_released(id, release_fd);
@@ -5144,11 +5241,11 @@ impl GpuWorker {
         self.has_xfb_snapshot = false;
         self.staged_readback = None;
         self.last_ahb_snapshot = Some((dst_img, copy_w, copy_h));
-        let unattached = if used_existing_src {
-            Some(batch)
-        } else {
+        let unattached = if had_batch {
             self.slots[slot_idx].attached_batch = Some(batch);
             None
+        } else {
+            Some(batch)
         };
         (Ok(Some(AhbFrame::new(id, ahb, (copy_w, copy_h), ready_fd))), unattached)
     }

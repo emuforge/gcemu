@@ -689,6 +689,16 @@ impl VulkanGxBackend {
         Ok(res)
     }
 
+    #[cfg(all(test, unix))]
+    fn readback_shared_slot(&self, id: u32, width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.cmd_tx
+            .send(GxCmd::ReadbackSharedSlot { id, width, height, reply: tx })
+            .map_err(|_| "gc-gx-vk worker channel closed".to_string())?;
+        let (_, _, rgba) = rx.recv().map_err(|_| "gc-gx-vk worker terminated".to_string())??;
+        Ok(rgba)
+    }
+
     /// Renders the latest EFB rectangle into an exported Linux DMA-BUF ring slot.
     #[cfg(unix)]
     pub fn present_dmabuf(
@@ -3151,6 +3161,215 @@ mod tests {
             let present = shared.expect("expected shared frame from preserved XFB snapshot");
             assert_eq!(present.frame.size, (640, 480));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_vulkan_present_shared_preserves_xfb_snapshot_with_trailing_draws() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let Ok(mut vk_gx) = VulkanGxBackend::new(GxRenderConfig::default()) else {
+            return;
+        };
+        if !vk_gx.info.supports_sharing {
+            return;
+        }
+        vk_gx.set_use_specialized_pipelines(true);
+        vk_gx.set_async_pipeline_compile(false);
+        vk_gx.set_efb_copy_to_ram(false);
+        let push_bp = |buf: &mut Vec<u8>, reg: u8, val: u32| {
+            buf.push(opcode::LOAD_BP_REG);
+            buf.extend_from_slice(&((u32::from(reg) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+        let push_cp = |buf: &mut Vec<u8>, reg: u8, val: u32| {
+            buf.push(opcode::LOAD_CP_REG);
+            buf.push(reg);
+            buf.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_xf = |buf: &mut Vec<u8>, addr: u16, words: &[u32]| {
+            buf.push(opcode::LOAD_XF_REG);
+            let hdr = (((words.len() - 1) as u32) << 16) | u32::from(addr);
+            buf.extend_from_slice(&hdr.to_be_bytes());
+            for &w in words {
+                buf.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+
+        let mut mem1 = vec![0u8; 0x0020_0000];
+        let mut fifo = Vec::new();
+        // Configure solid vertex-color quad pipeline with color+alpha write, ortho projection.
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut fifo, xf::addr::COLOR_CHAN_0, &[1]);
+        push_xf(&mut fifo, xf::addr::ALPHA_CHAN_0, &[1]);
+        push_xf(&mut fifo, xf::addr::NUM_TEX_GENS, &[0]);
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1,
+            ],
+        );
+        push_xf(
+            &mut fifo,
+            0,
+            &[
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                0.0f32.to_bits(),
+                1.0f32.to_bits(),
+                0.0f32.to_bits(),
+            ],
+        );
+        push_xf(
+            &mut fifo,
+            xf::addr::VIEWPORT,
+            &[
+                320.0f32.to_bits(),
+                (-240.0f32).to_bits(),
+                16_777_215.0f32.to_bits(),
+                (320.0f32 + 342.0).to_bits(),
+                (240.0f32 + 342.0).to_bits(),
+                16_777_215.0f32.to_bits(),
+            ],
+        );
+        push_cp(&mut fifo, 0x50, (1 << 9) | (1 << 13)); // POS + COL0 direct
+        push_cp(&mut fifo, 0x60, 0); // MATIDX
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (5 << 14)); // F32 XYZ + RGBA8
+        push_bp(&mut fifo, bp::reg::GENMODE, 1 << 4); // 1 color chan, 1 TEV stage
+        push_bp(&mut fifo, bp::reg::ZCONTROL, 1 | (1 << 6)); // Rgba6Z24
+        push_bp(&mut fifo, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut fifo, bp::reg::ZMODE, 0);
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+        push_bp(&mut fifo, bp::reg::SCISSOR_TL, 342 | (342 << 12));
+        push_bp(&mut fifo, bp::reg::SCISSOR_BR, (342 + 639) | ((342 + 479) << 12));
+        push_bp(&mut fifo, bp::reg::SCISSOR_OFFSET, 171 | (171 << 10));
+        push_bp(&mut fifo, bp::reg::CLEAR_AR, 0);
+        push_bp(&mut fifo, bp::reg::CLEAR_GB, 0);
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 639 | (479 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0001_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo, bp::reg::COPY_Y_SCALE, 256);
+
+        let push_full_quad = |buf: &mut Vec<u8>, rgba: [u8; 4]| {
+            buf.push(0x80); // DRAW_QUADS
+            buf.extend_from_slice(&4u16.to_be_bytes());
+            for (x, y) in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                for c in [x, y, -0.5] {
+                    buf.extend_from_slice(&c.to_be_bytes());
+                }
+                buf.extend_from_slice(&rgba);
+            }
+        };
+
+        // Frame 1: draw RED, copy EFB -> XFB with clear-to-black, then immediately queue
+        // trailing BLUE next-frame draws before vblank (the exact 30 FPS race that caused
+        // shaking/back-and-forth jumps in Super Mario Sunshine and other titles).
+        push_full_quad(&mut fifo, [240, 20, 20, 255]);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | (1 << 11));
+        push_full_quad(&mut fifo, [20, 40, 240, 255]);
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+
+        let p1 = vk_gx
+            .present_shared(640, 480, vec![])
+            .expect("present_shared 1 failed")
+            .expect("expected shared slot 1");
+        let rgba1 = vk_gx
+            .readback_shared_slot(p1.frame.id, 640, 480)
+            .expect("readback_shared_slot 1 failed");
+        let mid = (240 * 640 + 320) * 4;
+        assert!(
+            rgba1[mid] > 200 && rgba1[mid + 2] < 50,
+            "vblank 1 must present completed RED XFB snapshot, not trailing BLUE draws: {:?}",
+            &rgba1[mid..mid + 4]
+        );
+
+        // Idle vblank 2 (empty batch): must continue holding RED snapshot.
+        let p2 = vk_gx
+            .present_shared(640, 480, vec![p1.frame.id])
+            .expect("present_shared 2 failed")
+            .expect("expected shared slot 2");
+        let rgba2 = vk_gx
+            .readback_shared_slot(p2.frame.id, 640, 480)
+            .expect("readback_shared_slot 2 failed");
+        assert!(
+            rgba2[mid] > 200 && rgba2[mid + 2] < 50,
+            "idle vblank 2 must hold RED XFB snapshot: {:?}",
+            &rgba2[mid..mid + 4]
+        );
+
+        // Now trigger XFB copy with zero new draws (now on steady-state `has_xfb_snapshot` path),
+        // queue trailing GREEN draws before vblank 3, and verify `present_shared` shows BLUE
+        // (preserving the earlier trailing BLUE draws, NOT jumping ahead to GREEN).
+        let mut copy_and_green = Vec::new();
+        push_bp(&mut copy_and_green, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | (1 << 11));
+        push_full_quad(&mut copy_and_green, [20, 240, 40, 255]);
+        vk_gx.submit_fifo_with_mem(&copy_and_green, &mut mem1);
+
+        let p3 = vk_gx
+            .present_shared(640, 480, vec![])
+            .expect("present_shared 3 failed")
+            .expect("expected shared slot 3");
+        let rgba3 = vk_gx
+            .readback_shared_slot(p3.frame.id, 640, 480)
+            .expect("readback_shared_slot 3 failed");
+        assert!(
+            rgba3[mid + 1] < 60 && rgba3[mid + 2] > 200,
+            "steady-state vblank 3 must present completed BLUE snapshot, not trailing GREEN: {:?}",
+            &rgba3[mid..mid + 4]
+        );
+
+        let p4 = vk_gx
+            .present_shared(640, 480, vec![])
+            .expect("present_shared 4 failed")
+            .expect("expected shared slot 4");
+        let rgba4 = vk_gx
+            .readback_shared_slot(p4.frame.id, 640, 480)
+            .expect("readback_shared_slot 4 failed");
+        assert!(
+            rgba4[mid + 1] < 60 && rgba4[mid + 2] > 200,
+            "steady-state idle vblank 4 must hold BLUE snapshot: {:?}",
+            &rgba4[mid..mid + 4]
+        );
+
+        // Final XFB copy with zero new draws must contain the preserved trailing GREEN draws.
+        let mut copy_only = Vec::new();
+        push_bp(&mut copy_only, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | (1 << 11));
+        vk_gx.submit_fifo_with_mem(&copy_only, &mut mem1);
+        let mut final_rgba = Vec::new();
+        let (fw, fh) = vk_gx.readout_rgba(&mut final_rgba);
+        assert_eq!((fw, fh), (640, 480));
+        assert!(
+            final_rgba[mid + 1] > 200 && final_rgba[mid + 2] < 60,
+            "trailing GREEN draws must be preserved for the next XFB copy: {:?}",
+            &final_rgba[mid..mid + 4]
+        );
     }
 
     #[test]
