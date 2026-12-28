@@ -82,6 +82,10 @@ const FAST_COMMAND_LATENCY_CYCLES: Cycle = GEKKO_HZ / 1_000_000;
 const STREAMING_BUFFER_SIZE: u64 = 1024 * 1024;
 /// Single DVD ECC block size (16 * 2048 = 32 KiB).
 const DVD_ECC_BLOCK_SIZE: u64 = 0x8000;
+/// Retained window before the end of the most recently read ECC block
+/// (most recently accessed block + immediately preceding block = 64 KiB,
+/// matching Dolphin `DVDInterface.cpp` `BUFFER_BACKWARD_SEEK_LIMIT`).
+const BUFFER_BACKWARD_SEEK_LIMIT: u64 = DVD_ECC_BLOCK_SIZE * 2;
 /// Buffered drive-to-MEM1 DMA transfer rate (32 MiB/s).
 const BUFFER_TRANSFER_RATE: u64 = 32 * 1024 * 1024;
 /// GameCube `DI_MAR` write mask (clears top 6 bits and bottom 5 alignment bits).
@@ -896,7 +900,7 @@ impl DvdInterface {
             return FAST_COMMAND_LATENCY_CYCLES;
         }
 
-        let aligned_start = offset & !(DVD_ECC_BLOCK_SIZE - 1);
+        let first_block = offset & !(DVD_ECC_BLOCK_SIZE - 1);
         let (mut buffer_start, mut buffer_end, head_position) =
             if self.read_buf_start_time == self.read_buf_end_time {
                 (0u64, 0u64, 0u64)
@@ -914,16 +918,17 @@ impl DvdInterface {
                 (b_start, b_end, b_end)
             };
 
-        if aligned_start < buffer_start {
+        if first_block < buffer_start {
             buffer_start = 0;
             buffer_end = 0;
         }
 
         let mut cycles = READ_COMMAND_LATENCY_CYCLES;
         let mut cur_off = offset;
-        let mut cur_block = aligned_start;
+        let mut cur_block = first_block;
         let mut remaining = length;
         let mut cur_head = head_position;
+        let mut seek = false;
 
         loop {
             let next_block = (cur_off & !(DVD_ECC_BLOCK_SIZE - 1)) + DVD_ECC_BLOCK_SIZE;
@@ -933,6 +938,7 @@ impl DvdInterface {
                 cycles += (u64::from(chunk) * GEKKO_HZ) / BUFFER_TRANSFER_RATE;
             } else {
                 if cur_block != cur_head {
+                    seek = true;
                     let seek_s = timing::seek_time_secs(cur_head, cur_block);
                     cycles += timing::secs_to_gekko_cycles(seek_s);
                     let time_after = (now + cycles) as f64 / (GEKKO_HZ as f64);
@@ -953,17 +959,38 @@ impl DvdInterface {
             }
         }
 
-        // Model drive continuing to read 1 MiB ahead after transfer completion.
-        let read_end = cur_block;
-        let ahead_end = read_end.saturating_add(STREAMING_BUFFER_SIZE).min(self.disc_end_offset);
-        let ahead_len = ahead_end.saturating_sub(read_end);
-        let ahead_cycles =
-            timing::secs_to_gekko_cycles(timing::raw_read_time_secs(read_end, ahead_len));
+        // Retain the most recently accessed ECC block, the block immediately before it
+        // (`BUFFER_BACKWARD_SEEK_LIMIT`), and all already-prefetched blocks after it
+        // (matching Dolphin `DVDInterface::ScheduleReads`).
+        let last_block = cur_block;
+        if last_block.saturating_sub(buffer_start) <= BUFFER_BACKWARD_SEEK_LIMIT
+            && buffer_start != buffer_end
+        {
+            // Reading within the first two blocks of the active buffer preserves buffer state.
+        } else {
+            if last_block >= buffer_end {
+                self.read_buf_start_offset = last_block;
+            } else {
+                self.read_buf_start_offset = buffer_end;
+            }
 
-        self.read_buf_start_offset = read_end;
-        self.read_buf_end_offset = ahead_end;
-        self.read_buf_start_time = now + cycles;
-        self.read_buf_end_time = now + cycles + ahead_cycles;
+            let mut new_end = last_block
+                .saturating_add(STREAMING_BUFFER_SIZE)
+                .saturating_sub(BUFFER_BACKWARD_SEEK_LIMIT);
+            if seek {
+                // After a seek, the block preceding `first_block` was never read into the buffer.
+                new_end = new_end.max(first_block.saturating_add(STREAMING_BUFFER_SIZE));
+            }
+            self.read_buf_end_offset = new_end;
+
+            let ahead_len = self.read_buf_end_offset.saturating_sub(self.read_buf_start_offset);
+            let ahead_cycles = timing::secs_to_gekko_cycles(timing::raw_read_time_secs(
+                self.read_buf_start_offset,
+                ahead_len,
+            ));
+            self.read_buf_start_time = now + cycles;
+            self.read_buf_end_time = now + cycles + ahead_cycles;
+        }
 
         cycles
     }

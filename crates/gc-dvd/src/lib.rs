@@ -1556,4 +1556,97 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = server.join();
     }
+
+    #[test]
+    fn di_console_1mb_buffer_retains_blocks_for_sequential_sub_32k_reads() {
+        use gc_types::GEKKO_HZ;
+
+        // Build a 256 KiB synthetic ISO so we can issue consecutive 8 KiB & 16 KiB reads
+        // across multiple 32 KiB ECC blocks in `DiscSpeed::Console` mode.
+        let mut iso = build_synthetic_iso();
+        iso.resize(0x4_0000, 0xA5);
+        let mut drive = IsoReader::from_bytes(iso).expect("open 256 KiB ISO");
+        let mut di = DvdInterface::new(DiscSpeed::Console);
+        di.mount_disc(drive.disc_size());
+        let mut mem = TestMemory::new(0x10_0000);
+
+        // ReadDiscID first so the drive enters Ready state.
+        let mut now = 0u64;
+        di.write_reg32(reg::CMDBUF0, 0xA800_0040, now, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF1, 0, now, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CMDBUF2, 0x20, now, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::MAR, 0x0000_0000, now, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::LENGTH, 0x20, now, &mut mem, Some(&mut drive));
+        di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, now, &mut mem, Some(&mut drive));
+        now = di.next_event();
+        let _ = di.catch_up_with_dma(now, &mut mem, Some(&mut drive));
+
+        let issue_read = |di: &mut DvdInterface,
+                          mem: &mut TestMemory,
+                          drive: &mut IsoReader,
+                          t: u64,
+                          off: u32,
+                          len: u32|
+         -> (u64, u64) {
+            di.write_reg32(reg::CMDBUF0, 0xA800_0000, t, mem, Some(drive));
+            di.write_reg32(reg::CMDBUF1, off >> 2, t, mem, Some(drive));
+            di.write_reg32(reg::CMDBUF2, len, t, mem, Some(drive));
+            di.write_reg32(reg::MAR, 0x0001_0000, t, mem, Some(drive));
+            di.write_reg32(reg::LENGTH, len, t, mem, Some(drive));
+            di.write_reg32(reg::CR, cr_bits::TSTART | cr_bits::DMA, t, mem, Some(drive));
+            let done = di.next_event();
+            let _ = di.catch_up_with_dma(done, mem, Some(drive));
+            (done, done - t)
+        };
+
+        // 1. Cold seek + read of 8 KiB at 0x10000 (triggers seek + rotational latency > 30 ms).
+        let (t1, cold_lat) = issue_read(&mut di, &mut mem, &mut drive, now, 0x10000, 0x2000);
+        assert!(
+            cold_lat > (GEKKO_HZ / 1000) * 30,
+            "cold seek should take >30 ms, got {cold_lat} cycles"
+        );
+
+        // Expected buffered 32 MiB/s transfer latency: 600 us + len * GEKKO_HZ / 32 MiB/s.
+        let expected_buf_cycles = |len: u64| -> u64 {
+            (GEKKO_HZ / 1_000_000) * 600 + (len * GEKKO_HZ) / (32 * 1024 * 1024)
+        };
+
+        // 2. Three consecutive 8 KiB reads within the same 32 KiB ECC block (0x12000, 0x14000,
+        //    0x16000) must all hit the retained 1 MiB drive buffer at 32 MiB/s with ZERO seeks!
+        let mut t = t1;
+        for off in [0x12000u32, 0x14000, 0x16000] {
+            let (next_t, lat) = issue_read(&mut di, &mut mem, &mut drive, t, off, 0x2000);
+            assert_eq!(
+                lat,
+                expected_buf_cycles(0x2000),
+                "sub-32 KiB read at {off:#x} must hit 1 MiB buffer at 32 MiB/s without seeking"
+            );
+            t = next_t;
+        }
+
+        // 3. Let the drive finish filling the 1 MiB read-ahead buffer (600 ms), then issue
+        //    consecutive 16 KiB reads across 0x18000..0x38000 (4 ECC blocks) -> all hit 32 MiB/s!
+        t += (GEKKO_HZ / 1000) * 600;
+        let _ = di.catch_up_with_dma(t, &mut mem, Some(&mut drive));
+        for step in 0..8u32 {
+            let off = 0x18000 + step * 0x4000;
+            let (next_t, lat) = issue_read(&mut di, &mut mem, &mut drive, t, off, 0x4000);
+            assert_eq!(
+                lat,
+                expected_buf_cycles(0x4000),
+                "16 KiB sequential read at {off:#x} must hit 1 MiB buffer at 32 MiB/s"
+            );
+            t = next_t;
+        }
+
+        // 4. Backward re-read of the immediately preceding ECC block (`0x28000` after finishing
+        //    `0x34000..0x38000` -> `last_block = 0x38000`, retained back to `0x28000`) must ALSO
+        //    hit the buffer with zero seek (`BUFFER_BACKWARD_SEEK_LIMIT = 2 * 32 KiB`)!
+        let (_t_back, back_lat) = issue_read(&mut di, &mut mem, &mut drive, t, 0x28000, 0x4000);
+        assert_eq!(
+            back_lat,
+            expected_buf_cycles(0x4000),
+            "1-block backward re-read within BUFFER_BACKWARD_SEEK_LIMIT must hit buffer"
+        );
+    }
 }
