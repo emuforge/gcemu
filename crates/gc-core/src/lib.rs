@@ -42,6 +42,8 @@ use gc_types::{
 pub use boot::{BootError, BootSummary};
 pub use bridge::{BusState, CoreBus, FrameProfile};
 pub use gc_dvd::{DiscFormat, ReadAt, identify_bytes, identify_path, identify_stream};
+#[cfg(target_os = "android")]
+pub use gc_gx_vk::AhbFrame;
 #[cfg(unix)]
 pub use gc_gx_vk::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPresent};
 pub use gx::ActiveGx;
@@ -386,6 +388,31 @@ impl Machine {
         let (w, h) = self.active_display_dims();
         if let Some(vk) = self.gx.as_vulkan_mut() {
             vk.present_dmabuf(w, h, released_ids)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns true when the active Vulkan backend supports zero-copy Android
+    /// `AHardwareBuffer` + `SYNC_FD` presentation (`AhbRing`).
+    #[must_use]
+    pub fn supports_android_ahb_vulkan(&self) -> bool {
+        self.gx.as_vulkan().is_some_and(gc_gx_vk::VulkanGxBackend::supports_android_ahb)
+    }
+
+    /// Presents the latest Vulkan frame into an exported Android `AHardwareBuffer` ring slot
+    /// with explicit `SYNC_FD` ready/release fencing for zero-copy `HardwarePicture` display.
+    ///
+    /// # Errors
+    /// Returns an error if AHB export or `SYNC_FD` synchronization fails.
+    #[cfg(target_os = "android")]
+    pub fn present_android_ahb_vulkan(
+        &mut self,
+        released: Vec<(u32, Option<std::os::fd::OwnedFd>)>,
+    ) -> Result<Option<AhbFrame>, String> {
+        let (w, h) = self.active_display_dims();
+        if let Some(vk) = self.gx.as_vulkan_mut() {
+            vk.present_android_ahb(w, h, released)
         } else {
             Ok(None)
         }
@@ -911,10 +938,9 @@ impl Machine {
         // Produce the RGBA8 framebuffer unless zero-copy GPU presentation is active:
         // - When `skip_cpu_scanout` is true, compute active dimensions in O(1) from VI
         //   without blocking the Vulkan worker thread or running CPU YUV422 scanout.
-        // - When Vulkan is active with internal scaling (>1x) or FXAA and VI has an XFB,
-        //   read out the upscaled / post-processed GPU RGBA framebuffer directly.
-        // - Otherwise scan out the VI XFB from MEM1 (which Vulkan's `on_efb_copy` also
-        //   mirrors at 1x, giving exact 1x parity and supporting CPU-written XFBs).
+        // - When Vulkan is active and has presented an XFB via GX, read out the async GPU
+        //   RGBA framebuffer directly at all scales (1x..=8x) without YUV422 round-trips.
+        // - Otherwise scan out the VI XFB from MEM1 (SoftwareGx or CPU-written MEM1 XFBs).
         let scan_t0 = if prof_on { Some(Instant::now()) } else { None };
         let (w, h) = if skip_cpu_scanout {
             self.vi_active_dims()
@@ -947,23 +973,20 @@ impl Machine {
         }
     }
 
-    /// Populates [`Self::framebuffer`] from the active backend (Vulkan GPU readback
-    /// when `render_scale > 1 || fxaa`, or VI MEM1 YUV422 scanout otherwise).
+    /// Populates [`Self::framebuffer`] from the active backend (async Vulkan GPU readback
+    /// at all scales `1x..=8x` once GX has presented an XFB, or VI MEM1 YUV422 scanout).
     pub fn refresh_active_framebuffer(&mut self) -> (u32, u32) {
-        let cfg = self.gx.config();
-        let (w, h) = if self.gx.is_vulkan()
-            && self.bus.vi.xfb_top != 0
-            && (cfg.render_scale > 1 || cfg.fxaa)
-        {
-            self.gx.readout_rgba(&mut self.framebuffer_rgba)
-        } else {
-            self.bus.vi.scanout_xfb_rgba(
-                &self.bus.mem.mem1,
-                self.last_field_even,
-                self.deinterlace,
-                &mut self.framebuffer_rgba,
-            )
-        };
+        let (w, h) =
+            if self.gx.is_vulkan() && self.bus.vi.xfb_top != 0 && self.gx.has_presented_xfb() {
+                self.gx.readout_rgba(&mut self.framebuffer_rgba)
+            } else {
+                self.bus.vi.scanout_xfb_rgba(
+                    &self.bus.mem.mem1,
+                    self.last_field_even,
+                    self.deinterlace,
+                    &mut self.framebuffer_rgba,
+                )
+            };
         self.fb_width = w;
         self.fb_height = h;
         (w, h)

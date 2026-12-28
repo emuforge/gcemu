@@ -24,13 +24,15 @@ use gc_gx::cp::{CpState, RawGpuVertex};
 use gc_gx::events::{DrawPacket, EfbCopyRequest, GxEventSink, Primitive};
 use gc_gx::fifo::{GxFrontend, GxState};
 use gc_gx::pe::PeState;
-use gc_gx::texture::{XfbScratch, encode_efb_to_texture, encode_efb_to_xfb};
+use gc_gx::texture::encode_efb_to_texture;
 use gc_gx::xf::XfState;
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
 
 use crate::cache::{PipelineKey, TextureCache};
 use crate::shaders::{GpuVertex, TevUniforms, XF_HDR_WORDS};
+#[cfg(target_os = "android")]
+pub use crate::share::AhbFrame;
 #[cfg(target_os = "macos")]
 pub use crate::share::IosurfaceFrame;
 #[cfg(unix)]
@@ -345,8 +347,6 @@ pub struct VulkanGxBackend {
     active_batch: Option<GxFrameBatch>,
     last_draw_state: LastDrawState,
     xf_cache: XfUniformCache,
-    xfb_scratch: XfbScratch,
-    xfb_rgba_scratch: Vec<u8>,
     last_rgba: Vec<u8>,
     last_rgba_valid: bool,
     last_width: u32,
@@ -408,8 +408,6 @@ impl VulkanGxBackend {
             active_batch: Some(spawned.initial_batch),
             last_draw_state: LastDrawState::default(),
             xf_cache: XfUniformCache::default(),
-            xfb_scratch: XfbScratch::default(),
-            xfb_rgba_scratch: Vec::with_capacity((EFB_WIDTH as usize) * (EFB_HEIGHT as usize) * 4),
             last_rgba: vec![0u8; (init_w as usize) * (init_h as usize) * 4],
             last_rgba_valid: true,
             last_width: init_w,
@@ -436,6 +434,20 @@ impl VulkanGxBackend {
     #[must_use]
     pub fn device_info(&self) -> &DeviceInfo {
         &self.info.device_info
+    }
+
+    /// Returns true if at least one EFB-to-XFB presentation copy has been submitted
+    /// via GX since reset (false for CPU-only MEM1 XFB homebrew before GX presents).
+    #[must_use]
+    pub const fn has_presented_xfb(&self) -> bool {
+        self.has_presented_xfb
+    }
+
+    /// Returns true if Android `VK_ANDROID_external_memory_android_hardware_buffer` +
+    /// `SYNC_FD` zero-copy presentation is supported on this Vulkan device.
+    #[must_use]
+    pub const fn supports_android_ahb(&self) -> bool {
+        self.info.supports_android_ahb
     }
 
     /// Immutable reference to the underlying Flipper [`GxState`].
@@ -486,15 +498,8 @@ impl VulkanGxBackend {
             xf_cache: &mut self.xf_cache,
             cmd_tx: &self.cmd_tx,
             recycle_rx,
-            xfb_scratch: &mut self.xfb_scratch,
-            xfb_rgba_scratch: &mut self.xfb_rgba_scratch,
-            last_rgba: &mut self.last_rgba,
-            last_rgba_valid: &mut self.last_rgba_valid,
-            last_width: &mut self.last_width,
-            last_height: &mut self.last_height,
             odd_field: &mut self.odd_field,
             render_scale: self.config.render_scale.clamp(1, 8),
-            fxaa: self.config.fxaa,
             use_specialized: self.use_specialized,
             used_shared_present: self.used_shared_present,
             snapshot_dirty: &mut self.snapshot_dirty,
@@ -522,15 +527,8 @@ impl VulkanGxBackend {
             xf_cache: &mut self.xf_cache,
             cmd_tx: &self.cmd_tx,
             recycle_rx,
-            xfb_scratch: &mut self.xfb_scratch,
-            xfb_rgba_scratch: &mut self.xfb_rgba_scratch,
-            last_rgba: &mut self.last_rgba,
-            last_rgba_valid: &mut self.last_rgba_valid,
-            last_width: &mut self.last_width,
-            last_height: &mut self.last_height,
             odd_field: &mut self.odd_field,
             render_scale: self.config.render_scale.clamp(1, 8),
-            fxaa: self.config.fxaa,
             use_specialized: self.use_specialized,
             used_shared_present: self.used_shared_present,
             snapshot_dirty: &mut self.snapshot_dirty,
@@ -756,6 +754,39 @@ impl VulkanGxBackend {
         Ok(res)
     }
 
+    /// Renders the latest EFB rectangle into an exported Android `AHardwareBuffer` ring slot
+    /// with explicit `SYNC_FD` ready/release fencing for zero-copy OpenGL ES presentation.
+    #[cfg(target_os = "android")]
+    pub fn present_android_ahb(
+        &mut self,
+        width: u16,
+        height: u16,
+        released: Vec<(u32, Option<std::os::fd::OwnedFd>)>,
+    ) -> Result<Option<AhbFrame>, String> {
+        let batch = self
+            .take_active_batch()
+            .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.odd_field = !self.odd_field;
+        self.cmd_tx
+            .send(GxCmd::PresentAndroidAhb {
+                batch,
+                src_left: 0,
+                src_top: 0,
+                src_width: width.clamp(1, EFB_WIDTH),
+                src_height: height.clamp(1, EFB_HEIGHT),
+                odd_field: self.odd_field,
+                released,
+                reply: tx,
+            })
+            .map_err(|_| "gc-gx-vk worker channel closed".to_string())?;
+        let res = rx.recv().map_err(|_| "gc-gx-vk worker terminated".to_string())??;
+        if res.is_some() {
+            self.used_shared_present = true;
+        }
+        Ok(res)
+    }
+
     fn take_active_batch(&mut self) -> Option<GxFrameBatch> {
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
@@ -890,15 +921,8 @@ struct VkBatchCollector<'a> {
     xf_cache: &'a mut XfUniformCache,
     cmd_tx: &'a mpsc::SyncSender<GxCmd>,
     recycle_rx: &'a mpsc::Receiver<GxFrameBatch>,
-    xfb_scratch: &'a mut XfbScratch,
-    xfb_rgba_scratch: &'a mut Vec<u8>,
-    last_rgba: &'a mut Vec<u8>,
-    last_rgba_valid: &'a mut bool,
-    last_width: &'a mut u32,
-    last_height: &'a mut u32,
     odd_field: &'a mut bool,
     render_scale: u32,
-    fxaa: bool,
     use_specialized: bool,
     used_shared_present: bool,
     snapshot_dirty: &'a mut bool,
@@ -1327,99 +1351,22 @@ impl GxEventSink for VkBatchCollector<'_> {
         }
         *self.tex_invalidated_this_frame = false;
 
-        // Fast asynchronous GPU-only XFB path when zero-copy presentation is active OR
-        // when running >1x / FXAA (where `gc-core` reads `readout_rgba()` at end of frame
-        // instead of MEM1 YUV422, letting GPU rendering overlap with CPU/DSP execution!).
-        if self.used_shared_present || self.render_scale > 1 || self.fxaa {
-            let _ = self.cmd_tx.send(GxCmd::CopyXfbGpuOnly {
-                batch,
-                src_left: req.src_left,
-                src_top: req.src_top,
-                src_width: req.src_width,
-                src_height: req.src_height,
-                odd_field: *self.odd_field,
-                post_clear,
-                stage_readback: !self.used_shared_present,
-            });
-            *self.snapshot_dirty = true;
-            return;
-        }
-
-        let out_buf = std::mem::take(self.last_rgba);
-        let (tx, rx) = mpsc::sync_channel(1);
-        if self
-            .cmd_tx
-            .send(GxCmd::CopyAndReadback {
-                batch,
-                src_left: req.src_left,
-                src_top: req.src_top,
-                src_width: req.src_width,
-                src_height: req.src_height,
-                odd_field: *self.odd_field,
-                post_clear,
-                out_buf,
-                reply: tx,
-            })
-            .is_ok()
-            && let Ok(Ok((w, h, rgba))) = rx.recv()
-        {
-            *self.last_width = w;
-            *self.last_height = h;
-            *self.snapshot_dirty = false;
-            // Mirror 1x XFB to MEM1 when running 1x without FXAA (so VI scanout matches GPU).
-            // At >1x or FXAA, `gc-core` reads `readout_rgba()` directly.
-            if !mem1.is_empty() && self.render_scale == 1 && !self.fxaa {
-                let dst_w = w as usize;
-                let dst_h = h as usize;
-                let fast_xfb = (req.y_scale - 1.0).abs() < 0.01 && (req.gamma - 1.0).abs() < 0.01;
-                if fast_xfb {
-                    write_rgba_to_xfb_mem1(
-                        &rgba,
-                        dst_w,
-                        dst_h,
-                        mem1,
-                        req.dest_addr,
-                        req.dest_stride,
-                    );
-                } else {
-                    let fmt = bp.pixel_format();
-                    for dy in 0..dst_h {
-                        for dx in 0..dst_w {
-                            let off = (dy * dst_w + dx) * 4;
-                            if off + 4 <= rgba.len() {
-                                pe.write_color_rgba(
-                                    req.src_left + dx as u16,
-                                    req.src_top + dy as u16,
-                                    [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]],
-                                    fmt,
-                                    true,
-                                    true,
-                                );
-                            }
-                        }
-                    }
-                    encode_efb_to_xfb(
-                        pe,
-                        bp,
-                        self.xfb_scratch,
-                        mem1,
-                        self.xfb_rgba_scratch,
-                        req.dest_addr,
-                        req.dest_stride,
-                        req.src_left,
-                        req.src_top,
-                        req.src_width,
-                        req.src_height,
-                        req.y_scale,
-                        req.gamma,
-                        req.clamp_top,
-                        req.clamp_bottom,
-                    );
-                }
-            }
-            *self.last_rgba = rgba;
-            *self.last_rgba_valid = true;
-        }
+        // Always use the asynchronous GPU-only XFB path across all Vulkan scales (1x..=8x)
+        // and FXAA settings: zero mid-frame GPU fence stalls, zero CPU RGBA->YUV422 encode,
+        // and zero CPU YUV422->RGBA decode. Zero-copy presenters copy directly into their
+        // ring slot (`stage_readback = false`), while host readback (`gc-core::readout_rgba`)
+        // waits once at end of frame on the already-staged slot (`stage_readback = true`).
+        let _ = self.cmd_tx.send(GxCmd::CopyXfbGpuOnly {
+            batch,
+            src_left: req.src_left,
+            src_top: req.src_top,
+            src_width: req.src_width,
+            src_height: req.src_height,
+            odd_field: *self.odd_field,
+            post_clear,
+            stage_readback: !self.used_shared_present,
+        });
+        *self.snapshot_dirty = true;
     }
 
     fn on_tlut_load(&mut self, _bp: &BpState) {
@@ -1695,69 +1642,6 @@ fn update_vulkan_bbox(
         if ix0 <= ix1 && iy0 <= iy1 {
             pe.update_bbox(ix0 as u16, iy0 as u16);
             pe.update_bbox(ix1 as u16, iy1 as u16);
-        }
-    }
-}
-
-/// Fast 1-pass BT.601 RGBA8888 -> YUV422 (`YUYV`) encoder writing directly into
-/// MEM1 XFB without intermediate PE EFB mirror or RGBA re-decode.
-fn write_rgba_to_xfb_mem1(
-    rgba: &[u8],
-    w: usize,
-    h: usize,
-    mem1: &mut [u8],
-    dest_addr: u32,
-    dest_stride: u32,
-) {
-    if mem1.is_empty() || w == 0 || h == 0 || rgba.len() < w * h * 4 {
-        return;
-    }
-    let row_bytes = w * 2;
-    let stride = if dest_stride > 0 { dest_stride as usize } else { row_bytes };
-    let base = (dest_addr as usize) % mem1.len();
-
-    for y in 0..h {
-        let dst_off = base + y * stride;
-        if dst_off + row_bytes > mem1.len() {
-            break;
-        }
-        let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
-        let dst_row = &mut mem1[dst_off..dst_off + row_bytes];
-        let pairs = w / 2;
-        for (src, dst) in src_row[..pairs * 8]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .zip(dst_row[..pairs * 4].as_chunks_mut::<4>().0.iter_mut())
-        {
-            let r0 = i32::from(src[0]);
-            let g0 = i32::from(src[1]);
-            let b0 = i32::from(src[2]);
-            let r1 = i32::from(src[4]);
-            let g1 = i32::from(src[5]);
-            let b1 = i32::from(src[6]);
-
-            let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16) as u8;
-            let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16) as u8;
-            let rm = r0 + r1;
-            let gm = g0 + g1;
-            let bm = b0 + b1;
-            let u = (((-38 * rm - 74 * gm + 112 * bm + 256) >> 9) + 128).clamp(0, 255) as u8;
-            let v = (((112 * rm - 94 * gm - 18 * bm + 256) >> 9) + 128).clamp(0, 255) as u8;
-
-            dst[0] = y0;
-            dst[1] = u;
-            dst[2] = y1;
-            dst[3] = v;
-        }
-        if (w & 1) != 0 {
-            let o = (w - 1) * 4;
-            let r = i32::from(src_row[o]);
-            let g = i32::from(src_row[o + 1]);
-            let b = i32::from(src_row[o + 2]);
-            let d = (w - 1) * 2;
-            dst_row[d] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
-            dst_row[d + 1] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
         }
     }
 }
@@ -2585,9 +2469,10 @@ mod tests {
         );
         assert_eq!(&vk_rgba[0..4], &[0, 0, 0, 255]);
 
-        // Verify MEM1 XFB YUV422 output matches between Vulkan readback and SoftwareGx
-        let xfb_center = 0x0001_0000 + (240 * 640 + 320) * 2;
-        assert_eq!(vk_mem1[xfb_center], sw_mem1[xfb_center]);
+        // Verify 1x Vulkan runs asynchronously without stalling on MEM1 YUV422 encoding
+        // (and marks `has_presented_xfb` so `gc-core` reads RGBA directly from Vulkan).
+        assert!(vk_gx.has_presented_xfb());
+        assert_eq!(vk_mem1[0x0001_0000 + (240 * 640 + 320) * 2], 0);
 
         // 3. Test live config update to 2x scale + FXAA + Blend deinterlace + 4x anisotropy
         vk_gx.set_config(GxRenderConfig {

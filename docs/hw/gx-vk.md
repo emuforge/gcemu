@@ -107,7 +107,13 @@ structural validator. `shaders.rs` generates six shader families, all verified a
   `viewport`, `scissor`, and `(ds_gfx, dyn_off)` to eliminate redundant Vulkan state calls, and
   uses `render_pass_clear` (`LOAD_OP_CLEAR`) when a full color+depth clear begins a render pass
   after `EfbCopyToTex`.
-- **Direct 2x/4x+ Scanout, Pipelined Zero-Copy Presentation, & Snapshot Preservation:**
+- **Direct 1x/2x/4x+ Scanout, Pipelined Zero-Copy Presentation, & Snapshot Preservation:**
+  - `VkBatchCollector::on_efb_copy` always uses the asynchronous `CopyXfbGpuOnly` path across
+    all Vulkan scales (`1x..=8x`) and FXAA settings (eliminating synchronous mid-frame
+    `CopyAndReadback` stalls and CPU RGBA <-> YUV422 MEM1 round-trips at 1x). `gc-core` reads
+    directly from `VulkanGxBackend::readout_rgba()` whenever Vulkan has presented an XFB
+    (`has_presented_xfb`), while CPU-only MEM1 XFB homebrew and `SoftwareGx` continue using
+    VI MEM1 YUV422 scanout.
   - `GpuWorker` tracks `efb_alpha_opaque` across clears and draws (and `build_clear_cmd` forces
     clear alpha `1.0` for Flipper's alpha-less `RGB8_Z24` / `RGB565_Z16` EFB formats). When
     `DeinterlaceMode::Bob` (default progressive mode) and `!fxaa`, scanout completely bypasses
@@ -117,19 +123,29 @@ structural validator. `shaders.rs` generates six shader families, all verified a
       even for `RGBA6_Z24` because `video_metal.rs` forces `alpha = 1.0`) and stashes the in-flight
       slot so `PresentIosurface` only waits on that already-in-flight fence with zero second
       command buffer, zero second submit, and zero linear buffer round-trip.
+    - **Android `AHardwareBuffer` (`AhbRing` + `SYNC_FD`):** Uses
+      `VK_ANDROID_external_memory_android_hardware_buffer` (dedicated `allocationSize = 0` export
+      with `AHardwareBuffer_release` on destroy) and `VK_KHR_external_semaphore_fd` (`SYNC_FD`
+      ready-fence export + `TEMPORARY` release-fence import). `CopyXfbGpuOnly` copies directly
+      from `efb_color` into the next free AHB slot (`vkCmdCopyImage` in `Bob && !fxaa`, safe even
+      for `RGBA6_Z24` because `forge-app`'s GLES `PICTURE` shader forces `alpha = 1.0`), waits on
+      the previous GLES `release_fd` on the GPU, signals `ready_sem`, and exports `ready_fd`
+      immediately so `PresentAndroidAhb` hands the frame to OpenGL ES (`HardwarePicture`) with
+      zero CPU-GPU `vkWaitForFences` stall and zero CPU pixel copies.
     - **Linux `DMA-BUF`:** `CopyXfbGpuOnly` copies directly into a free `DmabufRing` slot
       (`vkCmdCopyImageToBuffer` in `Bob && !fxaa && efb_alpha_opaque`) on the same command buffer,
       so `PresentDmabuf` only waits on that fence with zero second submit.
-    - **Unix `Shared` & Host Readback (`gcemu-dev`, Windows, Android):** Copies directly from
+    - **Unix `Shared` & Host Readback (`gcemu-dev`, Windows, fallback):** Copies directly from
       `efb_color` to `xfb_snapshot_buf` / `readback_buf` in a single pass; host readback forces
       opaque `0xFF` alpha in-register only when `!efb_alpha_opaque`, and `VulkanGxBackend::readout_rgba`
       writes directly into the caller's `out_rgba` buffer (eliminating a duplicate 20 MiB CPU
       `memcpy` at 4x).
   - `prev_field_buf` copies are skipped completely unless `DeinterlaceMode::Weave` is active.
   - On-demand `ReadbackSnapshot` (for screenshots and savestates) reads cleanly from the staged
-    readback slot, `xfb_snapshot_buf`, `last_iosurface_snapshot`, or `last_dmabuf_snapshot`, and
-    static or 30 FPS even vblanks repeat the last completed ring slot into the next free slot so
-    60 Hz streaming hosts keep rotating smoothly without presenting a half-drawn EFB.
+    readback slot, `xfb_snapshot_buf`, `last_iosurface_snapshot`, `last_ahb_snapshot` (keeping
+    the AHB in `GENERAL` layout to avoid concurrent GLES layout hazards), or
+    `last_dmabuf_snapshot`, and static or 30 FPS even vblanks repeat the last completed ring slot
+    into the next free slot so 60 Hz hosts keep rotating smoothly without presenting a half-drawn EFB.
 - **On-Demand EFB CPU Peek, `PE_BBOX`, and Adaptive EFB-to-Texture MEM1 Sync:**
   - `VulkanGxBackend::read_efb32` and `write_efb32` track per-plane dirty flags
     (`efb_gpu_color_dirty`, `efb_gpu_depth_dirty`) and sync `efb_color` (`R8G8B8A8_UNORM`) or
@@ -191,5 +207,6 @@ structural validator. `shaders.rs` generates six shader families, all verified a
       `supports_sharing` (`OPAQUE_FD`) or `supports_dmabuf` (`DMA_BUF_EXT`), preventing
       `VK_ERROR_INVALID_EXTERNAL_HANDLE` on Android Mali drivers.
   - Exports Unix `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` (when `EXPORTABLE`),
-    Linux DMA-BUF 4-slot rings, and macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` 4-slot rings,
+    Linux DMA-BUF 4-slot rings, macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` 4-slot rings,
+    and Android `VK_ANDROID_external_memory_android_hardware_buffer` + `SYNC_FD` 4-slot rings,
     and falls back gracefully to host readback or `SoftwareGx` when unavailable.

@@ -5,7 +5,7 @@
 //! [`identify_for_c`] so the standalone binary (`src/main.rs`), the `forge-c`
 //! shared library (`apps/gcemu-core`), and multi-core front ends share one
 //! implementation.
-#![cfg_attr(not(all(target_os = "android", feature = "activity")), forbid(unsafe_code))]
+#![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
 #[cfg(unix)]
@@ -19,6 +19,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use forge_app::desktop;
+#[cfg(target_os = "android")]
+use forge_app::screen::HardwarePicture;
 use forge_app::screen::Screen;
 #[cfg(unix)]
 use forge_app::screen::{
@@ -86,6 +88,11 @@ const DEFAULT_HEIGHT_PAL: u32 = 528;
 /// Maximum overrun debt carried across frames (`frame_duration / 4`) on wall-clock fallback.
 const MAX_PACE_DEBT_DIVISOR: u32 = 4;
 /// Minimum stereo-frame watermark cushion when pacing against `SoundFeed` (48 kHz).
+/// Android AAudio negotiates larger burst periods and mobile scheduling jitter, so it
+/// uses a deeper cushion (~75 ms) to avoid hard-mute underruns.
+#[cfg(target_os = "android")]
+const AUDIO_PACE_MIN_TARGET: usize = 3600;
+#[cfg(not(target_os = "android"))]
 const AUDIO_PACE_MIN_TARGET: usize = 2000;
 /// Stale `SoundFeed::on_drained` timeout before falling back to wall-clock pacing.
 const AUDIO_DRAIN_STALE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -709,6 +716,8 @@ struct SharedFrame {
     pending_iosurface: VecDeque<PendingIosurface>,
     #[cfg(target_os = "macos")]
     iosurface_released_ids: Vec<u32>,
+    #[cfg(target_os = "android")]
+    pending_ahb: VecDeque<gc_core::AhbFrame>,
 }
 
 /// Debounced 16 MiB Memory Card snapshot mailbox passed from worker to host via
@@ -718,6 +727,9 @@ struct SharedCards {
     snapshots: [Option<Vec<u8>>; 2],
     dirty: [bool; 2],
 }
+
+#[cfg(target_os = "android")]
+type AhbReleaseQueue = Arc<Mutex<Vec<(u32, Option<OwnedFd>)>>>;
 
 struct Shared {
     gate: Mutex<Gate>,
@@ -736,6 +748,10 @@ struct Shared {
     dmabuf_enabled: AtomicBool,
     #[cfg(target_os = "macos")]
     iosurface_enabled: AtomicBool,
+    #[cfg(target_os = "android")]
+    ahb_enabled: AtomicBool,
+    #[cfg(target_os = "android")]
+    ahb_released: AhbReleaseQueue,
     waker: Waker,
 }
 
@@ -879,6 +895,8 @@ impl GcConsole {
         #[cfg(target_os = "macos")]
         let iosurface_supported =
             machine.gx.as_vulkan().is_some_and(|vk| vk.info.supports_iosurface);
+        #[cfg(target_os = "android")]
+        let ahb_supported = machine.supports_android_ahb_vulkan();
 
         for (slot, snap) in card_snapshots.iter().enumerate() {
             if let Some(data) = snap {
@@ -951,6 +969,8 @@ impl GcConsole {
                 pending_iosurface: VecDeque::new(),
                 #[cfg(target_os = "macos")]
                 iosurface_released_ids: Vec::new(),
+                #[cfg(target_os = "android")]
+                pending_ahb: VecDeque::new(),
             }),
             cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
             card_snapshot_ready: AtomicBool::new(false),
@@ -963,6 +983,10 @@ impl GcConsole {
             dmabuf_enabled: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             iosurface_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "android")]
+            ahb_enabled: AtomicBool::new(ahb_supported),
+            #[cfg(target_os = "android")]
+            ahb_released: Arc::new(Mutex::new(Vec::new())),
             waker: start.waker(),
         });
 
@@ -1077,8 +1101,11 @@ fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -
     if capacity == 0 {
         return 0;
     }
-    let desired =
-        period.saturating_add(samples_per_frame.saturating_mul(2)).max(AUDIO_PACE_MIN_TARGET);
+    #[cfg(target_os = "android")]
+    let frame_cushion = samples_per_frame.saturating_mul(3);
+    #[cfg(not(target_os = "android"))]
+    let frame_cushion = samples_per_frame.saturating_mul(2);
+    let desired = period.saturating_add(frame_cushion).max(AUDIO_PACE_MIN_TARGET);
     let ceiling = capacity.saturating_sub(samples_per_frame).max(period).min(capacity);
     desired.min(ceiling)
 }
@@ -1086,24 +1113,20 @@ fn audio_pace_target(period: usize, capacity: usize, samples_per_frame: usize) -
 struct FrameClock {
     next: Instant,
     over: f64,
-    filling: bool,
-    show_after: Duration,
+    primed: bool,
 }
 
 impl FrameClock {
     const MOST: f64 = 0.005;
     const SMOOTH: f64 = 0.05;
+    /// Maximum catch-up speedup when refilling a drained ring after initial startup
+    /// (prevents visible multi-frame unpaced burst jumps).
+    const REFILL_FACTOR: f64 = 0.90;
+    /// Gentle startup priming spacing before the ring first reaches target.
+    const PRIME_FACTOR: f64 = 0.50;
 
     const fn new(now: Instant) -> Self {
-        Self { next: now, over: 0.0, filling: true, show_after: Duration::ZERO }
-    }
-
-    fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
-        if self.filling {
-            return work;
-        }
-        self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
-        self.show_after
+        Self { next: now, over: 0.0, primed: false }
     }
 
     fn after_frame(
@@ -1117,12 +1140,25 @@ impl FrameClock {
         let a_second = samples_per_frame as f64 / frame.as_secs_f64();
         let played = (since_drain.as_secs_f64() * a_second).min(period as f64);
         let over = queued as f64 - played + period as f64 / 2.0 - target as f64;
-        self.filling =
-            if self.filling { over < 0.0 } else { over < -(samples_per_frame as f64 * 1.25) };
-        if self.filling {
+        if !self.primed {
+            if over >= 0.0 {
+                self.primed = true;
+                self.over = 0.0;
+                self.next = now + frame;
+                return self.next;
+            }
+            self.next = now + frame.mul_f64(Self::PRIME_FACTOR);
+            return self.next;
+        }
+        if over < -(samples_per_frame as f64 * 1.25) {
+            // Audio cushion dipped below target: gently close the gap without sprinting
+            // unpaced frames back-to-back.
             self.over = 0.0;
-            self.next = now;
-            return now;
+            self.next += frame.mul_f64(Self::REFILL_FACTOR);
+            if now.saturating_duration_since(self.next) > frame {
+                self.next = now;
+            }
+            return self.next;
         }
         self.over += (over - self.over) * Self::SMOOTH;
         let change = (self.over / target.max(1) as f64 * 0.05).clamp(-Self::MOST, Self::MOST);
@@ -1200,7 +1236,6 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
             gate.worker_in_frame = true;
         }
-        let frame_began = Instant::now();
 
         if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
             cached_feed = shared.sound_feed.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -1247,9 +1282,14 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             let iosurface_active = shared.iosurface_enabled.load(Ordering::Acquire);
             #[cfg(all(unix, not(target_os = "macos")))]
             let iosurface_active = false;
+            #[cfg(target_os = "android")]
+            let ahb_active = shared.ahb_enabled.load(Ordering::Acquire);
+            #[cfg(all(unix, not(target_os = "android")))]
+            let ahb_active = false;
             #[cfg(unix)]
             let skip_cpu_scanout = machine.using_vulkan()
-                && (iosurface_active
+                && (ahb_active
+                    || iosurface_active
                     || shared.dmabuf_enabled.load(Ordering::Acquire)
                     || shared.sharing_enabled.load(Ordering::Acquire));
             #[cfg(not(unix))]
@@ -1302,10 +1342,33 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             let mut dmabuf_present: Option<gc_core::DmabufFrame> = None;
             #[cfg(target_os = "macos")]
             let mut iosurface_present: Option<PendingIosurface> = None;
+            #[cfg(target_os = "android")]
+            let mut ahb_present: Option<gc_core::AhbFrame> = None;
 
             #[cfg(unix)]
             if machine.using_vulkan() {
-                if iosurface_active {
+                if ahb_active {
+                    #[cfg(target_os = "android")]
+                    {
+                        let released = {
+                            let mut rel =
+                                shared.ahb_released.lock().unwrap_or_else(PoisonError::into_inner);
+                            std::mem::take(&mut *rel)
+                        };
+                        match machine.present_android_ahb_vulkan(released) {
+                            Ok(present) => {
+                                used_shared = true;
+                                ahb_present = present;
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "Android AHardwareBuffer zero-copy unavailable ({e}), falling back to copy"
+                                );
+                                shared.ahb_enabled.store(false, Ordering::Release);
+                            }
+                        }
+                    }
+                } else if iosurface_active {
                     #[cfg(target_os = "macos")]
                     {
                         let released = {
@@ -1376,6 +1439,8 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             let dmabuf_present: Option<()> = None;
             #[cfg(not(target_os = "macos"))]
             let iosurface_present: Option<()> = None;
+            #[cfg(not(target_os = "android"))]
+            let ahb_present: Option<()> = None;
 
             let (w, h, has_cpu) = if used_shared {
                 (0, 0, false)
@@ -1439,18 +1504,27 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
 
             (
                 has_cpu,
-                (used_shared, shared_present, dmabuf_present, iosurface_present),
+                (used_shared, shared_present, dmabuf_present, iosurface_present, ahb_present),
                 w,
                 h,
                 pushed_stereo_frames,
             )
         };
 
-        let (_used_shared, shared_present, dmabuf_present, iosurface_present) = published_shared;
+        let (_used_shared, shared_present, dmabuf_present, iosurface_present, ahb_present) =
+            published_shared;
         #[cfg(unix)]
         let mut produced_shared = false;
         #[cfg(not(unix))]
         let produced_shared = false;
+        #[cfg(target_os = "android")]
+        if let Some(present) = ahb_present {
+            let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
+            frame.pending_ahb.push_back(present);
+            produced_shared = true;
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = ahb_present;
         #[cfg(target_os = "macos")]
         if let Some(present) = iosurface_present {
             let mut frame = shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1497,11 +1571,9 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
         }
 
+        // Wake the UI/host thread immediately once a new frame is published so
+        // presentation overlaps with the worker's inter-frame pacing sleep.
         if produced_shared || published_cpu {
-            if cached_feed.is_some() {
-                let show = frame_began + clock.show_after(frame_began.elapsed(), frame_duration);
-                wait_until(&shared, show);
-            }
             shared.waker.wake();
         }
 
@@ -1550,7 +1622,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     }
 }
 
-fn clear_pending_shared_frames(frame: &mut SharedFrame) {
+fn clear_pending_shared_frames(shared: &Shared, frame: &mut SharedFrame) {
     #[cfg(unix)]
     {
         for pic in frame.pending_shared.drain(..) {
@@ -1564,6 +1636,15 @@ fn clear_pending_shared_frames(frame: &mut SharedFrame) {
     for pic in frame.pending_iosurface.drain(..) {
         frame.iosurface_released_ids.push(pic.id);
     }
+    #[cfg(target_os = "android")]
+    if !frame.pending_ahb.is_empty() {
+        let mut rel = shared.ahb_released.lock().unwrap_or_else(PoisonError::into_inner);
+        for pic in frame.pending_ahb.drain(..) {
+            rel.push((pic.id, None));
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = shared;
     #[cfg(not(unix))]
     let _ = frame;
 }
@@ -1687,7 +1768,7 @@ impl Console for GcConsole {
                 if w > 0 && h > 0 && !fb.is_empty() {
                     let mut frame =
                         self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                    clear_pending_shared_frames(&mut frame);
+                    clear_pending_shared_frames(&self.shared, &mut frame);
                     frame.rgba.resize(fb.len(), 0);
                     frame.rgba.copy_from_slice(fb);
                     frame.width = w;
@@ -1736,25 +1817,36 @@ impl Console for GcConsole {
         }
 
         #[cfg(unix)]
-        match screen.sharing() {
-            None if self.shared.sharing_enabled.load(Ordering::Acquire) => {
-                self.sharing_probed = false;
-                self.shared.sharing_enabled.store(false, Ordering::Release);
-                self.held_shared_id = None;
-            }
-            Some(app)
-                if !self.sharing_probed && !self.shared.dmabuf_enabled.load(Ordering::Acquire) =>
-            {
-                self.sharing_probed = true;
-                if self.vk_sharing_ids.is_some_and(|(device, driver)| app.accepts(device, driver)) {
-                    self.shared.sharing_enabled.store(true, Ordering::Release);
+        {
+            #[cfg(target_os = "android")]
+            let ahb_on = self.shared.ahb_enabled.load(Ordering::Acquire);
+            #[cfg(all(unix, not(target_os = "android")))]
+            let ahb_on = false;
+            match screen.sharing() {
+                None if self.shared.sharing_enabled.load(Ordering::Acquire) => {
+                    self.sharing_probed = false;
+                    self.shared.sharing_enabled.store(false, Ordering::Release);
+                    self.held_shared_id = None;
                 }
+                Some(app)
+                    if !self.sharing_probed
+                        && !ahb_on
+                        && !self.shared.dmabuf_enabled.load(Ordering::Acquire) =>
+                {
+                    self.sharing_probed = true;
+                    if self
+                        .vk_sharing_ids
+                        .is_some_and(|(device, driver)| app.accepts(device, driver))
+                    {
+                        self.shared.sharing_enabled.store(true, Ordering::Release);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
         }
 
         #[cfg(unix)]
-        let (new_bufs, shared_q, dmabuf_q, iosurface_q, shown_cpu) = {
+        let (new_bufs, shared_q, dmabuf_q, iosurface_q, ahb_q, shown_cpu) = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
             let new_bufs = std::mem::take(&mut frame.new_buffers);
             let shared_q = std::mem::take(&mut frame.pending_shared);
@@ -1763,6 +1855,10 @@ impl Console for GcConsole {
             let iosurface_q = std::mem::take(&mut frame.pending_iosurface);
             #[cfg(not(target_os = "macos"))]
             let iosurface_q: VecDeque<()> = VecDeque::new();
+            #[cfg(target_os = "android")]
+            let ahb_q = std::mem::take(&mut frame.pending_ahb);
+            #[cfg(not(target_os = "android"))]
+            let ahb_q: VecDeque<()> = VecDeque::new();
             let shown_cpu = if !frame.ready {
                 None
             } else {
@@ -1771,10 +1867,66 @@ impl Console for GcConsole {
                 frame.ready = false;
                 Some(size)
             };
-            (new_bufs, shared_q, dmabuf_q, iosurface_q, shown_cpu)
+            (new_bufs, shared_q, dmabuf_q, iosurface_q, ahb_q, shown_cpu)
         };
         #[cfg(all(unix, not(target_os = "macos")))]
         let _ = iosurface_q;
+        #[cfg(all(unix, not(target_os = "android")))]
+        let _ = ahb_q;
+
+        #[cfg(target_os = "android")]
+        if !ahb_q.is_empty() {
+            let mut iter = ahb_q.into_iter();
+            let mut latest = iter.next_back();
+            // Return any superseded frames immediately so the 4-slot AHB ring never stalls.
+            let mut superseded = Vec::new();
+            for stale in iter {
+                superseded.push((stale.id, None));
+            }
+            if !superseded.is_empty() {
+                self.shared
+                    .ahb_released
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend(superseded);
+            }
+            if let Some(pic) = latest.take() {
+                let slot_id = pic.id;
+                let released_sink = Arc::clone(&self.shared.ahb_released);
+                if let Some(raw_ahb) = std::ptr::NonNull::new(pic.ahb) {
+                    let give_back = Box::new(move |release_fd: Option<OwnedFd>| {
+                        released_sink
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((slot_id, release_fd));
+                    });
+                    // SAFETY: `gc-gx-vk`'s `AhbRing` keeps the underlying `AHardwareBuffer*`
+                    // alive until `give_back` pushes `slot_id` back to `ahb_released` (or
+                    // `VulkanGxBackend` drops after `HardwarePicture` releases its NDK ref).
+                    #[allow(unsafe_code)]
+                    let hw_pic = unsafe {
+                        HardwarePicture::rgba_from_raw(raw_ahb, pic.size, pic.ready_fd, give_back)
+                    };
+                    match screen.hardware(hw_pic) {
+                        Ok(()) => {
+                            self.last_size = pic.size;
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "Android HardwarePicture present failed ({e}), falling back to copy"
+                            );
+                            self.shared.ahb_enabled.store(false, Ordering::Release);
+                        }
+                    }
+                } else {
+                    released_sink
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push((slot_id, None));
+                    self.shared.ahb_enabled.store(false, Ordering::Release);
+                }
+            }
+        }
         #[cfg(not(unix))]
         let shown_cpu = {
             let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2047,7 +2199,7 @@ impl Console for GcConsole {
             let (fb, _, _) = machine.framebuffer();
             if w > 0 && h > 0 && !fb.is_empty() {
                 let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                clear_pending_shared_frames(&mut frame);
+                clear_pending_shared_frames(&self.shared, &mut frame);
                 frame.rgba.resize(fb.len(), 0);
                 frame.rgba.copy_from_slice(fb);
                 frame.width = w;
@@ -2211,6 +2363,12 @@ mod tests {
             [512, target, 801],
         );
         assert!(next > t0 + Duration::from_millis(15));
+        // A transient audio dip after priming paces smoothly (~0.9x) instead of returning `now`
+        // (no unpaced multi-frame burst jumps).
+        let dip_now = next + Duration::from_millis(4);
+        let refill =
+            clock.after_frame(dip_now, frame, 200, Duration::from_millis(2), [512, target, 801]);
+        assert!(refill > dip_now + Duration::from_millis(8));
 
         // Wall-clock fallback sleeps when ahead and resets debt after a long stall.
         let mut deadline = t0;
@@ -2339,6 +2497,8 @@ mod tests {
                 pending_iosurface: VecDeque::new(),
                 #[cfg(target_os = "macos")]
                 iosurface_released_ids: Vec::new(),
+                #[cfg(target_os = "android")]
+                pending_ahb: VecDeque::new(),
             }),
             cards: Mutex::new(SharedCards { snapshots: [None, None], dirty: [false, false] }),
             card_snapshot_ready: AtomicBool::new(false),
@@ -2351,6 +2511,10 @@ mod tests {
             dmabuf_enabled: AtomicBool::new(false),
             #[cfg(target_os = "macos")]
             iosurface_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "android")]
+            ahb_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "android")]
+            ahb_released: Arc::new(Mutex::new(Vec::new())),
             waker: Waker::none(),
         });
         let weak_shared = Arc::downgrade(&shared);

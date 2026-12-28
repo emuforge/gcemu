@@ -18,6 +18,8 @@ use gc_types::{DeinterlaceMode, GxRenderConfig, TextureFilter};
 
 use crate::cache::{FxHashMap, FxHashSet, PipelineKey, TextureKey};
 use crate::shaders::{EfbCopyParams, GpuVertex, PostParams, TevUniforms};
+#[cfg(target_os = "android")]
+use crate::share::{AhbFrame, AhbRing};
 #[cfg(unix)]
 use crate::share::{DmabufFrame, DmabufRing, SharedFrame, SharedPresent, SharedRing};
 #[cfg(target_os = "macos")]
@@ -419,6 +421,9 @@ pub struct WorkerInitInfo {
     pub supports_dmabuf: bool,
     /// Whether macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` export is supported.
     pub supports_iosurface: bool,
+    /// Whether Android `VK_ANDROID_external_memory_android_hardware_buffer` + `SYNC_FD`
+    /// zero-copy export is supported.
+    pub supports_android_ahb: bool,
 }
 
 /// Readback result `(width, height, rgba8888)`.
@@ -511,6 +516,18 @@ pub(crate) enum GxCmd {
         released_ids: Vec<u32>,
         reply: mpsc::SyncSender<Result<Option<IosurfaceFrame>, String>>,
     },
+    /// Zero-copy Android `AHardwareBuffer` + `SYNC_FD` presentation into 4-slot ring.
+    #[cfg(target_os = "android")]
+    PresentAndroidAhb {
+        batch: GxFrameBatch,
+        src_left: u16,
+        src_top: u16,
+        src_width: u16,
+        src_height: u16,
+        odd_field: bool,
+        released: Vec<(u32, Option<std::os::fd::OwnedFd>)>,
+        reply: mpsc::SyncSender<Result<Option<AhbFrame>, String>>,
+    },
     /// Resets EFB attachments and clears GPU texture cache.
     Reset { reply: mpsc::SyncSender<()> },
     /// Saves `VkPipelineCache` to `cache_dir` (if configured), drains all
@@ -554,6 +571,7 @@ pub(crate) fn spawn_worker(
                         supports_sharing: w.ctx.supports_sharing,
                         supports_dmabuf: w.ctx.supports_dmabuf,
                         supports_iosurface: w.ctx.supports_iosurface,
+                        supports_android_ahb: w.ctx.supports_android_ahb,
                     };
                     let _ = init_tx.send(Ok((info, initial_batch)));
                     w
@@ -619,6 +637,13 @@ struct StagedIosurface {
     fence_waited: bool,
 }
 
+#[cfg(target_os = "android")]
+struct StagedAhb {
+    slot_idx: usize,
+    frame: AhbFrame,
+    fence_waited: bool,
+}
+
 enum CopyXfbTarget {
     #[cfg(target_os = "macos")]
     Iosurface {
@@ -628,6 +653,16 @@ enum CopyXfbTarget {
         iosurface: *mut std::ffi::c_void,
         iosurface_id: u32,
         bytes_per_row: u32,
+    },
+    #[cfg(target_os = "android")]
+    Ahb {
+        id: u32,
+        image: vk::Image,
+        old_layout: vk::ImageLayout,
+        ahb: *mut std::ffi::c_void,
+        ready_sem: vk::Semaphore,
+        wait_sem: vk::Semaphore,
+        release_fd: Option<std::os::fd::OwnedFd>,
     },
     #[cfg(unix)]
     Dmabuf {
@@ -689,6 +724,14 @@ struct GpuWorker {
     staged_iosurface: Option<StagedIosurface>,
     #[cfg(target_os = "macos")]
     last_iosurface_snapshot: Option<(vk::Image, u32, u32)>,
+    #[cfg(target_os = "android")]
+    ahb_ring: AhbRing,
+    #[cfg(target_os = "android")]
+    ahb_active: bool,
+    #[cfg(target_os = "android")]
+    staged_ahb: Option<StagedAhb>,
+    #[cfg(target_os = "android")]
+    last_ahb_snapshot: Option<(vk::Image, u32, u32)>,
 }
 
 impl GpuWorker {
@@ -849,6 +892,14 @@ impl GpuWorker {
                 staged_iosurface: None,
                 #[cfg(target_os = "macos")]
                 last_iosurface_snapshot: None,
+                #[cfg(target_os = "android")]
+                ahb_ring: AhbRing::new(),
+                #[cfg(target_os = "android")]
+                ahb_active: false,
+                #[cfg(target_os = "android")]
+                staged_ahb: None,
+                #[cfg(target_os = "android")]
+                last_ahb_snapshot: None,
             },
             initial_batch,
         ))
@@ -1013,6 +1064,28 @@ impl GpuWorker {
                     }
                     let _ = reply.send(res);
                 }
+                #[cfg(target_os = "android")]
+                GxCmd::PresentAndroidAhb {
+                    batch,
+                    src_left,
+                    src_top,
+                    src_width,
+                    src_height,
+                    odd_field,
+                    released,
+                    reply,
+                } => {
+                    for (id, rel_fd) in released {
+                        self.ahb_ring.mark_released(id, rel_fd);
+                    }
+                    let (res, unattached) = self.execute_present_android_ahb(
+                        batch, src_left, src_top, src_width, src_height, odd_field,
+                    );
+                    if let Some(b) = unattached {
+                        self.recycle_batch(b);
+                    }
+                    let _ = reply.send(res);
+                }
                 GxCmd::Reset { reply } => {
                     self.ctx.wait_idle();
                     self.recycle_all_attached_batches();
@@ -1040,6 +1113,14 @@ impl GpuWorker {
                         }
                         self.last_iosurface_snapshot = None;
                         self.iosurface_active = false;
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        if let Some(st) = self.staged_ahb.take() {
+                            self.ahb_ring.mark_released(st.frame.id, None);
+                        }
+                        self.last_ahb_snapshot = None;
+                        self.ahb_active = false;
                     }
                     let _ = init_efb_images(
                         &self.ctx,
@@ -1121,6 +1202,13 @@ impl GpuWorker {
                     self.iosurface_ring.mark_released(st.frame.id);
                 }
                 self.last_iosurface_snapshot = None;
+            }
+            #[cfg(target_os = "android")]
+            {
+                if let Some(st) = self.staged_ahb.take() {
+                    self.ahb_ring.mark_released(st.frame.id, None);
+                }
+                self.last_ahb_snapshot = None;
             }
 
             let efb_w = u32::from(EFB_WIDTH) * new_scale;
@@ -1287,10 +1375,30 @@ impl GpuWorker {
         }
     }
 
+    #[cfg(target_os = "android")]
+    fn discard_staged_ahb(&mut self) {
+        if let Some(st) = self.staged_ahb.take() {
+            if !st.fence_waited {
+                let fence = self.slots[st.slot_idx].fence;
+                // SAFETY: Ensure prior GPU write completed before releasing the AHB slot.
+                unsafe {
+                    let _ = self.ctx.device.wait_for_fences(&[fence], true, u64::MAX);
+                }
+            }
+            let id = st.frame.id;
+            drop(st.frame);
+            self.ahb_ring.mark_released(id, None);
+        }
+    }
+
     fn release_copy_xfb_target(&mut self, target: CopyXfbTarget) {
         match target {
             #[cfg(target_os = "macos")]
             CopyXfbTarget::Iosurface { id, .. } => self.iosurface_ring.mark_released(id),
+            #[cfg(target_os = "android")]
+            CopyXfbTarget::Ahb { id, release_fd, .. } => {
+                self.ahb_ring.mark_released(id, release_fd);
+            }
             #[cfg(unix)]
             CopyXfbTarget::Dmabuf { id, .. } => self.dmabuf_ring.mark_released(id),
             CopyXfbTarget::Readback | CopyXfbTarget::Snapshot => {}
@@ -1326,6 +1434,12 @@ impl GpuWorker {
         }
         #[cfg(target_os = "macos")]
         if let Some(ref mut st) = self.staged_iosurface
+            && st.slot_idx == idx
+        {
+            st.fence_waited = true;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(ref mut st) = self.staged_ahb
             && st.slot_idx == idx
         {
             st.fence_waited = true;
@@ -2351,9 +2465,10 @@ impl GpuWorker {
         (w, h)
     }
 
-    /// Direct 1-pass GPU-to-GPU `efb_color -> IOSurface VkImage` copy on macOS when
-    /// `Bob && !fxaa`, bypassing all intermediate linear buffers and compute passes.
-    #[cfg(target_os = "macos")]
+    /// Direct 1-pass GPU-to-GPU `efb_color -> VkImage` copy on macOS (`IOSurface`) and
+    /// Android (`AHardwareBuffer`) when `Bob && !fxaa`, bypassing all intermediate linear
+    /// buffers and compute passes.
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     #[allow(clippy::too_many_arguments)]
     fn record_direct_efb_to_image(
         &mut self,
@@ -2448,9 +2563,9 @@ impl GpuWorker {
         (copy_w, copy_h)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     #[allow(clippy::too_many_arguments)]
-    fn record_buffer_to_iosurface(
+    fn record_buffer_to_image(
         &self,
         cmd: vk::CommandBuffer,
         src_buf: vk::Buffer,
@@ -2855,6 +2970,32 @@ impl GpuWorker {
             }
         }
 
+        #[cfg(target_os = "android")]
+        if matches!(target, CopyXfbTarget::Snapshot)
+            && !stage_readback
+            && self.ahb_active
+            && self.ctx.supports_android_ahb
+        {
+            self.discard_staged_ahb();
+            if !self.ahb_ring.has_dimensions(target_w, target_h) {
+                self.last_ahb_snapshot = None;
+                let _ = self.ahb_ring.ensure_dimensions(&self.ctx, target_w, target_h);
+            }
+            if let Some((id, image, old_layout, ahb, ready_sem, wait_sem, release_fd)) =
+                self.ahb_ring.acquire_free_slot()
+            {
+                target = CopyXfbTarget::Ahb {
+                    id,
+                    image,
+                    old_layout,
+                    ahb,
+                    ready_sem,
+                    wait_sem,
+                    release_fd,
+                };
+            }
+        }
+
         #[cfg(unix)]
         if matches!(target, CopyXfbTarget::Snapshot)
             && !stage_readback
@@ -2915,7 +3056,42 @@ impl GpuWorker {
                     let (pw, ph, final_buf) = self.record_postprocess_copy(
                         slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
                     );
-                    self.record_buffer_to_iosurface(
+                    self.record_buffer_to_image(
+                        cmd,
+                        final_buf,
+                        pw,
+                        ph,
+                        *image,
+                        *old_layout,
+                        target_w,
+                        target_h,
+                    )
+                };
+                self.has_xfb_snapshot = false;
+                self.xfb_snapshot_dims = (cw, ch);
+                (cw, ch, false)
+            }
+            #[cfg(target_os = "android")]
+            CopyXfbTarget::Ahb { image, old_layout, .. } => {
+                // `forge-app` OpenGL ES `PICTURE` shader forces alpha = 1.0 in hardware, so
+                // every `Bob && !fxaa` frame (including RGBA6_Z24) takes the 1-pass GPU image copy.
+                let (cw, ch) = if direct_bob {
+                    self.record_direct_efb_to_image(
+                        cmd,
+                        src_left,
+                        src_top,
+                        src_width,
+                        src_height,
+                        *image,
+                        *old_layout,
+                        target_w,
+                        target_h,
+                    )
+                } else {
+                    let (pw, ph, final_buf) = self.record_postprocess_copy(
+                        slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
+                    );
+                    self.record_buffer_to_image(
                         cmd,
                         final_buf,
                         pw,
@@ -3021,17 +3197,60 @@ impl GpuWorker {
 
         self.record_post_clear(cmd, post_clear);
 
-        // SAFETY: Ending command buffer and submitting asynchronously (zero CPU stall).
-        let sub_ok = unsafe {
-            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
-            self.ctx
-                .device
-                .end_command_buffer(cmd)
-                .and_then(|()| self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence))
-        };
-        if sub_ok.is_err() {
+        // SAFETY: Ending command buffer before submitting asynchronously (zero CPU stall).
+        if unsafe { self.ctx.device.end_command_buffer(cmd) }.is_err() {
             self.release_copy_xfb_target(target);
             return Some(batch);
+        }
+
+        #[cfg(target_os = "android")]
+        let ahb_ready_fd =
+            if let CopyXfbTarget::Ahb { ready_sem, wait_sem, ref mut release_fd, .. } = target {
+                let mut has_wait = false;
+                if let Some(fd) = release_fd.take() {
+                    if self.ctx.import_sync_fd(wait_sem, fd).is_err() {
+                        self.release_copy_xfb_target(target);
+                        return Some(batch);
+                    }
+                    has_wait = true;
+                }
+                let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+                let mut submit = vk::SubmitInfo::default()
+                    .command_buffers(std::slice::from_ref(&cmd))
+                    .signal_semaphores(std::slice::from_ref(&ready_sem));
+                if has_wait {
+                    submit = submit
+                        .wait_semaphores(std::slice::from_ref(&wait_sem))
+                        .wait_dst_stage_mask(&wait_stages);
+                }
+                // SAFETY: Submitting asynchronously with explicit `SYNC_FD` ready/release fencing.
+                if unsafe { self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence) }
+                    .is_err()
+                {
+                    self.release_copy_xfb_target(target);
+                    return Some(batch);
+                }
+                self.ctx.export_sync_fd(ready_sem).ok().flatten()
+            } else {
+                let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+                // SAFETY: Submitting asynchronously (zero CPU stall).
+                if unsafe { self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence) }
+                    .is_err()
+                {
+                    self.release_copy_xfb_target(target);
+                    return Some(batch);
+                }
+                None
+            };
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+            // SAFETY: Submitting asynchronously (zero CPU stall).
+            if unsafe { self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence) }.is_err() {
+                self.release_copy_xfb_target(target);
+                return Some(batch);
+            }
         }
 
         match target {
@@ -3052,6 +3271,16 @@ impl GpuWorker {
                     fence_waited: false,
                 });
                 self.last_iosurface_snapshot = Some((image, out_w, out_h));
+            }
+            #[cfg(target_os = "android")]
+            CopyXfbTarget::Ahb { id, image, ahb, .. } => {
+                self.staged_readback = None;
+                self.staged_ahb = Some(StagedAhb {
+                    slot_idx,
+                    frame: AhbFrame::new(id, ahb, (out_w, out_h), ahb_ready_fd),
+                    fence_waited: false,
+                });
+                self.last_ahb_snapshot = Some((image, out_w, out_h));
             }
             #[cfg(unix)]
             CopyXfbTarget::Dmabuf { id, buf, fd } => {
@@ -3518,6 +3747,91 @@ impl GpuWorker {
                     .device
                     .wait_for_fences(&[fence], true, u64::MAX)
                     .map_err(|e| format!("wait_for_fences(iosurface snapshot) failed: {e}"))?;
+            }
+            if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
+                copy_readback_bytes(&mut out_buf, mapped, byte_len, true);
+            } else {
+                out_buf.resize(byte_len, 0);
+            }
+            return Ok((w, h, out_buf));
+        }
+
+        #[cfg(target_os = "android")]
+        if let Some((img, w, h)) = self.last_ahb_snapshot {
+            if let Some(ref mut st) = self.staged_ahb
+                && !st.fence_waited
+            {
+                let fence = self.slots[st.slot_idx].fence;
+                // SAFETY: Wait for the staged AHB write to finish before reading back.
+                unsafe {
+                    self.ctx
+                        .device
+                        .wait_for_fences(&[fence], true, u64::MAX)
+                        .map_err(|e| format!("wait_for_fences(ahb readback) failed: {e}"))?;
+                }
+                st.fence_waited = true;
+            }
+            let byte_len = (w as usize) * (h as usize) * 4;
+            let slot_idx = self.next_slot_ready()?;
+            let cmd = self.slots[slot_idx].cmd;
+            let fence = self.slots[slot_idx].fence;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `cmd` is idle after fence wait.
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
+                self.ctx
+                    .device
+                    .begin_command_buffer(cmd, &begin)
+                    .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+            }
+            // Keep `img` in `GENERAL` layout to avoid layout hazards with concurrent GLES sampling.
+            self.ctx.transition_raw_image(
+                cmd,
+                img,
+                vk::ImageLayout::GENERAL,
+                vk::ImageLayout::GENERAL,
+                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 });
+            // SAFETY: `img` is in `GENERAL` layout (valid `srcImageLayout`) and `readback_buf` fits `w * h * 4`.
+            unsafe {
+                self.ctx.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    img,
+                    vk::ImageLayout::GENERAL,
+                    self.slots[slot_idx].readback_buf.handle,
+                    &[region],
+                );
+            }
+            // SAFETY: Submitting readback copy and waiting for completion.
+            unsafe {
+                self.ctx
+                    .device
+                    .end_command_buffer(cmd)
+                    .map_err(|e| format!("end_command_buffer failed: {e}"))?;
+                let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+                self.ctx
+                    .device
+                    .queue_submit(self.ctx.queue, &[submit], fence)
+                    .map_err(|e| format!("queue_submit(ahb snapshot) failed: {e}"))?;
+                self.ctx
+                    .device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(|e| format!("wait_for_fences(ahb snapshot) failed: {e}"))?;
             }
             if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
                 copy_readback_bytes(&mut out_buf, mapped, byte_len, true);
@@ -4368,7 +4682,7 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            self.record_buffer_to_iosurface(
+            self.record_buffer_to_image(
                 cmd,
                 self.xfb_snapshot_buf.handle,
                 target_w,
@@ -4391,7 +4705,7 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
             );
-            self.record_buffer_to_iosurface(
+            self.record_buffer_to_image(
                 cmd, src_rb, rw, rh, dst_img, old_layout, target_w, target_h,
             )
         } else {
@@ -4408,7 +4722,7 @@ impl GpuWorker {
                 let (pw, ph, final_buf) = self.record_postprocess_copy(
                     slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
                 );
-                self.record_buffer_to_iosurface(
+                self.record_buffer_to_image(
                     cmd, final_buf, pw, ph, dst_img, old_layout, target_w, target_h,
                 )
             }
@@ -4455,6 +4769,364 @@ impl GpuWorker {
         )
     }
 
+    #[cfg(target_os = "android")]
+    fn execute_present_android_ahb(
+        &mut self,
+        batch: GxFrameBatch,
+        src_left: u16,
+        src_top: u16,
+        src_width: u16,
+        src_height: u16,
+        odd_field: bool,
+    ) -> (Result<Option<AhbFrame>, String>, Option<GxFrameBatch>) {
+        if !self.ctx.supports_android_ahb {
+            return (
+                Err("Android AHardwareBuffer export not supported on this GPU".into()),
+                Some(batch),
+            );
+        }
+        self.ahb_active = true;
+
+        // Pipelined fast path: `CopyXfbGpuOnly` already copied the finished frame directly
+        // into an AHB-backed `VkImage`, signaled `ready_sem`, and exported `ready_fd`.
+        // Hand it straight to OpenGL ES with ZERO CPU-GPU fence wait!
+        if batch.is_empty()
+            && let Some(st) = self.staged_ahb.take()
+        {
+            return (Ok(Some(st.frame)), Some(batch));
+        }
+
+        // Duplicate / 30 FPS even vblank or static frame: no new XFB copy occurred since the
+        // last presented frame. Copy the last completed AHB into the next free ring slot (keeping
+        // `prev_img` in `GENERAL` layout so concurrent GLES sampling has zero layout hazard)
+        // while flushing any partial next-frame draws in `batch`.
+        if let Some((prev_img, prev_w, prev_h)) = self.last_ahb_snapshot
+            && !self.has_xfb_snapshot
+            && self.staged_readback.is_none()
+        {
+            let Some((id, dst_img, old_layout, ahb, ready_sem, wait_sem, mut release_fd)) =
+                self.ahb_ring.acquire_free_slot()
+            else {
+                let unattached =
+                    if batch.is_empty() { Some(batch) } else { self.submit_draws_only(batch) };
+                return (Ok(None), unattached);
+            };
+            if dst_img == prev_img && batch.is_empty() {
+                drop(release_fd);
+                return (Ok(Some(AhbFrame::new(id, ahb, (prev_w, prev_h), None))), Some(batch));
+            }
+            let slot_idx = match self.next_slot_ready() {
+                Ok(i) => i,
+                Err(e) => {
+                    self.ahb_ring.mark_released(id, release_fd);
+                    return (Err(e), Some(batch));
+                }
+            };
+            let cmd = self.slots[slot_idx].cmd;
+            let fence = self.slots[slot_idx].fence;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `cmd` is idle after fence wait.
+            if let Err(e) = unsafe {
+                self.ctx
+                    .device
+                    .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| format!("reset_command_buffer failed: {e}"))
+                    .and_then(|()| {
+                        self.ctx
+                            .device
+                            .begin_command_buffer(cmd, &begin)
+                            .map_err(|e| format!("begin_command_buffer failed: {e}"))
+                    })
+            } {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            let had_batch = !batch.is_empty();
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            if dst_img != prev_img {
+                self.ctx.transition_raw_image(
+                    cmd,
+                    prev_img,
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::MEMORY_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+                let (dst_src_access, dst_src_stage) = if old_layout == vk::ImageLayout::UNDEFINED {
+                    (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
+                } else {
+                    (
+                        vk::AccessFlags::MEMORY_READ | vk::AccessFlags::TRANSFER_WRITE,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                    )
+                };
+                self.ctx.transition_raw_image(
+                    cmd,
+                    dst_img,
+                    old_layout,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    dst_src_access,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    dst_src_stage,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+                let region = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    extent: vk::Extent3D { width: prev_w, height: prev_h, depth: 1 },
+                };
+                // SAFETY: Copying previous AHB (`GENERAL`) into the next distinct ring slot.
+                unsafe {
+                    self.ctx.device.cmd_copy_image(
+                        cmd,
+                        prev_img,
+                        vk::ImageLayout::GENERAL,
+                        dst_img,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[region],
+                    );
+                }
+                self.ctx.transition_raw_image(
+                    cmd,
+                    dst_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::MEMORY_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                );
+            }
+            // SAFETY: Ending command buffer before `SYNC_FD`-fenced submit.
+            if let Err(e) = unsafe {
+                self.ctx
+                    .device
+                    .end_command_buffer(cmd)
+                    .map_err(|e| format!("end_command_buffer(ahb repeat) failed: {e}"))
+            } {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            let mut has_wait = false;
+            if let Some(fd) = release_fd.take() {
+                if let Err(e) = self.ctx.import_sync_fd(wait_sem, fd) {
+                    self.ahb_ring.mark_released(id, None);
+                    return (Err(e), Some(batch));
+                }
+                has_wait = true;
+            }
+            let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+            let mut submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&cmd))
+                .signal_semaphores(std::slice::from_ref(&ready_sem));
+            if has_wait {
+                submit = submit
+                    .wait_semaphores(std::slice::from_ref(&wait_sem))
+                    .wait_dst_stage_mask(&wait_stages);
+            }
+            // SAFETY: Submitting repeat-frame copy asynchronously with `SYNC_FD` ready fence.
+            if let Err(e) = unsafe {
+                self.ctx
+                    .device
+                    .queue_submit(self.ctx.queue, &[submit], fence)
+                    .map_err(|e| format!("queue_submit(ahb repeat) failed: {e}"))
+            } {
+                self.ahb_ring.mark_released(id, None);
+                return (Err(e), Some(batch));
+            }
+            let ready_fd = self.ctx.export_sync_fd(ready_sem).ok().flatten();
+            self.last_ahb_snapshot = Some((dst_img, prev_w, prev_h));
+            let unattached = if had_batch {
+                self.slots[slot_idx].attached_batch = Some(batch);
+                None
+            } else {
+                Some(batch)
+            };
+            return (Ok(Some(AhbFrame::new(id, ahb, (prev_w, prev_h), ready_fd))), unattached);
+        }
+
+        let use_snapshot = batch.is_empty() && self.has_xfb_snapshot;
+        let staged_rb = if !use_snapshot && batch.is_empty() {
+            self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
+        } else {
+            None
+        };
+        let scale = self.config.render_scale.clamp(1, 8);
+        let (target_w, target_h) = if use_snapshot {
+            self.xfb_snapshot_dims
+        } else if let Some((_, rw, rh)) = staged_rb {
+            (rw, rh)
+        } else {
+            (u32::from(src_width) * scale, u32::from(src_height) * scale)
+        };
+        if !self.ahb_ring.has_dimensions(target_w, target_h) {
+            self.discard_staged_ahb();
+            self.last_ahb_snapshot = None;
+            if let Err(e) = self.ahb_ring.ensure_dimensions(&self.ctx, target_w, target_h) {
+                return (Err(e), Some(batch));
+            }
+        }
+        let Some((id, dst_img, old_layout, ahb, ready_sem, wait_sem, mut release_fd)) =
+            self.ahb_ring.acquire_free_slot()
+        else {
+            return (Ok(None), Some(batch));
+        };
+
+        let slot_idx = match self.next_slot_ready() {
+            Ok(i) => i,
+            Err(e) => {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+        };
+        let cmd = self.slots[slot_idx].cmd;
+        let fence = self.slots[slot_idx].fence;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: `cmd` is idle after fence wait.
+        if let Err(e) = unsafe {
+            self.ctx
+                .device
+                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("reset_command_buffer failed: {e}"))
+                .and_then(|()| {
+                    self.ctx
+                        .device
+                        .begin_command_buffer(cmd, &begin)
+                        .map_err(|e| format!("begin_command_buffer failed: {e}"))
+                })
+        } {
+            self.ahb_ring.mark_released(id, release_fd);
+            return (Err(e), Some(batch));
+        }
+
+        let used_existing_src =
+            use_snapshot || staged_rb.is_some_and(|(rb_slot, _, _)| rb_slot != slot_idx);
+        let (copy_w, copy_h) = if use_snapshot {
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                self.xfb_snapshot_buf.handle,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            self.record_buffer_to_image(
+                cmd,
+                self.xfb_snapshot_buf.handle,
+                target_w,
+                target_h,
+                dst_img,
+                old_layout,
+                target_w,
+                target_h,
+            )
+        } else if let Some((rb_slot, rw, rh)) = staged_rb
+            && rb_slot != slot_idx
+        {
+            let src_rb = self.slots[rb_slot].readback_buf.handle;
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                src_rb,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            self.record_buffer_to_image(
+                cmd, src_rb, rw, rh, dst_img, old_layout, target_w, target_h,
+            )
+        } else {
+            if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            if self.is_direct_bob() {
+                self.record_direct_efb_to_image(
+                    cmd, src_left, src_top, src_width, src_height, dst_img, old_layout, target_w,
+                    target_h,
+                )
+            } else {
+                let (pw, ph, final_buf) = self.record_postprocess_copy(
+                    slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
+                );
+                self.record_buffer_to_image(
+                    cmd, final_buf, pw, ph, dst_img, old_layout, target_w, target_h,
+                )
+            }
+        };
+
+        // SAFETY: Ending command buffer before `SYNC_FD`-fenced submit.
+        if let Err(e) = unsafe {
+            self.ctx
+                .device
+                .end_command_buffer(cmd)
+                .map_err(|e| format!("end_command_buffer(ahb) failed: {e}"))
+        } {
+            self.ahb_ring.mark_released(id, release_fd);
+            return (Err(e), Some(batch));
+        }
+        let mut has_wait = false;
+        if let Some(fd) = release_fd.take() {
+            if let Err(e) = self.ctx.import_sync_fd(wait_sem, fd) {
+                self.ahb_ring.mark_released(id, None);
+                return (Err(e), Some(batch));
+            }
+            has_wait = true;
+        }
+        let wait_stages = [vk::PipelineStageFlags::TRANSFER];
+        let mut submit = vk::SubmitInfo::default()
+            .command_buffers(std::slice::from_ref(&cmd))
+            .signal_semaphores(std::slice::from_ref(&ready_sem));
+        if has_wait {
+            submit = submit
+                .wait_semaphores(std::slice::from_ref(&wait_sem))
+                .wait_dst_stage_mask(&wait_stages);
+        }
+        // SAFETY: Submitting asynchronously and exporting `SYNC_FD` ready fence for GLES.
+        if let Err(e) = unsafe {
+            self.ctx
+                .device
+                .queue_submit(self.ctx.queue, &[submit], fence)
+                .map_err(|e| format!("queue_submit(ahb) failed: {e}"))
+        } {
+            self.ahb_ring.mark_released(id, None);
+            return (Err(e), Some(batch));
+        }
+
+        let ready_fd = self.ctx.export_sync_fd(ready_sem).ok().flatten();
+        self.has_xfb_snapshot = false;
+        self.staged_readback = None;
+        self.last_ahb_snapshot = Some((dst_img, copy_w, copy_h));
+        let unattached = if used_existing_src {
+            Some(batch)
+        } else {
+            self.slots[slot_idx].attached_batch = Some(batch);
+            None
+        };
+        (Ok(Some(AhbFrame::new(id, ahb, (copy_w, copy_h), ready_fd))), unattached)
+    }
+
     fn destroy(
         mut self,
         returned_batches: Vec<GxFrameBatch>,
@@ -4478,6 +5150,11 @@ impl GpuWorker {
         }
         #[cfg(target_os = "macos")]
         self.iosurface_ring.destroy_all(&self.ctx);
+        #[cfg(target_os = "android")]
+        {
+            self.staged_ahb = None;
+            self.ahb_ring.destroy_all(&self.ctx);
+        }
         for (_, pipe) in self.pipelines.drain() {
             // SAFETY: Device is idle and worker owns all cached pipelines.
             unsafe { self.ctx.device.destroy_pipeline(pipe, None) };

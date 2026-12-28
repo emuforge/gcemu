@@ -47,6 +47,16 @@ impl ActiveGx {
         matches!(self, Self::Vulkan(_))
     }
 
+    /// Returns true if Vulkan is active and has performed at least one EFB-to-XFB copy
+    /// since reset (false for CPU-only MEM1 XFB homebrew before any GX presentation).
+    #[must_use]
+    pub const fn has_presented_xfb(&self) -> bool {
+        match self {
+            Self::Vulkan(vk) => vk.has_presented_xfb(),
+            Self::Software(_) => false,
+        }
+    }
+
     /// Returns a human-readable description of the active GX renderer.
     #[must_use]
     pub fn renderer_name(&self) -> String {

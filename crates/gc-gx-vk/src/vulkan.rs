@@ -7,6 +7,8 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::{CStr, CString};
+#[cfg(target_os = "android")]
+use std::os::fd::{AsRawFd, IntoRawFd};
 #[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
@@ -227,6 +229,32 @@ pub struct ComputePipeline {
     pub pipeline: vk::Pipeline,
 }
 
+/// Acquires an additional kernel reference on a live Android `AHardwareBuffer*`.
+#[cfg(target_os = "android")]
+pub(crate) fn acquire_ahb(ahb: *mut std::ffi::c_void) {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn AHardwareBuffer_acquire(buffer: *mut std::ffi::c_void);
+    }
+    if !ahb.is_null() {
+        // SAFETY: `ahb` is a live `AHardwareBuffer*` owned by an active `AhbRing` slot.
+        unsafe { AHardwareBuffer_acquire(ahb) };
+    }
+}
+
+/// Releases one kernel reference on an Android `AHardwareBuffer*`.
+#[cfg(target_os = "android")]
+pub(crate) fn release_ahb(ahb: *mut std::ffi::c_void) {
+    #[link(name = "android")]
+    unsafe extern "C" {
+        fn AHardwareBuffer_release(buffer: *mut std::ffi::c_void);
+    }
+    if !ahb.is_null() {
+        // SAFETY: Caller holds an acquired `AHardwareBuffer` reference for `ahb`.
+        unsafe { AHardwareBuffer_release(ahb) };
+    }
+}
+
 fn load_entry() -> Result<ash::Entry, String> {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
@@ -388,12 +416,17 @@ pub struct VkContext {
     pub supports_dmabuf: bool,
     /// Whether macOS MoltenVK `VK_EXT_metal_objects` `IOSurface` zero-copy export is enabled.
     pub supports_iosurface: bool,
+    /// Whether Android `VK_ANDROID_external_memory_android_hardware_buffer` + `SYNC_FD`
+    /// zero-copy export is enabled.
+    pub supports_android_ahb: bool,
     #[cfg(unix)]
     ext_mem_fd: Option<ash::khr::external_memory_fd::Device>,
     #[cfg(unix)]
     ext_sem_fd: Option<ash::khr::external_semaphore_fd::Device>,
     #[cfg(target_os = "macos")]
     ext_metal_objects: Option<ash::ext::metal_objects::Device>,
+    #[cfg(target_os = "android")]
+    ext_ahb: Option<ash::android::external_memory_android_hardware_buffer::Device>,
 
     /// Command pool for the render thread.
     pub cmd_pool: vk::CommandPool,
@@ -520,7 +553,7 @@ impl VkContext {
         let supports_iosurface = false;
 
         #[cfg(unix)]
-        let (supports_sharing, supports_dmabuf) = {
+        let (supports_sharing, supports_dmabuf, supports_android_ahb) = {
             let mem_fd = ash::khr::external_memory_fd::NAME;
             let sem_fd = ash::khr::external_semaphore_fd::NAME;
             let dma_buf = ash::ext::external_memory_dma_buf::NAME;
@@ -544,22 +577,21 @@ impl VkContext {
                     .external_memory_features
                     .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
             };
-            let can_export_sem = |handle_type: vk::ExternalSemaphoreHandleTypeFlags| -> bool {
-                let info =
-                    vk::PhysicalDeviceExternalSemaphoreInfo::default().handle_type(handle_type);
-                let mut ext_props = vk::ExternalSemaphoreProperties::default();
-                // SAFETY: `physical` is valid and `info`/`ext_props` are valid Vulkan 1.1 structs.
-                unsafe {
-                    instance.get_physical_device_external_semaphore_properties(
-                        physical,
-                        &info,
-                        &mut ext_props,
-                    );
-                }
-                ext_props
-                    .external_semaphore_features
-                    .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE)
-            };
+            let sem_features =
+                |handle_type: vk::ExternalSemaphoreHandleTypeFlags| -> vk::ExternalSemaphoreFeatureFlags {
+                    let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
+                        .handle_type(handle_type);
+                    let mut ext_props = vk::ExternalSemaphoreProperties::default();
+                    // SAFETY: `physical` is valid and `info`/`ext_props` are valid Vulkan 1.1 structs.
+                    unsafe {
+                        instance.get_physical_device_external_semaphore_properties(
+                            physical,
+                            &info,
+                            &mut ext_props,
+                        );
+                    }
+                    ext_props.external_semaphore_features
+                };
             let sharing_usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC;
@@ -569,25 +601,78 @@ impl VkContext {
             let sharing = has_ext(mem_fd)
                 && has_ext(sem_fd)
                 && can_export_buf(vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD, sharing_usage)
-                && can_export_sem(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD);
+                && sem_features(vk::ExternalSemaphoreHandleTypeFlags::OPAQUE_FD)
+                    .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE);
             let dmabuf = has_ext(mem_fd)
                 && has_ext(dma_buf)
                 && can_export_buf(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT, dmabuf_usage);
+
+            #[cfg(target_os = "android")]
+            let android_ahb = {
+                let ahb_ext = ash::android::external_memory_android_hardware_buffer::NAME;
+                let sync_feats = sem_features(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+                let sync_fd_ok = sync_feats.contains(
+                    vk::ExternalSemaphoreFeatureFlags::EXPORTABLE
+                        | vk::ExternalSemaphoreFeatureFlags::IMPORTABLE,
+                );
+                let mut ext_img_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+                    .handle_type(
+                        vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID,
+                    );
+                let img_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .ty(vk::ImageType::TYPE_2D)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::SAMPLED,
+                    )
+                    .push_next(&mut ext_img_info);
+                let mut ext_img_props = vk::ExternalImageFormatProperties::default();
+                let mut img_props =
+                    vk::ImageFormatProperties2::default().push_next(&mut ext_img_props);
+                // SAFETY: `physical` is valid and `img_info`/`img_props` pNext chains stay live.
+                let img_ok = unsafe {
+                    instance.get_physical_device_image_format_properties2(
+                        physical,
+                        &img_info,
+                        &mut img_props,
+                    )
+                }
+                .is_ok()
+                    && ext_img_props
+                        .external_memory_properties
+                        .external_memory_features
+                        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE);
+                let ok = has_ext(ahb_ext) && has_ext(sem_fd) && sync_fd_ok && img_ok;
+                if ok {
+                    dev_exts.push(ahb_ext.as_ptr());
+                    let qff = vk::EXT_QUEUE_FAMILY_FOREIGN_NAME;
+                    if has_ext(qff) {
+                        dev_exts.push(qff.as_ptr());
+                    }
+                }
+                ok
+            };
+            #[cfg(not(target_os = "android"))]
+            let android_ahb = false;
+
             if sharing || dmabuf {
                 dev_exts.push(mem_fd.as_ptr());
             }
-            if sharing {
+            if sharing || android_ahb {
                 dev_exts.push(sem_fd.as_ptr());
             }
             if dmabuf {
                 dev_exts.push(dma_buf.as_ptr());
             }
-            (sharing, dmabuf)
+            (sharing, dmabuf, android_ahb)
         };
         #[cfg(not(unix))]
-        let (supports_sharing, supports_dmabuf) = {
+        let (supports_sharing, supports_dmabuf, supports_android_ahb) = {
             let _ = &has_ext;
-            (false, false)
+            (false, false, false)
         };
 
         let mut enabled_feats = vk::PhysicalDeviceFeatures::default();
@@ -633,11 +718,15 @@ impl VkContext {
         let ext_mem_fd = (supports_sharing || supports_dmabuf)
             .then(|| ash::khr::external_memory_fd::Device::new(&instance, &device));
         #[cfg(unix)]
-        let ext_sem_fd = supports_sharing
+        let ext_sem_fd = (supports_sharing || supports_android_ahb)
             .then(|| ash::khr::external_semaphore_fd::Device::new(&instance, &device));
         #[cfg(target_os = "macos")]
         let ext_metal_objects =
             supports_iosurface.then(|| ash::ext::metal_objects::Device::new(&instance, &device));
+        #[cfg(target_os = "android")]
+        let ext_ahb = supports_android_ahb.then(|| {
+            ash::android::external_memory_android_hardware_buffer::Device::new(&instance, &device)
+        });
 
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(queue_family)
@@ -715,12 +804,15 @@ impl VkContext {
             supports_sharing,
             supports_dmabuf,
             supports_iosurface,
+            supports_android_ahb,
             #[cfg(unix)]
             ext_mem_fd,
             #[cfg(unix)]
             ext_sem_fd,
             #[cfg(target_os = "macos")]
             ext_metal_objects,
+            #[cfg(target_os = "android")]
+            ext_ahb,
             cmd_pool,
             desc_pool,
             pipeline_cache,
@@ -1208,8 +1300,224 @@ impl VkContext {
         }
     }
 
+    /// Allocates an Android Vulkan `VkImage` (`R8G8B8A8_UNORM`) backed by a dedicated
+    /// `AHardwareBuffer` (`VK_ANDROID_external_memory_android_hardware_buffer`) plus a
+    /// `SYNC_FD`-exportable ready semaphore and a release wait semaphore.
+    ///
+    /// Returns `(image, memory, ahb_ptr, ready_sem, wait_sem)`.
+    #[cfg(target_os = "android")]
+    #[allow(clippy::type_complexity)]
+    pub fn create_ahb_image(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<
+        (vk::Image, vk::DeviceMemory, *mut std::ffi::c_void, vk::Semaphore, vk::Semaphore),
+        String,
+    > {
+        #[link(name = "android")]
+        unsafe extern "C" {
+            fn AHardwareBuffer_release(buffer: *mut std::ffi::c_void);
+        }
+
+        let Some(ext_ahb) = &self.ext_ahb else {
+            return Err("VK_ANDROID_external_memory_android_hardware_buffer not enabled".into());
+        };
+        if self.ext_sem_fd.is_none() {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        }
+        let w = width.max(1);
+        let h = height.max(1);
+        let mut ext_img = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::SAMPLED,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_img);
+        // SAFETY: `device` is valid and `ext_img` stays live for the duration of the call.
+        let handle = unsafe { self.device.create_image(&info, None) }
+            .map_err(|e| format!("vkCreateImage(AHB) failed: {e}"))?;
+        // SAFETY: `handle` is valid.
+        let req = unsafe { self.device.get_image_memory_requirements(handle) };
+        let mem_type = match self.find_memory_type(
+            req.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            vk::MemoryPropertyFlags::empty(),
+        ) {
+            Ok(mt) => mt,
+            Err(e) => {
+                // SAFETY: Clean up image handle on memory-type lookup failure.
+                unsafe { self.device.destroy_image(handle, None) };
+                return Err(e);
+            }
+        };
+        let mut export_info = vk::ExportMemoryAllocateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::ANDROID_HARDWARE_BUFFER_ANDROID);
+        let mut ded_info = vk::MemoryDedicatedAllocateInfo::default().image(handle);
+        // Per Vulkan spec VUID-VkMemoryAllocateInfo-pNext-01874, dedicated AHB export
+        // allocations MUST set `allocation_size = 0`.
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(0)
+            .memory_type_index(mem_type)
+            .push_next(&mut export_info)
+            .push_next(&mut ded_info);
+        // SAFETY: `alloc` and its pNext structs stay live for the call duration.
+        let memory = unsafe { self.device.allocate_memory(&alloc, None) }.map_err(|e| {
+            // SAFETY: Clean up image handle on allocation failure.
+            unsafe { self.device.destroy_image(handle, None) };
+            format!("vkAllocateMemory(AHB) failed: {e}")
+        })?;
+        // SAFETY: `handle` and `memory` match requirements.
+        if let Err(e) = unsafe { self.device.bind_image_memory(handle, memory, 0) } {
+            // SAFETY: Clean up image and memory on bind failure.
+            unsafe {
+                self.device.destroy_image(handle, None);
+                self.device.free_memory(memory, None);
+            }
+            return Err(format!("vkBindImageMemory(AHB) failed: {e}"));
+        }
+
+        let ahb_info = vk::MemoryGetAndroidHardwareBufferInfoANDROID::default().memory(memory);
+        // SAFETY: `memory` was allocated with `ANDROID_HARDWARE_BUFFER_ANDROID` export flag.
+        let raw_ahb = match unsafe { ext_ahb.get_memory_android_hardware_buffer(&ahb_info) } {
+            Ok(ptr) if !ptr.is_null() => ptr.cast::<std::ffi::c_void>(),
+            Ok(_) => {
+                // SAFETY: Clean up image and memory if driver returned a null AHB pointer.
+                unsafe {
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err("vkGetMemoryAndroidHardwareBufferANDROID returned null".into());
+            }
+            Err(e) => {
+                // SAFETY: Clean up image and memory on AHB export failure.
+                unsafe {
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkGetMemoryAndroidHardwareBufferANDROID failed: {e}"));
+            }
+        };
+
+        let mut exp_sem = vk::ExportSemaphoreCreateInfo::default()
+            .handle_types(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        let ready_info = vk::SemaphoreCreateInfo::default().push_next(&mut exp_sem);
+        // SAFETY: `device` is valid and `exp_sem` stays live for the call.
+        let ready_sem = match unsafe { self.device.create_semaphore(&ready_info, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Release AHB reference and clean up image/memory on failure.
+                unsafe {
+                    AHardwareBuffer_release(raw_ahb);
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkCreateSemaphore(SYNC_FD ready) failed: {e}"));
+            }
+        };
+
+        let wait_info = vk::SemaphoreCreateInfo::default();
+        // SAFETY: `device` is valid.
+        let wait_sem = match unsafe { self.device.create_semaphore(&wait_info, None) } {
+            Ok(s) => s,
+            Err(e) => {
+                // SAFETY: Release AHB reference and clean up semaphore/image/memory on failure.
+                unsafe {
+                    self.device.destroy_semaphore(ready_sem, None);
+                    AHardwareBuffer_release(raw_ahb);
+                    self.device.destroy_image(handle, None);
+                    self.device.free_memory(memory, None);
+                }
+                return Err(format!("vkCreateSemaphore(SYNC_FD wait) failed: {e}"));
+            }
+        };
+
+        Ok((handle, memory, raw_ahb, ready_sem, wait_sem))
+    }
+
+    /// Destroys an Android `AhbRing` slot (`AHardwareBuffer_release`, semaphores, image, memory).
+    #[cfg(target_os = "android")]
+    pub(crate) fn destroy_ahb_image(
+        &self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        ahb: *mut std::ffi::c_void,
+        ready_sem: vk::Semaphore,
+        wait_sem: vk::Semaphore,
+    ) {
+        // SAFETY: Device is idle and caller exclusively owns all handles and the AHB ref
+        // acquired from `vkGetMemoryAndroidHardwareBufferANDROID`.
+        unsafe {
+            self.device.destroy_semaphore(ready_sem, None);
+            self.device.destroy_semaphore(wait_sem, None);
+            release_ahb(ahb);
+            self.device.destroy_image(image, None);
+            self.device.free_memory(memory, None);
+        }
+    }
+
+    /// Exports a `SYNC_FD` file descriptor from `sem` after a `vkQueueSubmit` signaling it.
+    ///
+    /// Returns `Ok(None)` when Vulkan reports `-1` (semaphore already signaled).
+    #[cfg(target_os = "android")]
+    pub fn export_sync_fd(&self, sem: vk::Semaphore) -> Result<Option<OwnedFd>, String> {
+        let Some(ext_sem) = &self.ext_sem_fd else {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        };
+        let info = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(sem)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
+        // SAFETY: `sem` was created with `SYNC_FD` export support and has a pending/completed signal.
+        let raw_fd = unsafe { ext_sem.get_semaphore_fd(&info) }
+            .map_err(|e| format!("vkGetSemaphoreFdKHR(SYNC_FD) failed: {e}"))?;
+        if raw_fd < 0 {
+            Ok(None)
+        } else {
+            // SAFETY: Vulkan transfers ownership of the newly exported sync_file FD to us.
+            Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd) }))
+        }
+    }
+
+    /// Imports an OpenGL ES release `SYNC_FD` temporarily into `sem` so the next
+    /// `vkQueueSubmit` waiting on `sem` stalls on the GPU until presentation finishes.
+    #[cfg(target_os = "android")]
+    pub fn import_sync_fd(&self, sem: vk::Semaphore, fd: OwnedFd) -> Result<(), String> {
+        let Some(ext_sem) = &self.ext_sem_fd else {
+            return Err("VK_KHR_external_semaphore_fd not enabled".into());
+        };
+        let raw_fd = fd.as_raw_fd();
+        let info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(sem)
+            .flags(vk::SemaphoreImportFlags::TEMPORARY)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD)
+            .fd(raw_fd);
+        // SAFETY: `sem` is valid; on success Vulkan assumes ownership of `raw_fd`.
+        match unsafe { ext_sem.import_semaphore_fd(&info) } {
+            Ok(()) => {
+                let _ = fd.into_raw_fd();
+                Ok(())
+            }
+            Err(e) => {
+                drop(fd);
+                Err(format!("vkImportSemaphoreFdKHR(SYNC_FD) failed: {e}"))
+            }
+        }
+    }
+
     /// Transitions a raw color `vk::Image` layout with a pipeline barrier.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "android"))]
     #[allow(clippy::too_many_arguments)]
     pub fn transition_raw_image(
         &self,
