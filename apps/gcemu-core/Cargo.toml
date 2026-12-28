@@ -1,6 +1,6 @@
 [package]
 name = "gcemu-core"
-description = "Nintendo GameCube emulator shared library exporting emuforge's C API (forge-c v0.2)."
+description = "Nintendo GameCube emulator shared library exporting emuforge's C API (forge-c v0.6) and libretro."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,7 @@ workspace = true
 
 [dependencies]
 forge-c.workspace = true
-forge-libretro = { path = "../../../gcemu-forge/crates/forge-libretro" }
+forge-libretro.workspace = true
 gcemu = { path = "../gcemu", default-features = false }
 
 [dev-dependencies]

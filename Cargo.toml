@@ -15,13 +15,15 @@ homepage = "https://emuforge.org/emulators/gcemu/"
 publish = false
 
 [workspace.dependencies]
-# Isolated local copy of emuforge/forge so repos/forge stays untouched during bring-up.
-forge-app = { path = "../gcemu-forge/crates/forge-app" }
-forge-c = { path = "../gcemu-forge/crates/forge-c" }
-forge-firmware = { path = "../gcemu-forge/crates/forge-firmware" }
-forge-jit-memory = { path = "../gcemu-forge/crates/forge-jit-memory" }
-forge-lab = { path = "../gcemu-forge" }
-forge-state = { path = "../gcemu-forge/crates/forge-state" }
+# What every emuforge emulator shares, pinned to one commit of emuforge/forge.
+forge-app = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-c = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-disc = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-firmware = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-jit-memory = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-lab = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-libretro = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
+forge-state = { git = "https://github.com/emuforge/forge", rev = "bf958b6fb325130df6c12a3120c3b81bf58c0062" }
 
 ash = "0.38.0"
 

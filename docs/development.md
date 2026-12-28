@@ -25,7 +25,7 @@ Build and run the standalone app (`apps/gcemu`):
 cargo run --release -p gcemu -- path/to/game.rvz
 ```
 
-Build the pure `forge-c` v0.2 live core shared library (`apps/gcemu-core`, outputting
+Build the dual-export `forge-c` v0.6 + `libretro` live core shared library (`apps/gcemu-core`, outputting
 `target/release/libgcemu_core.so`, `libgcemu_core.dylib`, or `gcemu_core.dll`):
 
 ```text

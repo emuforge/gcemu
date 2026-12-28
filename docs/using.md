@@ -176,7 +176,7 @@ stored outside savestates so loading an older savestate never overwrites player 
   backends are being completed.
 - **Windows (`x86_64`):** `gc-jit` and `gc-dsp-jit` support Win64 ABI on `forge-jit-memory` with
   Vulkan 1.1+ rendering and automatic software fallback.
-- **`forge-c` v0.2 live core (`apps/gcemu-core`):** Exports `emuforge_*` symbols via
+- **`forge-c` v0.6 live core (`apps/gcemu-core`):** Exports `emuforge_*` and `retro_*` symbols via
   `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`libgcemu_core.so`, `libgcemu_core.dylib`, or
   `gcemu_core.dll`) with embedded indigo GameCube controller SVG, 20-control octagonal-stick
   layout TOML, icon PNG, and canonical `emuforge_identify`.

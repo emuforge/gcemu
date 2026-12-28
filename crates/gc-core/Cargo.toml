@@ -26,6 +26,6 @@ gc-jit.workspace = true
 gc-types.workspace = true
 
 [dev-dependencies]
-forge-disc = { path = "../../../gcemu-forge/crates/forge-disc" }
+forge-disc.workspace = true
 ruzstd = "0.8"
 sha1 = "0.10"

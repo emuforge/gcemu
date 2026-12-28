@@ -11,8 +11,6 @@ permissions:
   contents: read
 jobs:
   # Standard emuforge checks (tools/check.sh format, clippy, tests, bins, markdown, licenses).
-  # Note: during local bring-up Cargo.toml references the sibling ../gcemu-forge checkout;
-  # switch workspace forge deps to upstream emuforge/forge before pushing to GitHub.
   emulator:
     uses: emuforge/forge/.github/workflows/emulator.yml@main
 
