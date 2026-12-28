@@ -1766,17 +1766,18 @@ mod tests {
             b.write32(0xCC00_6014, 0x0001_0000, now);
             b.write32(0xCC00_6018, 0x20, now);
             b.write32(0xCC00_601C, 0x03, now);
-            b.catch_up(now + 2_000);
+            // Fast DI speed mode enforces a 300 us (145,800-cycle) minimum command latency.
+            b.catch_up(now + 200_000);
 
             // Read 0x20 bytes from disc offset 0x10000 -> MEM1 0x0002_0000
-            let t2 = now + 3_000;
+            let t2 = now + 201_000;
             b.write32(0xCC00_6008, 0xA800_0000, t2);
             b.write32(0xCC00_600C, 0x10000 >> 2, t2);
             b.write32(0xCC00_6010, 0x20, t2);
             b.write32(0xCC00_6014, 0x0002_0000, t2);
             b.write32(0xCC00_6018, 0x20, t2);
             b.write32(0xCC00_601C, 0x03, t2);
-            b.catch_up(t2 + 2_000);
+            b.catch_up(t2 + 200_000);
         });
         let mut dma_out = [0u8; 32];
         rvz_m.read_mem1(0x8002_0000, &mut dma_out);
