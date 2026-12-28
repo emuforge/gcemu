@@ -13,8 +13,9 @@ required.
 - **Pinned reference commit:** `53f2f92cea5b38fb5cc3308a9a1c13ad04842ecf` (2026-12-27)
 - **License:** `GPL-2.0-or-later` (aggregate repository compatible with `GPL-3.0-or-later`, per
   Dolphin's `COPYING`)
-- **Scope used:** GameCube-only subsystems (Gekko CPU + paired singles + MMU/BAT + L1/WGP, Flipper
-  CP/XF/BP/PE/TEV/VI and Vulkan/Software reference renderers, Macronix DSP LLE + HLE GameCube
+- **Scope used:** GameCube-only subsystems (Gekko CPU + paired singles + `Jit64`/`JitArm64`
+  dynamic recompilers + MMU/BAT + L1/WGP, Flipper CP/XF/BP/PE/TEV/VI and `VideoCommon` Vulkan
+  SPIR-V/ubershader + Software reference renderers, Macronix DSP LLE + `DSP/Jit` + HLE GameCube
   ucodes, PI/MI/AI/DI/EXI/SI, Memory Card, GameCube Controller, RVZ/WIA/ISO/GCM/CISO/GCZ DiscIO,
   and BS2 HLE boot/DOL/ELF loading). Wii, Triforce, per-game INI hacks, cheats, UI, and
   non-Vulkan graphics backends are excluded.
@@ -60,8 +61,8 @@ required.
 - **Project:** emuforge `forge` (<https://github.com/emuforge/forge>, isolated local copy at
   `../gcemu-forge` during bring-up)
 - **License:** `MPL-2.0` (compatible with `GPL-3.0-or-later`)
-- **Components:** `forge-app`, `forge-c`, `forge-state`, `forge-lab`, `forge-jit-memory`,
-  `forge-firmware`, `forge-menu`, and `forge-docs`.
+- **Components:** `forge-app`, `forge-c`, `forge-disc`, `forge-libretro`, `forge-state`,
+  `forge-lab`, `forge-jit-memory`, `forge-firmware`, `forge-menu`, and `forge-docs`.
 
 ## Third-Party Rust Crates
 

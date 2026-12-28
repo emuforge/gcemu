@@ -1,4 +1,6 @@
-# gcemu
+<p align="center">
+  <img src="assets/logo/gcemu-text.svg" alt="gcemu" width="420">
+</p>
 
 A Nintendo GameCube emulator in Rust, part of [emuforge](https://emuforge.org).
 
@@ -7,7 +9,8 @@ A Nintendo GameCube emulator in Rust, part of [emuforge](https://emuforge.org).
 
 `docs/status.md` says what works today and what is still in progress.
 
-- **Documentation:** [docs/README.md](docs/README.md)
+- **Documentation:** <https://emuforge.org/emulators/gcemu/docs/>
+- **What games do on it:** <https://emuforge.org/emulators/gcemu/compatibility/>
 - **Roadmap:** [ROADMAP.md](ROADMAP.md)
 - **To help,** with an agent or without, start from the
   [harness](https://github.com/emuforge/harness).
