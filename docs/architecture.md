@@ -26,7 +26,7 @@ Layer 4:  apps/gcemu   apps/gcemu-core   apps/gcemu-dev   apps/gcemu-lab
 - **`#![forbid(unsafe_code)]` everywhere except named crates:** Only `gc-jit` (executable code
   emission and fastmem signal/VEH handling on `forge-jit-memory`), `gc-dsp-jit` (native Macronix
   DSP code emission on `forge-jit-memory`), `gc-gx-vk` (Vulkan 1.1+ FFI via `ash`), the Android
-  `activity` / ADPF entry points in `apps/gcemu`, and the `forge_c::export!` / `libretro` FFI
+  `activity` entry point in `apps/gcemu`, and the `forge_c::export!` / `libretro` FFI
   macros in `apps/gcemu-core` use `unsafe`. Every `unsafe` block carries an explicit `// SAFETY:`
   comment.
 - **Isolated local forge (`../gcemu-forge`):** During bring-up, `Cargo.toml` references the
@@ -147,8 +147,8 @@ Built on `forge-jit-memory` (`CodeMemory` W^X / `MAP_JIT` and 4 GiB `FastmemAren
 
 `apps/gcemu` implements `forge_app::standalone::Console` as a `Pace::Own` live core:
 - A background emulation worker thread paces frames against `SoundFeed` audio consumption (with a
-  bounded wall-clock fallback when headless), uses dynamic `libandroid.so` ADPF
-  (`APerformanceHint`) + prime/big-core CPU affinity on Android to prevent mobile EAS throttling,
+  bounded wall-clock fallback when headless), reports each frame's work to Android's
+  performance hints (`forge_app::android_perf`), which choose the cores and their speed,
   pushes frames through zero-copy GPU sharing (`Screen::share` / DMA-BUF / `IOSurface` /
   `AHardwareBuffer`) or triple-buffered RGBA, and publishes debounced off-UI-thread snapshots for
   Slot A and Slot B 16 MiB memory cards (`cards/slot_a.sav`, `cards/slot_b.sav`).

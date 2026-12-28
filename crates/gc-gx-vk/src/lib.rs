@@ -450,13 +450,6 @@ impl VulkanGxBackend {
         self.info.supports_android_ahb
     }
 
-    /// Returns the Android kernel thread ID (`gettid()`) of the `"gc-gx-vk"` render thread,
-    /// or `None` on non-Android platforms.
-    #[must_use]
-    pub const fn worker_tid(&self) -> Option<i32> {
-        self.info.worker_tid
-    }
-
     /// Immutable reference to the underlying Flipper [`GxState`].
     #[must_use]
     pub const fn gx_state(&self) -> &GxState {

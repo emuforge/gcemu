@@ -8,9 +8,6 @@
 #![cfg_attr(not(target_os = "android"), forbid(unsafe_code))]
 #![deny(unsafe_code)]
 
-#[cfg(target_os = "android")]
-mod android_perf;
-
 #[cfg(unix)]
 use std::collections::VecDeque;
 #[cfg(unix)]
@@ -1216,22 +1213,9 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     let mut card_quiet_frames = [0u32; 2];
     let mut card_dirty_age = [0u32; 2];
     let mut card_staging: [Option<Vec<u8>>; 2] = [None, None];
+    // Made with the first frame after a pause: the settings can replace the renderer meanwhile.
     #[cfg(target_os = "android")]
-    let android_perf = {
-        let (ahb_on, scale) = {
-            let live = shared.live.lock().unwrap_or_else(PoisonError::into_inner);
-            (shared.ahb_enabled.load(Ordering::Acquire), live.render_config.render_scale)
-        };
-        let vk_tid = {
-            let machine = shared.machine.lock().unwrap_or_else(PoisonError::into_inner);
-            machine.gx.as_vulkan().and_then(|vk| vk.worker_tid())
-        };
-        android_perf::AndroidPerfSession::enter_prime(
-            frame_duration.as_nanos() as i64,
-            vk_tid,
-            &format!("ahb_zero_copy={ahb_on} scale={scale}x"),
-        )
-    };
+    let mut hints: Option<Option<forge_app::android_perf::PerfHints>> = None;
 
     loop {
         {
@@ -1247,6 +1231,10 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
                 return;
             }
             if waited {
+                #[cfg(target_os = "android")]
+                {
+                    hints = None;
+                }
                 next_deadline = Instant::now();
                 let at = started.elapsed().as_micros() as u64;
                 shared.audio_drained_at.store(at, Ordering::Release);
@@ -1598,7 +1586,17 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             shared.waker.wake();
         }
         #[cfg(target_os = "android")]
-        android_perf.report_frame_work(frame_work_start.elapsed());
+        {
+            use forge_app::android_perf::{PerfHints, current_thread, threads_named};
+            let hints = hints.get_or_insert_with(|| {
+                let mut threads = threads_named(&["gc-gx-vk"]);
+                threads.push(current_thread());
+                PerfHints::new(frame_duration, &threads)
+            });
+            if let Some(hints) = hints {
+                hints.frame(frame_work_start.elapsed(), frame_duration);
+            }
+        }
 
         // Audio-clock pacing against `SoundFeed`, falling back cleanly to wall-clock
         // (`frame_duration / 4` debt cap) when headless or audio is silent/stalled.
@@ -1934,6 +1932,8 @@ impl Console for GcConsole {
                         Ok(()) => {
                             self.last_size = pic.size;
                         }
+                        // The picture was given back, and the next one is tried.
+                        Err(_) if screen.awaits_window() => {}
                         Err(e) => {
                             log::warn!(
                                 "Android HardwarePicture present failed ({e}), falling back to copy"

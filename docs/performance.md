@@ -143,6 +143,10 @@ with native `gc-dsp-jit`, `--disc-speed fast`) and live standalone `apps/gcemu`:
 | **macOS `arm64`** (Apple M2, MoltenVK + `IOSurface` zero-copy) | Headless `gcemu-dev`, `AArch64` Gekko JIT + `AArch64` DSP JIT, 1x / 2x / 4x | **1x: `249.6 fps`**, **2x: `210.3 fps`**, **4x: `93.4 fps`** | Specialized Dolphin SSA SPIR-V + `EarlyFragmentTests` + 16 KiB host-page Fastmem SMC |
 | **Android `arm64-v8a`** (Pixel 8 Pro, Tensor G3 + Mali-G715) | Unpinned `gcemu-dev` / APK, 1x Vulkan, DSP LLE (`AArch64` `DspJit`), `adpf=true`, `ahb_zero_copy=true` | **`80.04 fps`** (`p50 = 10.30 ms/f`) | Up from `8.62 fps` before ADPF + prime/big-core affinity (`9.3x` unpinned real-device gain); `AArch64` DSP JIT microbench hits **`1,259 MOPS` (`7.11x`)** |
 
+The Android row was measured with threads bound to the big cores and with raised priorities, which
+gcemu no longer does: `apps/gcemu` gives the system performance hints instead, and `gcemu-dev`, which
+has no app around it, gives none. That was not measured again.
+
 ## Equivalence verification
 
 - **`gc-jit`:** 26/26 unit tests (verified on both Linux `x86_64` and real `AArch64` on Apple M2

@@ -196,17 +196,10 @@ alpha `1.0` for Flipper's alpha-less `RGB8_Z24` and `RGB565_Z16` EFB formats). W
      `vkGetPhysicalDeviceExternalBufferProperties`, `vkGetPhysicalDeviceExternalSemaphoreProperties`,
      and `vkGetPhysicalDeviceImageFormatProperties2` before enabling `OPAQUE_FD`, `DMA_BUF_EXT`, or
      `ANDROID_HARDWARE_BUFFER_ANDROID` + `SYNC_FD`, preventing `VK_ERROR_INVALID_EXTERNAL_HANDLE`.
-- **Android Big/Mid-Cluster Worker Pinning & ADPF TID (`worker.rs`, `lib.rs`):**
-  - On `target_os = "android"`, the `"gc-gx-vk"` thread scans
-    `/sys/devices/system/cpu/cpu*/cpu_capacity` (fallback `cpufreq/cpuinfo_max_freq`; SELinux-safe
-    fallback `4..ncpus-1` on `>= 8`-core ARM64 SoCs), pins itself via `sched_setaffinity` to the
-    big/mid performance cluster (second-highest tier when prime has 1 core, avoiding contention
-    with `gcemu-worker` on the prime core while staying off little efficiency cores), and raises
-    its priority via `setpriority(PRIO_PROCESS, 0, -4)`.
-  - Exposes `VulkanGxBackend::worker_tid() -> Option<i32>` (`gettid()`) so frontends (`apps/gcemu`)
-    register both `gcemu-worker` and `"gc-gx-vk"` in a single Android ADPF
-    `APerformanceHintSession`, and emits one startup diagnostic line to Android `logcat`
-    (`[gc-gx-vk] android worker tid=... pinned_cpus=... gpu=... ahb_zero_copy=...`).
+- **Android scheduling:** no thread is bound to a core and none has a raised priority. `apps/gcemu`
+  finds the `"gc-gx-vk"` thread by its name and reports it with `gcemu-worker` to the system's
+  performance hints (`forge_app::android_perf::PerfHints`). The thread writes one line to `logcat`
+  when it starts (`[gc-gx-vk] android worker gpu=... ahb_zero_copy=...`).
 
 ## Known Limitations
 

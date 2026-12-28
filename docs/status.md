@@ -27,7 +27,7 @@ Every hardware subsystem has its own crate, shared interfaces in `gc-types`, ver
 
 - `apps/gcemu`: Standalone Nintendo GameCube emulator (`forge-app::standalone`, `Pace::Own` live
   core on a dedicated `"gcemu-worker"` thread with `SoundFeed` audio-clock pacing and wall-clock
-  fallback, Android dynamic `libandroid.so` ADPF `APerformanceHint` + prime/big-core CPU affinity,
+  fallback, Android performance hints from `forge_app::android_perf`,
   32 kHz to 48 kHz stereo resampling, zero-copy GPU sharing on Linux `Screen::share`/DMA-BUF,
   macOS `IOSurface`, and Android `AHardwareBuffer` plus triple-buffered RGBA fallback, debounced
   off-UI-thread 16 MiB Slot A/B memory card persistence, 4-port GameCube input with independent
@@ -52,7 +52,6 @@ and what remains before 1.0:
 
 | | Missing |
 |---|---|
-| 1 | Currently depends on the isolated local `../gcemu-forge` checkout; upstreaming the GameCube trigger/touch/IOSurface/ADPF additions into `emuforge/forge` and switching `Cargo.toml` to a pinned git rev remains pending |
 | 2 | `.github/workflows/ci.yml` and `report.yml`, Windows `+crt-static` packaging, macOS ARM64 `.app` packaging, and Android APK packaging exist locally and have been built on real hosts; publishing official remote CI releases remains pending |
 | 8 | Verified `gc-jit`, `gc-dsp`, `gc-dsp-jit`, `gc-gx`, and `gc-gx-vk` optimization passes are recorded across Linux `x86_64`, Apple M2, and Pixel 8 Pro in [Performance](performance.md); an automatic speed standard and moving `overscan`/`deinterlace`/`texture_filter` into plug-in extra crates remain pending |
 | 9 | Clean-room bare-metal `.dol` accuracy suite (`tools/hwtests/`, 6/6 passing across Software, Vulkan 1x/2x, and JIT `--check-jit`) is wired into `gcemu-dev hwtest`; running the external `dolphin-emu/hwtests` suite, full app-as-player tests, and publishing library sweeps to the compatibility database remain pending |
