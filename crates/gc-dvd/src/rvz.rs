@@ -449,20 +449,23 @@ impl DiscDrive for RvzReader {
 
         let base_chunk_size = u64::from(self.info.chunk_size);
         while !dst.is_empty() {
-            let raw = self
-                .raw_entries
-                .iter()
-                .copied()
-                .find(|e| {
-                    e.data_size != 0
-                        && offset >= e.data_offset
-                        && offset < e.data_offset + e.data_size
-                })
-                .ok_or_else(|| {
-                    DiscError::Corrupt(format!(
-                        "no RVZ/WIA raw data entry covers offset {offset:#x}"
-                    ))
-                })?;
+            let idx = self.raw_entries.partition_point(|e| e.data_offset <= offset);
+            let covered = idx
+                .checked_sub(1)
+                .map(|i| self.raw_entries[i])
+                .filter(|e| e.data_size != 0 && offset < e.data_offset + e.data_size);
+
+            let Some(raw) = covered else {
+                // Sparse/unmapped gap inside iso_size: zero-fill up to next entry or iso_size.
+                let next_start =
+                    self.raw_entries.get(idx).map_or(self.info.iso_size, |e| e.data_offset);
+                let gap = next_start.saturating_sub(offset).min(dst.len() as u64) as usize;
+                let take = gap.max(1).min(dst.len());
+                dst[..take].fill(0);
+                offset += take as u64;
+                dst = &mut dst[take..];
+                continue;
+            };
 
             // Per WiaAndRvz.md, round raw_data_offset down to 0x8000 boundary
             // and grow raw_data_size by the same skipped amount.
@@ -478,10 +481,15 @@ impl DiscDrive for RvzReader {
             let group_offset_in_data = group_rel_idx * base_chunk_size;
             let chunk_len = base_chunk_size.min(aligned_size - group_offset_in_data) as usize;
             let offset_in_group = (rel - group_offset_in_data) as usize;
-            let take = (chunk_len - offset_in_group).min(dst.len());
+            let raw_remaining = (raw.data_offset + raw.data_size - offset) as usize;
+            let take = (chunk_len - offset_in_group).min(raw_remaining).min(dst.len());
 
             let total_group_idx = raw.group_index as usize + group_rel_idx as usize;
-            let chunk = self.load_group_chunk(total_group_idx, group_offset_in_data, chunk_len)?;
+            let chunk = self.load_group_chunk(
+                total_group_idx,
+                aligned_offset + group_offset_in_data,
+                chunk_len,
+            )?;
             dst[..take].copy_from_slice(&chunk[offset_in_group..offset_in_group + take]);
 
             offset += take as u64;

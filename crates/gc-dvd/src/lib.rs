@@ -1084,16 +1084,93 @@ mod tests {
         assert_eq!(fst.read_file(&mut reader, "data/hello.txt").unwrap(), b"GC-FST-TEST!");
     }
 
-    /// Read-only integration smoke test against the user's Mario Kart: Double Dash!! RVZ.
-    /// Gracefully skips when the host path is not accessible (e.g. sandboxed CI).
+    #[test]
+    fn rvz_sparse_raw_entry_gaps_read_as_zeros() {
+        let iso = build_synthetic_iso();
+        let chunk_size: u32 = 0x8000;
+        // Two raw entries covering [0x80..0x8000] (group 0) and [0x10000..0x18000] (group 1),
+        // leaving an unmapped 32 KiB hole at [0x8000..0x10000].
+        let mut raw_table = Vec::new();
+        raw_table.extend_from_slice(&0x80u64.to_be_bytes());
+        raw_table.extend_from_slice(&(0x8000u64 - 0x80).to_be_bytes());
+        raw_table.extend_from_slice(&0u32.to_be_bytes());
+        raw_table.extend_from_slice(&1u32.to_be_bytes());
+        raw_table.extend_from_slice(&0x10000u64.to_be_bytes());
+        raw_table.extend_from_slice(&0x8000u64.to_be_bytes());
+        raw_table.extend_from_slice(&1u32.to_be_bytes());
+        raw_table.extend_from_slice(&1u32.to_be_bytes());
+
+        let mut out = vec![0u8; 0x48 + 0xDC];
+        let raw_off = out.len() as u64;
+        out.extend_from_slice(&raw_table);
+
+        let mut group_table = Vec::new();
+        for slice in [&iso[0x0000..0x8000], &iso[0x10000..0x18000]] {
+            let off_div4 = (out.len() as u32) >> 2;
+            group_table.extend_from_slice(&off_div4.to_be_bytes());
+            group_table.extend_from_slice(&(slice.len() as u32).to_be_bytes());
+            group_table.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(slice);
+        }
+        let group_off = out.len() as u64;
+        out.extend_from_slice(&group_table);
+        let total = out.len() as u64;
+
+        let mut h2 = [0u8; 0xDC];
+        h2[0x00..0x04].copy_from_slice(&1u32.to_be_bytes());
+        h2[0x04..0x08].copy_from_slice(&0u32.to_be_bytes()); // None
+        h2[0x0C..0x10].copy_from_slice(&chunk_size.to_be_bytes());
+        h2[0x10..0x90].copy_from_slice(&iso[0..0x80]);
+        h2[0x94..0x98].copy_from_slice(&48u32.to_be_bytes());
+        h2[0x98..0xA0].copy_from_slice(&0x124u64.to_be_bytes());
+        h2[0xA0..0xB4].copy_from_slice(&sha1_vec(&[]));
+        h2[0xB4..0xB8].copy_from_slice(&2u32.to_be_bytes());
+        h2[0xB8..0xC0].copy_from_slice(&raw_off.to_be_bytes());
+        h2[0xC0..0xC4].copy_from_slice(&(raw_table.len() as u32).to_be_bytes());
+        h2[0xC4..0xC8].copy_from_slice(&2u32.to_be_bytes());
+        h2[0xC8..0xD0].copy_from_slice(&group_off.to_be_bytes());
+        h2[0xD0..0xD4].copy_from_slice(&(group_table.len() as u32).to_be_bytes());
+
+        let mut h1 = [0u8; 0x48];
+        h1[0x00..0x04].copy_from_slice(&RVZ_MAGIC);
+        h1[0x04..0x08].copy_from_slice(&0x0100_0000u32.to_be_bytes());
+        h1[0x08..0x0C].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+        h1[0x0C..0x10].copy_from_slice(&0xDCu32.to_be_bytes());
+        h1[0x10..0x24].copy_from_slice(&sha1_vec(&h2));
+        h1[0x24..0x2C].copy_from_slice(&0x18000u64.to_be_bytes());
+        h1[0x2C..0x34].copy_from_slice(&total.to_be_bytes());
+        let h1_hash = sha1_vec(&h1[0..0x34]);
+        h1[0x34..0x48].copy_from_slice(&h1_hash);
+        out[0..0x48].copy_from_slice(&h1);
+        out[0x48..0x48 + 0xDC].copy_from_slice(&h2);
+
+        let mut reader = RvzReader::from_bytes(out).expect("open sparse RVZ");
+        let mut got = vec![0xFFu8; 0x18000];
+        reader.read_bytes(0, &mut got).expect("read across sparse gap");
+        assert_eq!(&got[..0x8000], &iso[..0x8000]);
+        assert!(got[0x8000..0x10000].iter().all(|&b| b == 0), "gap must zero-fill");
+        assert_eq!(&got[0x10000..0x18000], &iso[0x10000..0x18000]);
+    }
+
+    /// Opt-in read-only integration smoke test against a local Mario Kart: Double Dash!! RVZ.
+    /// Set `EMUFORGE_GC_DOUBLE_DASH_RVZ` (exact file) or `EMUFORGE_GC_RVZ_DIR` (folder containing
+    /// `Mario Kart - Double Dash!! (USA).rvz` or `Double-Dash.rvz`); skips when unset.
     #[test]
     fn double_dash_rvz_readonly_smoke_test() {
-        let path = Path::new(
-            "/media/thelamer/37c93c43-9c2f-469b-b059-5c86ef46fa93/Roms/gamecube/Double-Dash.rvz",
-        );
-        if !path.exists() {
+        let candidate = std::env::var_os("EMUFORGE_GC_DOUBLE_DASH_RVZ")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+            .or_else(|| {
+                let dir = std::path::PathBuf::from(std::env::var_os("EMUFORGE_GC_RVZ_DIR")?);
+                ["Mario Kart - Double Dash!! (USA).rvz", "Double-Dash.rvz"]
+                    .into_iter()
+                    .map(|name| dir.join(name))
+                    .find(|p| p.exists())
+            });
+        let Some(path) = candidate else {
             return;
-        }
+        };
+        let path = path.as_path();
 
         let ident = identify_path(path).expect("identify Double-Dash.rvz");
         assert_eq!(ident.id, "GM4E01");
@@ -1145,6 +1222,42 @@ mod tests {
         let dol = DolImage::parse(&dol_bytes).expect("parse main DOL");
         assert!(!dol.sections.is_empty());
         assert!(dol.entry_point >= 0x8000_3100);
+    }
+
+    /// Opt-in read-only smoke test across all `.rvz` files in `EMUFORGE_GC_RVZ_DIR`.
+    /// Verifies streaming open, `boot.bin`/`bi2.bin` identification, and FST root lookup
+    /// without buffering full multi-GB discs; skips when unset.
+    #[test]
+    fn all_gamecube_rvz_dir_readonly_smoke_test() {
+        let Some(dir) = std::env::var_os("EMUFORGE_GC_RVZ_DIR") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        if !dir.is_dir() {
+            return;
+        }
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(dir).expect("read EMUFORGE_GC_RVZ_DIR").flatten() {
+            let path = entry.path();
+            if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("rvz")) {
+                continue;
+            }
+            let mut img =
+                DiscImage::open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let ident = img.identify(None).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(ident.format, DiscFormat::Rvz, "{}", path.display());
+            assert_eq!(ident.id.len(), 6, "{}", path.display());
+            let drive = img.as_drive_mut().expect("RVZ drive");
+            assert_eq!(drive.disc_size(), GC_DISC_SIZE, "{}", path.display());
+            let boot =
+                BootHeader::read_from(drive).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(boot.gc_magic, GC_DISC_MAGIC, "{}", path.display());
+            let fst =
+                Fst::read_from(drive, &boot).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(!fst.is_empty(), "{}", path.display());
+            checked += 1;
+        }
+        assert!(checked > 0, "expected at least one .rvz in {}", dir.display());
     }
 
     struct CountingReadAt {
