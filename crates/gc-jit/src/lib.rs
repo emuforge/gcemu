@@ -410,12 +410,15 @@ unsafe extern "C" fn jit_mmu_read<B: Bus>(
         (v, mem1.len())
     };
     if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+        && !ctx.mem1_ptr.is_null()
         && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1_len
     {
         let va_page = ea & 0xFFFF_F000;
         let phys_page = phys & 0xFFFF_F000;
+        let host_page = ctx.mem1_ptr.wrapping_add(phys_page as usize);
         let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
-        ctx.dtlb_r[idx] = [va_page, phys_page];
+        ctx.dtlb_r_tag[idx] = va_page;
+        ctx.dtlb_r_host[idx] = host_page;
         let page = (phys_page >> 12) as usize;
         // SAFETY: `ctx.code_pages_ptr` points to `SmcBitmap::code_pages` (`MEM1_PAGES` bytes).
         let has_code = page < MEM1_PAGES && unsafe { *ctx.code_pages_ptr.add(page) } != 0;
@@ -425,7 +428,8 @@ unsafe extern "C" fn jit_mmu_read<B: Bus>(
                 Translation::Mapped { phys: wp, .. } if (wp & 0xFFFF_F000) == phys_page
             )
         {
-            ctx.dtlb_w[idx] = [va_page, phys_page];
+            ctx.dtlb_w_tag[idx] = va_page;
+            ctx.dtlb_w_host[idx] = host_page;
         }
     }
     u64::from(val)
@@ -479,13 +483,17 @@ unsafe extern "C" fn jit_mmu_write<B: Bus>(
         return u64::MAX;
     }
     if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+        && !ctx.mem1_ptr.is_null()
         && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1.len()
     {
         let va_page = ea & 0xFFFF_F000;
         let phys_page = phys & 0xFFFF_F000;
+        let host_page = ctx.mem1_ptr.wrapping_add(phys_page as usize);
         let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
-        ctx.dtlb_r[idx] = [va_page, phys_page];
-        ctx.dtlb_w[idx] = [va_page, phys_page];
+        ctx.dtlb_r_tag[idx] = va_page;
+        ctx.dtlb_r_host[idx] = host_page;
+        ctx.dtlb_w_tag[idx] = va_page;
+        ctx.dtlb_w_host[idx] = host_page;
     }
     let val = ctx.mmio_val;
     match sz {
@@ -625,6 +633,8 @@ pub struct GekkoJit {
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     last_mmu_mode: u32,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    last_mem1_ptr: *mut u8,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_cycle: u64,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_val: u64,
@@ -708,6 +718,7 @@ impl GekkoJit {
                 pending_unprotect: Vec::new(),
                 need_unprotect_all: false,
                 last_mmu_mode: u32::MAX,
+                last_mem1_ptr: core::ptr::null_mut(),
                 tb_anchor_cycle: u64::MAX,
                 tb_anchor_val: 0,
                 tb_anchor_valid: false,
@@ -1541,6 +1552,10 @@ impl GekkoJit {
         self.sync_tb_anchor(cpu);
         let mem1 = bus.mem1_mut();
         let mem1_ptr = mem1.as_mut_ptr();
+        if mem1_ptr != self.last_mem1_ptr {
+            self.last_mem1_ptr = mem1_ptr;
+            self.clear_dtlb();
+        }
         self.ctx.mem1_ptr = mem1_ptr;
         let mem1_len_clamped = mem1.len().min(MEM1_SIZE) as u32;
         self.ctx.mem1_len = mem1_len_clamped;
@@ -1809,16 +1824,16 @@ impl GekkoJit {
 
     #[inline]
     fn clear_dtlb(&mut self) {
-        self.ctx.dtlb_r.fill([context::DTLB_INVALID, 0]);
-        self.ctx.dtlb_w.fill([context::DTLB_INVALID, 0]);
+        self.ctx.dtlb_r_tag.fill(context::DTLB_INVALID);
+        self.ctx.dtlb_w_tag.fill(context::DTLB_INVALID);
     }
 
     #[inline]
     fn invalidate_dtlb_tlb_set(&mut self, set: usize) {
         let mut idx = set & 0x3F;
         while idx < context::DTLB_LEN {
-            self.ctx.dtlb_r[idx][0] = context::DTLB_INVALID;
-            self.ctx.dtlb_w[idx][0] = context::DTLB_INVALID;
+            self.ctx.dtlb_r_tag[idx] = context::DTLB_INVALID;
+            self.ctx.dtlb_w_tag[idx] = context::DTLB_INVALID;
             idx += 64;
         }
     }
@@ -1827,24 +1842,31 @@ impl GekkoJit {
     fn warm_dtlb_from_cpu<B: Bus>(&mut self, cpu: &mut Gekko, bus: &mut B) {
         if let Some((va_page, phys_page, is_write)) = cpu.take_last_paged_dtlb()
             && (cpu.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+            && !self.ctx.mem1_ptr.is_null()
+            && ((phys_page as usize) + 4096) <= self.ctx.mem1_len as usize
         {
             let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
             let page = (phys_page >> 12) as usize;
             let has_code = page >= MEM1_PAGES || self.smc.code_pages[page] != 0;
+            let host_page = self.ctx.mem1_ptr.wrapping_add(phys_page as usize);
             if is_write {
                 if !has_code {
-                    self.ctx.dtlb_r[idx] = [va_page, phys_page];
-                    self.ctx.dtlb_w[idx] = [va_page, phys_page];
+                    self.ctx.dtlb_r_tag[idx] = va_page;
+                    self.ctx.dtlb_r_host[idx] = host_page;
+                    self.ctx.dtlb_w_tag[idx] = va_page;
+                    self.ctx.dtlb_w_host[idx] = host_page;
                 }
             } else {
-                self.ctx.dtlb_r[idx] = [va_page, phys_page];
+                self.ctx.dtlb_r_tag[idx] = va_page;
+                self.ctx.dtlb_r_host[idx] = host_page;
                 if !has_code
                     && matches!(
                         cpu.translate(bus, va_page, AccessKind::Write),
                         Translation::Mapped { phys: wp, .. } if (wp & 0xFFFF_F000) == phys_page
                     )
                 {
-                    self.ctx.dtlb_w[idx] = [va_page, phys_page];
+                    self.ctx.dtlb_w_tag[idx] = va_page;
+                    self.ctx.dtlb_w_host[idx] = host_page;
                 }
             }
         }
@@ -2037,7 +2059,7 @@ impl GekkoJit {
         self.smc.mark_block(start_phys, compiled.insn_count, key);
         if newly_marked_code_page {
             // Ensure no cached `dtlb_w` entry bypasses SMC checks on this newly-compiled page.
-            self.ctx.dtlb_w.fill([context::DTLB_INVALID, 0]);
+            self.ctx.dtlb_w_tag.fill(context::DTLB_INVALID);
         }
         if !cpu.is_ibat_mapped(start_pc) {
             let tlb_set = ((start_pc >> 12) & 0x3F) as usize;

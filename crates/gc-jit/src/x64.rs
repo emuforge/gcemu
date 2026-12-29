@@ -607,9 +607,23 @@ impl Asm {
         self.modrm_sib(dst.lo(), base, idx, 0, disp);
     }
 
+    /// `mov r32, dword ptr [base + idx * 4 + disp]`
+    pub fn mov32_rm_sib_scale4_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 2, disp);
+    }
+
     /// `mov r32, dword ptr [base + idx * 8 + disp]`
     pub fn mov32_rm_sib_scale8_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
         self.rex(0, dst.hi(), idx.hi(), base.hi());
+        self.push(0x8B);
+        self.modrm_sib(dst.lo(), base, idx, 3, disp);
+    }
+
+    /// `mov r64, qword ptr [base + idx * 8 + disp]`
+    pub fn mov64_rm_sib_scale8_disp(&mut self, dst: Reg, base: Reg, idx: Reg, disp: i32) {
+        self.rex(1, dst.hi(), idx.hi(), base.hi());
         self.push(0x8B);
         self.modrm_sib(dst.lo(), base, idx, 3, disp);
     }

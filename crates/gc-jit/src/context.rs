@@ -445,10 +445,14 @@ pub struct JitContext {
     pub fp_consts: FpConsts,
     /// Inline 4 KiB (+32B headroom) Write Gather Pipe staging buffer (drained into `Bus`).
     pub wgp_buf: [u8; WGP_STAGING_BUF_LEN],
-    /// Direct-mapped 256-entry read DTLB (`[vpage_tag, phys_page]`) for paged MEM1 loads (`0x7xxx_xxxx`).
-    pub dtlb_r: [[u32; 2]; DTLB_LEN],
-    /// Direct-mapped 256-entry write DTLB (`[vpage_tag, phys_page]`, clean non-code MEM1 pages only).
-    pub dtlb_w: [[u32; 2]; DTLB_LEN],
+    /// Direct-mapped 2048-entry read DTLB virtual page tags (`va_page` or [`DTLB_INVALID`]).
+    pub dtlb_r_tag: [u32; DTLB_LEN],
+    /// Direct-mapped 2048-entry write DTLB virtual page tags (clean non-code MEM1 pages only).
+    pub dtlb_w_tag: [u32; DTLB_LEN],
+    /// Pre-baked host MEM1 page pointers (`mem1_ptr + phys_page`) for read DTLB hits.
+    pub dtlb_r_host: [*mut u8; DTLB_LEN],
+    /// Pre-baked host MEM1 page pointers (`mem1_ptr + phys_page`) for write DTLB hits.
+    pub dtlb_w_host: [*mut u8; DTLB_LEN],
 }
 
 const _: () = {
@@ -517,8 +521,10 @@ impl Default for JitContext {
             l1_dma_fn: core::ptr::null(),
             fp_consts: FP_CONSTS,
             wgp_buf: [0; WGP_STAGING_BUF_LEN],
-            dtlb_r: [[DTLB_INVALID, 0]; DTLB_LEN],
-            dtlb_w: [[DTLB_INVALID, 0]; DTLB_LEN],
+            dtlb_r_tag: [DTLB_INVALID; DTLB_LEN],
+            dtlb_w_tag: [DTLB_INVALID; DTLB_LEN],
+            dtlb_r_host: [core::ptr::null_mut(); DTLB_LEN],
+            dtlb_w_host: [core::ptr::null_mut(); DTLB_LEN],
         }
     }
 }

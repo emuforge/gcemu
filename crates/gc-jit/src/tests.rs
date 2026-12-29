@@ -2709,6 +2709,8 @@ fn differential_mtfsfi_fctiw_all_rn_and_mtfsf_match_interpreter() {
     cpu.spr[spr::IBAT0L] = 0x0000_0002;
     cpu.spr[spr::DBAT0U] = 0x8000_01FE;
     cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
     cpu.rebuild_bats();
 
     cpu.fpr[1].ps0 = 3.25_f64.to_bits();
@@ -2853,4 +2855,53 @@ fn differential_paged_stmw_lmw_l1_dma_and_frsqrte_specials_match_interpreter() {
     assert!(cpu.fpr[10].ps0_f64().is_infinite() && cpu.fpr[10].ps0_f64().is_sign_positive());
     assert!(cpu.fpr[11].ps0_f64().is_infinite() && cpu.fpr[11].ps0_f64().is_sign_negative());
     assert_eq!(cpu.fpr[12].ps0, 0);
+}
+
+#[test]
+fn differential_cross_page_and_mixed_page_bat_stmw_match_interpreter() {
+    let mut bus = JitTestBus::new(0x0040_0000);
+    let mut cpu = Gekko::new();
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.rebuild_bats();
+
+    // r3 = 0x8010_1000 (cross-page boundary at -8(r3) = 0x8010_0FF8..0x8010_1008)
+    // r4 = 0x8000_1800 (same 4 KiB page as compiled code at 0x8000_1000, clean word_bitmap!)
+    cpu.gpr[3] = 0x8010_1000;
+    cpu.gpr[4] = 0x8000_1800;
+    cpu.gpr[28] = 0xCAFE_0028;
+    cpu.gpr[29] = 0xCAFE_0029;
+    cpu.gpr[30] = 0xCAFE_0030;
+    cpu.gpr[31] = 0xCAFE_0031;
+
+    let prog = [
+        d_form(47, 28, 3, (-8i16) as u16), // stmw r28, -8(r3) across 4 KiB boundary
+        d_form(47, 28, 4, 0),              // stmw r28, 0(r4) on mixed code+data 4 KiB page
+        d_form(14, 28, 0, 0),
+        d_form(14, 29, 0, 0),
+        d_form(14, 30, 0, 0),
+        d_form(14, 31, 0, 0),
+        d_form(46, 28, 3, (-8i16) as u16), // lmw r28, -8(r3)
+        i_form(0, false, false),
+    ];
+    bus.write_code(0x1000, &prog);
+    cpu.pc = 0x8000_1000;
+
+    let mut jit = GekkoJit::new();
+    jit.run_checked(&mut cpu, &mut bus, 80)
+        .expect("cross-page and mixed-page BAT stmw must match interpreter");
+    assert_eq!(cpu.gpr[28], 0xCAFE_0028);
+    assert_eq!(cpu.gpr[29], 0xCAFE_0029);
+    assert_eq!(cpu.gpr[30], 0xCAFE_0030);
+    assert_eq!(cpu.gpr[31], 0xCAFE_0031);
+    assert_eq!(bus.read32(0x0010_0FF8, 0).0, 0xCAFE_0028);
+    assert_eq!(bus.read32(0x0010_1004, 0).0, 0xCAFE_0031);
+    assert_eq!(bus.read32(0x0000_1800, 0).0, 0xCAFE_0028);
+    assert_eq!(bus.read32(0x0000_180C, 0).0, 0xCAFE_0031);
+    assert_eq!(jit.stats().interp_steps, 0, "cross-page and mixed-page BAT stmw must stay native");
 }
