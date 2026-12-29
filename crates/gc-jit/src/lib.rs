@@ -900,6 +900,9 @@ impl GekkoJit {
             self.pending_unprotect.clear();
             self.need_unprotect_all = true;
             self.fastmem_l1_prot_rw = None;
+            self.last_mmu_mode = u32::MAX;
+            self.tb_anchor_valid = false;
+            self.tb_anchor_cycle = u64::MAX;
             if let Some(tramp) = self.trampolines {
                 self.dispatch.fill(DispatchEntry::empty(tramp.uncompiled));
             }

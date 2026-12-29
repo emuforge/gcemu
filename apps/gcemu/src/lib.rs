@@ -1643,12 +1643,13 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
     }
 }
 
-fn clear_pending_shared_frames(shared: &Shared, frame: &mut SharedFrame) {
+fn clear_pending_shared_frames(shared: &Shared, frame: &mut SharedFrame) -> Vec<u32> {
+    #[cfg(unix)]
+    let discarded_shared: Vec<u32> = frame.pending_shared.drain(..).map(|pic| pic.id).collect();
+    #[cfg(not(unix))]
+    let discarded_shared: Vec<u32> = Vec::new();
     #[cfg(unix)]
     {
-        for pic in frame.pending_shared.drain(..) {
-            frame.released_ids.push(pic.id);
-        }
         for pic in frame.pending_dmabuf.drain(..) {
             frame.dmabuf_released_ids.push(pic.id);
         }
@@ -1668,6 +1669,7 @@ fn clear_pending_shared_frames(shared: &Shared, frame: &mut SharedFrame) {
     let _ = shared;
     #[cfg(not(unix))]
     let _ = frame;
+    discarded_shared
 }
 
 impl Console for GcConsole {
@@ -1786,16 +1788,25 @@ impl Console for GcConsole {
             if boot.is_ok() {
                 let (w, h) = machine.refresh_framebuffer();
                 let (fb, _, _) = machine.framebuffer();
-                if w > 0 && h > 0 && !fb.is_empty() {
+                let discarded = {
                     let mut frame =
                         self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                    clear_pending_shared_frames(&self.shared, &mut frame);
-                    frame.rgba.resize(fb.len(), 0);
-                    frame.rgba.copy_from_slice(fb);
-                    frame.width = w;
-                    frame.height = h;
-                    frame.ready = true;
+                    let discarded = clear_pending_shared_frames(&self.shared, &mut frame);
+                    if w > 0 && h > 0 && !fb.is_empty() {
+                        frame.rgba.resize(fb.len(), 0);
+                        frame.rgba.copy_from_slice(fb);
+                        frame.width = w;
+                        frame.height = h;
+                        frame.ready = true;
+                    }
+                    discarded
+                };
+                #[cfg(unix)]
+                if !discarded.is_empty() {
+                    machine.discard_shared_vulkan(discarded);
                 }
+                #[cfg(not(unix))]
+                let _ = discarded;
             }
             boot
         });
@@ -2220,15 +2231,24 @@ impl Console for GcConsole {
             machine.load_state_bytes(state.to_vec())?;
             let (w, h) = machine.refresh_framebuffer();
             let (fb, _, _) = machine.framebuffer();
-            if w > 0 && h > 0 && !fb.is_empty() {
+            let discarded = {
                 let mut frame = self.shared.frame.lock().unwrap_or_else(PoisonError::into_inner);
-                clear_pending_shared_frames(&self.shared, &mut frame);
-                frame.rgba.resize(fb.len(), 0);
-                frame.rgba.copy_from_slice(fb);
-                frame.width = w;
-                frame.height = h;
-                frame.ready = true;
+                let discarded = clear_pending_shared_frames(&self.shared, &mut frame);
+                if w > 0 && h > 0 && !fb.is_empty() {
+                    frame.rgba.resize(fb.len(), 0);
+                    frame.rgba.copy_from_slice(fb);
+                    frame.width = w;
+                    frame.height = h;
+                    frame.ready = true;
+                }
+                discarded
+            };
+            #[cfg(unix)]
+            if !discarded.is_empty() {
+                machine.discard_shared_vulkan(discarded);
             }
+            #[cfg(not(unix))]
+            let _ = discarded;
             Ok::<(), String>(())
         });
         self.sync_cards_from_machine();

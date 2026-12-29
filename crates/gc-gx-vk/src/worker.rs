@@ -513,6 +513,11 @@ pub(crate) enum GxCmd {
         released_ids: Vec<u32>,
         reply: mpsc::SyncSender<Result<Option<SharedPresent>, String>>,
     },
+    /// Reclaims unpresented Unix `Screen::share` ring slots whose `ready_sem` was
+    /// signaled by Vulkan without OpenGL ever waiting on `ready_sem` or signaling
+    /// `released_sem` (prevents semaphore deadlock on savestate load or reset).
+    #[cfg(unix)]
+    DiscardShared { ids: Vec<u32>, reply: mpsc::SyncSender<()> },
     /// Zero-copy Linux DMA-BUF presentation into 4-slot ring buffer.
     #[cfg(unix)]
     PresentDmabuf {
@@ -1105,6 +1110,11 @@ impl GpuWorker {
                         self.recycle_batch(b);
                     }
                     let _ = reply.send(res);
+                }
+                #[cfg(unix)]
+                GxCmd::DiscardShared { ids, reply } => {
+                    self.shared_ring.discard_unpresented(&self.ctx, &ids);
+                    let _ = reply.send(());
                 }
                 #[cfg(unix)]
                 GxCmd::PresentDmabuf {

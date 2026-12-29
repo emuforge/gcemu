@@ -244,7 +244,7 @@ impl Stateful for ActiveGx {
                     io.blob(&mut buf);
                 });
                 if io.loading() {
-                    vk.tex_cache.invalidate_all();
+                    vk.on_state_loaded();
                 }
             }
         }

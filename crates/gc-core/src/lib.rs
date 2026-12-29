@@ -412,6 +412,15 @@ impl Machine {
         }
     }
 
+    /// Reclaims unpresented Unix `Screen::share` slots dropped before OpenGL presented them
+    /// (preventing Vulkan semaphore deadlocks when discarding pending frames on savestate load).
+    #[cfg(unix)]
+    pub fn discard_shared_vulkan(&mut self, ids: Vec<u32>) {
+        if let Some(vk) = self.gx.as_vulkan_mut() {
+            vk.discard_shared_slots(ids);
+        }
+    }
+
     /// Presents the latest Vulkan frame into an exported Linux DRM PRIME DMA-BUF slot.
     ///
     /// # Errors

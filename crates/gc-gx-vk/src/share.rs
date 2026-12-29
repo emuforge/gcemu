@@ -176,6 +176,39 @@ impl SharedRing {
         }
     }
 
+    /// Reclaims slots whose `ready_sem` was signaled by Vulkan (`state == InUseByHost`)
+    /// before being discarded by the host without OpenGL ever waiting on `ready_sem` or
+    /// signaling `released_sem` (e.g. pending frames dropped on savestate load or reset).
+    ///
+    /// Consumes each signaled `ready_sem` with a zero-command-buffer queue wait and resets
+    /// the slot to [`SlotState::FreeFresh`] so reusing it never deadlocks on an unsignaled
+    /// `released_sem`.
+    pub(crate) fn discard_unpresented(&mut self, vk: &VkContext, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut wait_sems = Vec::with_capacity(ids.len());
+        let mut wait_stages = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(slot) = self.slots.iter_mut().find(|s| s.id == id)
+                && slot.state == SlotState::InUseByHost
+            {
+                wait_sems.push(slot.ready_sem);
+                wait_stages.push(vk::PipelineStageFlags::TOP_OF_PIPE);
+                slot.state = SlotState::FreeFresh;
+            }
+        }
+        if !wait_sems.is_empty() {
+            let submit = vk::SubmitInfo::default()
+                .wait_semaphores(&wait_sems)
+                .wait_dst_stage_mask(&wait_stages);
+            // SAFETY: Every semaphore in `wait_sems` was previously signaled by
+            // `execute_present_shared` and never waited on by the OpenGL host;
+            // consuming them on the same queue restores them to unsignaled state.
+            let _ = unsafe { vk.device.queue_submit(vk.queue, &[submit], vk::Fence::null()) };
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     pub(crate) fn acquire_free_slot(
         &mut self,

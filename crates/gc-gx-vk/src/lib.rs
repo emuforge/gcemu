@@ -889,6 +889,47 @@ impl VulkanGxBackend {
         Ok(rgba)
     }
 
+    /// Reclaims unpresented `Screen::share` slots dropped before OpenGL presented them
+    /// (for example on savestate load or reset), preventing a Vulkan semaphore deadlock
+    /// on unsignaled `released_sem`.
+    #[cfg(unix)]
+    pub fn discard_shared_slots(&mut self, ids: Vec<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.cmd_tx.send(GxCmd::DiscardShared { ids, reply: tx }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
+    /// Clears transient GPU batch, draw-reuse, XF cache, Z-freeze, and VRAM texture state
+    /// after restoring a savestate while preserving the just-loaded [`Self::frontend`] state.
+    pub fn on_state_loaded(&mut self) {
+        self.tex_cache.invalidate_all();
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.clear();
+        }
+        self.last_draw_state.valid = false;
+        self.xf_cache.reset_all();
+        self.odd_field = false;
+        self.used_shared_present = false;
+        self.snapshot_dirty = false;
+        self.efb_gpu_color_dirty = false;
+        self.efb_gpu_depth_dirty = false;
+        self.efb_color_valid_tiles = [0; 2];
+        self.efb_depth_valid_tiles = [0; 2];
+        self.has_presented_xfb = false;
+        self.tex_invalidated_this_frame = false;
+        self.zfreeze_ref = [0.0, 0.0, 1.0];
+        self.zfreeze_pending = None;
+        self.last_vi_target = (0, 0, 0, 0);
+        let (tx, rx) = mpsc::sync_channel(1);
+        if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
+            let _ = rx.recv();
+        }
+    }
+
     /// Renders the latest EFB rectangle into an exported Linux DMA-BUF ring slot.
     #[cfg(unix)]
     pub fn present_dmabuf(
@@ -5812,5 +5853,35 @@ mod tests {
             cache.resolve_unit_or_efb(&bp, &mem1, 0),
             Some(ResolvedTexture::GpuEfb(k)) if k == parent_key
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn headless_vulkan_discard_unpresented_shared_slots_never_deadlocks() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let Ok(mut vk_gx) = VulkanGxBackend::new(GxRenderConfig::default()) else {
+            return;
+        };
+        if !vk_gx.info.supports_sharing {
+            return;
+        }
+        // Simulate presenting frames into the 4-slot shared ring and discarding them
+        // (as happens on live savestate load or reset before OpenGL ever waits on
+        // `ready_sem` or signals `released_sem`). Cycling 10 times wraps the 4-slot ring
+        // more than twice and would permanently deadlock the GPU queue if slots were
+        // mistakenly marked `FreeReleased` instead of reclaimed via `discard_shared_slots`.
+        for _ in 0..10 {
+            let present = vk_gx
+                .present_shared(640, 480, Vec::new())
+                .expect("present_shared")
+                .expect("free shared slot");
+            vk_gx.discard_shared_slots(vec![present.frame.id]);
+            vk_gx.on_state_loaded();
+        }
     }
 }
