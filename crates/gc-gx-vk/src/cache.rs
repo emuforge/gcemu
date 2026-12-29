@@ -1447,8 +1447,67 @@ fn fast_hash64(bytes: &[u8]) -> u64 {
     fast_hash64_extend(0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64), bytes)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.2")]
+unsafe fn fast_hash64_extend_sse42(mut h: u64, bytes: &[u8]) -> u64 {
+    use std::arch::x86_64::_mm_crc32_u64;
+    const MUL0: u64 = 0x517C_C1B7_2722_0A95;
+    const MUL1: u64 = 0x9E37_79B1_85EB_CA87;
+    const MUL2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+    const MUL3: u64 = 0x1656_67B1_9E37_79F9;
+
+    // 4-way parallel hardware CRC32C (32 bytes per iteration -> ~40-60 GB/s on modern x86-64).
+    let (blocks, tail32) = bytes.as_chunks::<32>();
+    if !blocks.is_empty() {
+        let mut h0 = h;
+        let mut h1 = h ^ MUL1;
+        let mut h2 = h ^ MUL2;
+        let mut h3 = h ^ MUL3;
+        for b in blocks {
+            let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+            let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+            let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+            h0 = _mm_crc32_u64(h0, w0);
+            h1 = _mm_crc32_u64(h1, w1);
+            h2 = _mm_crc32_u64(h2, w2);
+            h3 = _mm_crc32_u64(h3, w3);
+        }
+        h = (h0 ^ (h1 << 32)).wrapping_mul(MUL0).wrapping_add(h2 ^ (h3 << 32));
+    }
+    let (chunks, rem) = tail32.as_chunks::<8>();
+    for &c in chunks {
+        h = _mm_crc32_u64(h, u64::from_le_bytes(c));
+    }
+    if !rem.is_empty() {
+        let mut tail = 0u64;
+        for (i, &b) in rem.iter().enumerate() {
+            tail |= u64::from(b) << (i * 8);
+        }
+        h = _mm_crc32_u64(h, tail);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h
+}
+
 #[inline]
 fn fast_hash64_extend(mut h: u64, bytes: &[u8]) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static HAS_SSE42: AtomicU8 = AtomicU8::new(0);
+        let mut flag = HAS_SSE42.load(Ordering::Relaxed);
+        if flag == 0 {
+            flag = if std::arch::is_x86_feature_detected!("sse4.2") { 2 } else { 1 };
+            HAS_SSE42.store(flag, Ordering::Relaxed);
+        }
+        if flag == 2 {
+            // SAFETY: Runtime feature check confirmed SSE4.2 support.
+            return unsafe { fast_hash64_extend_sse42(h, bytes) };
+        }
+    }
     const MUL0: u64 = 0x517C_C1B7_2722_0A95;
     const MUL1: u64 = 0x9E37_79B1_85EB_CA87;
     const MUL2: u64 = 0xC2B2_AE3D_27D4_EB4F;

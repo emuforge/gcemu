@@ -111,6 +111,8 @@ struct XfUniformCache {
     norm_off: u32,
     post_off: u32,
     lights_off: u32,
+    pos_rows_uploaded: usize,
+    norm_rows_uploaded: usize,
     pos_mtx_gen: u64,
     norm_mtx_gen: u64,
     post_mtx_gen: u64,
@@ -133,6 +135,8 @@ impl XfUniformCache {
         self.norm_valid = false;
         self.post_valid = false;
         self.lights_valid = false;
+        self.pos_rows_uploaded = 0;
+        self.norm_rows_uploaded = 0;
     }
 
     #[inline]
@@ -141,19 +145,28 @@ impl XfUniformCache {
     }
 
     /// Ensures the current `xf` + `bp` texgen state is present in `xf_pool`,
-    /// lazily skipping unused normal/post/light sub-blocks and writing directly
-    /// into the persistently mapped `xf_pool` buffer with zero copies when unchanged.
+    /// lazily skipping unused normal/post/light sub-blocks and uploading only the
+    /// active prefix of `pos_matrices` / `normal_matrices` referenced by the draw.
     #[inline]
     fn sync_and_push(
         &mut self,
         xf: &XfState,
         bp: &BpState,
         supports_depth_clamp_clip: bool,
+        needed_pos_rows: usize,
+        needed_norm_rows: usize,
         xf_pool: &mut MappedBuf<[u32; 4]>,
     ) -> u32 {
+        let needed_pos = needed_pos_rows.clamp(3, 64);
+        let needed_norm = needed_norm_rows.clamp(3, 32);
+        let need_norm = xf.need_norm0() || xf.need_ntb();
         if self.batch_valid
             && self.pos_mtx_gen == xf.pos_mtx_gen
-            && self.norm_mtx_gen == xf.norm_mtx_gen
+            && needed_pos <= self.pos_rows_uploaded
+            && (!need_norm
+                || (self.norm_valid
+                    && self.norm_mtx_gen == xf.norm_mtx_gen
+                    && needed_norm <= self.norm_rows_uploaded))
             && self.post_mtx_gen == xf.post_mtx_gen
             && self.lights_gen == xf.lights_gen
             && self.regs_gen == xf.regs_gen
@@ -163,13 +176,17 @@ impl XfUniformCache {
             return self.last_hdr_off;
         }
         let fresh = !self.batch_valid;
-        let need_norm = xf.need_norm0() || xf.need_ntb();
         let post_skip = xf.post_skip_mask();
         let need_post = xf.dual_tex_enabled && post_skip != 0xFF;
         let need_lights = xf.any_lit() || xf.need_ntb();
 
-        let pos_dirty = !self.pos_valid || self.pos_mtx_gen != xf.pos_mtx_gen;
-        let norm_dirty = need_norm && (!self.norm_valid || self.norm_mtx_gen != xf.norm_mtx_gen);
+        let pos_dirty = !self.pos_valid
+            || self.pos_mtx_gen != xf.pos_mtx_gen
+            || needed_pos > self.pos_rows_uploaded;
+        let norm_dirty = need_norm
+            && (!self.norm_valid
+                || self.norm_mtx_gen != xf.norm_mtx_gen
+                || needed_norm > self.norm_rows_uploaded);
         let post_dirty = need_post && (!self.post_valid || self.post_mtx_gen != xf.post_mtx_gen);
         let lights_dirty = need_lights && (!self.lights_valid || self.lights_gen != xf.lights_gen);
         let regs_dirty =
@@ -188,19 +205,29 @@ impl XfUniformCache {
             self.pos_mtx_gen = xf.pos_mtx_gen;
             self.pos_off = (base_len + cursor) as u32;
             self.pos_valid = true;
-            let (rows, _) = xf.pos_matrices.as_chunks::<4>();
-            if cursor + rows.len() <= spare.len() {
-                for (dst, &r) in spare[cursor..cursor + rows.len()].iter_mut().zip(rows.iter()) {
-                    *dst = f4_to_u4(r);
+            let row_count = needed_pos.min(64);
+            self.pos_rows_uploaded = row_count;
+            if cursor + row_count <= spare.len() {
+                // SAFETY: `xf.pos_matrices` has 64 contiguous `[f32; 4]` rows (`256` f32s)
+                // with identical 16-byte layout to `[u32; 4]`, non-overlapping with `spare`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        xf.pos_matrices.as_ptr().cast::<[u32; 4]>(),
+                        spare.as_mut_ptr().add(cursor),
+                        row_count,
+                    );
                 }
-                cursor += rows.len();
+                cursor += row_count;
             }
         }
         if norm_dirty {
             self.norm_mtx_gen = xf.norm_mtx_gen;
             self.norm_off = (base_len + cursor) as u32;
             self.norm_valid = true;
+            let row_count = needed_norm.min(32);
+            self.norm_rows_uploaded = row_count;
             let (rows, _) = xf.normal_matrices.as_chunks::<3>();
+            let rows = &rows[..row_count.min(rows.len())];
             if cursor + rows.len() <= spare.len() {
                 for (dst, &r) in spare[cursor..cursor + rows.len()].iter_mut().zip(rows.iter()) {
                     *dst = f4_to_u4([r[0], r[1], r[2], 0.0]);
@@ -212,12 +239,18 @@ impl XfUniformCache {
             self.post_mtx_gen = xf.post_mtx_gen;
             self.post_off = (base_len + cursor) as u32;
             self.post_valid = true;
-            let (rows, _) = xf.post_matrices.as_chunks::<4>();
-            if cursor + rows.len() <= spare.len() {
-                for (dst, &r) in spare[cursor..cursor + rows.len()].iter_mut().zip(rows.iter()) {
-                    *dst = f4_to_u4(r);
+            let row_count = 64usize;
+            if cursor + row_count <= spare.len() {
+                // SAFETY: `xf.post_matrices` has 64 contiguous `[f32; 4]` rows (`256` f32s)
+                // with identical 16-byte layout to `[u32; 4]`, non-overlapping with `spare`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        xf.post_matrices.as_ptr().cast::<[u32; 4]>(),
+                        spare.as_mut_ptr().add(cursor),
+                        row_count,
+                    );
                 }
-                cursor += rows.len();
+                cursor += row_count;
             }
         }
         if lights_dirty {
@@ -1264,10 +1297,13 @@ impl GxEventSink for VkBatchCollector<'_> {
             self.flush_batch_async();
         }
 
+        let (needed_pos, needed_norm) = needed_matrix_rows(cp, xf, cp.vat_mtx_mask(vat));
         let xf_hdr_off = self.xf_cache.sync_and_push(
             xf,
             bp,
             self.supports_depth_clamp_clip,
+            needed_pos,
+            needed_norm,
             &mut self.batch.xf_pool,
         );
         let first_index = self.batch.indices.len() as u32;
@@ -1335,6 +1371,8 @@ impl GxEventSink for VkBatchCollector<'_> {
             xf,
             bp,
             self.supports_depth_clamp_clip,
+            64,
+            32,
             &mut self.batch.xf_pool,
         );
         let first_index = self.batch.indices.len() as u32;
@@ -1564,6 +1602,30 @@ impl GxEventSink for VkBatchCollector<'_> {
         self.tex_cache.bump_epoch();
         *self.tex_invalidated_this_frame = true;
     }
+}
+
+/// Computes the exact prefix of `pos_matrices` (`3..=64`) and `normal_matrices`
+/// (`3..=32`) rows needed by a draw so `XfUniformCache` avoids uploading unused matrix
+/// banks into `xf_pool` on every per-object matrix update.
+#[inline]
+fn needed_matrix_rows(cp: &CpState, xf: &XfState, vat_mtx_mask: u16) -> (usize, usize) {
+    if vat_mtx_mask != 0 {
+        return (64, 32);
+    }
+    let mtx_a = cp.matrix_index_a;
+    let mtx_b = cp.matrix_index_b;
+    let mut max_pos = ((mtx_a & 0x3F).min(61) + 3) as usize;
+    let max_norm = ((mtx_a & 0x1F).min(29) + 3) as usize;
+    let num_tg = (xf.num_tex_gen as usize).min(8);
+    for (t, &info) in xf.tex_mtx_info.iter().enumerate().take(num_tg) {
+        let tg_type = (info >> 4) & 7;
+        if tg_type == 0 {
+            let t_idx =
+                if t < 4 { (mtx_a >> (6 + t * 6)) & 0x3F } else { (mtx_b >> ((t - 4) * 6)) & 0x3F };
+            max_pos = max_pos.max(((t_idx.min(61)) + 3) as usize);
+        }
+    }
+    (max_pos, max_norm)
 }
 
 /// Returns true when the Flipper XF viewport depth range lies outside Vulkan's

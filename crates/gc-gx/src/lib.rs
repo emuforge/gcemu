@@ -1563,4 +1563,114 @@ mod tests {
             [0.25f32.to_bits(), 0.75f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits()]
         );
     }
+
+    #[test]
+    fn raw_gpu_vertex_fast_direct_and_fast_ntb_match_reference() {
+        let mut cp = CpState::default();
+        let mut mem1 = vec![0u8; 0x2000];
+
+        // Direct XYZ F32 + Direct Color0 RGBA8 + Direct Tex0 ST F32 (`decode_raw_fast_direct`).
+        cp.load_cp_reg(0x50, (1 << 9) | (1 << 13));
+        cp.load_cp_reg(0x60, 1);
+        cp.load_cp_reg(0x70, 1 | (4 << 1) | (1 << 13) | (5 << 14) | (1 << 21) | (4 << 22));
+        let mut direct_stream = Vec::new();
+        for f in [1.25f32, -3.5, 4.75] {
+            direct_stream.extend_from_slice(&f.to_be_bytes());
+        }
+        direct_stream.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        for f in [0.125f32, 0.875] {
+            direct_stream.extend_from_slice(&f.to_be_bytes());
+        }
+        let mut ref_verts = Vec::new();
+        cp.decode_vertices_into(&direct_stream, 1, 0, &mem1, &mut ref_verts);
+        let mut out = [cp::RawGpuVertex::default(); 1];
+        let mut ext = [[0u32; 4]; 8];
+        let mut ext_w = 0usize;
+        let written = cp.decode_vertices_raw_slice(
+            &direct_stream,
+            1,
+            0,
+            11,
+            &mem1,
+            &mut out,
+            &mut ext,
+            0,
+            &mut ext_w,
+        );
+        assert_eq!(written, 1);
+        assert_eq!(ext_w, 0);
+        assert_eq!(out[0].pos, ref_verts[0].position);
+        assert_eq!(out[0].color0.to_le_bytes(), ref_verts[0].color[0]);
+        assert_eq!([out[0].uv01[0], out[0].uv01[1]], ref_verts[0].tex_coords[0]);
+
+        // Indexed XYZ S16 + Indexed NTB S8 + Indexed Tex0 ST S16 (`decode_raw_fast_ntb`).
+        cp.load_cp_reg(0xA0, 0x100); // Position
+        cp.load_cp_reg(0xB0, 6);
+        cp.load_cp_reg(0xA1, 0x200); // Normal (9 x i8)
+        cp.load_cp_reg(0xB1, 9);
+        cp.load_cp_reg(0xA4, 0x300); // Tex0 (2 x i16)
+        cp.load_cp_reg(0xB4, 4);
+        // Position[0] = [16, -32, 48] with frac=4 -> [1.0, -2.0, 3.0]
+        for (j, v) in [16i16, -32, 48].iter().enumerate() {
+            mem1[0x100 + j * 2..0x100 + j * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        // Normal[0] = N(0, 64, 0), B(64, 0, 0), T(0, 0, -64) in S8 (scale 1/64)
+        let ntb_bytes: [i8; 9] = [0, 64, 0, 64, 0, 0, 0, 0, -64];
+        for (j, &v) in ntb_bytes.iter().enumerate() {
+            mem1[0x200 + j] = v as u8;
+        }
+        // Tex0[0] = [128, 256] with frac=8 -> [0.5, 1.0]
+        for (j, v) in [128i16, 256].iter().enumerate() {
+            mem1[0x300 + j * 2..0x300 + j * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        // VCD_LO: Pos Index16 (3<<9) | Norm Index16 (3<<11)
+        // VCD_HI: Tex0 Index16 (3<<0)
+        // VAT0_A: Pos XYZ(1) Short(3<<1) frac=4(4<<4) | Norm NBT(1<<9) Byte(1<<10) | Tex0 ST(1<<21) Short(3<<22) frac=8(8<<25)
+        cp.load_cp_reg(0x50, (3 << 9) | (3 << 11));
+        cp.load_cp_reg(0x60, 3);
+        cp.load_cp_reg(
+            0x70,
+            1 | (3 << 1) | (4 << 4) | (1 << 9) | (1 << 10) | (1 << 21) | (3 << 22) | (8 << 25),
+        );
+        let ntb_stream = [0u8, 0, 0, 0, 0, 0];
+        cp.decode_vertices_into(&ntb_stream, 1, 0, &mem1, &mut ref_verts);
+        let mut ntb_out = [cp::RawGpuVertex::default(); 1];
+        let mut ntb_ext = [[0u32; 4]; 10];
+        let mut ntb_ext_w = 0usize;
+        let written_ntb = cp.decode_vertices_raw_slice(
+            &ntb_stream,
+            1,
+            0,
+            23,
+            &mem1,
+            &mut ntb_out,
+            &mut ntb_ext,
+            40,
+            &mut ntb_ext_w,
+        );
+        assert_eq!(written_ntb, 1);
+        assert_eq!(ntb_ext_w, 5);
+        assert_eq!(ntb_out[0].ext_off, 41); // ext_base_word (40) + local_word (0) + 1
+        assert_eq!(ntb_out[0].pos, ref_verts[0].position);
+        assert_eq!(ntb_out[0].nrm0, ref_verts[0].normal[0]);
+        assert_eq!(
+            ntb_ext[0],
+            [
+                ref_verts[0].normal[1][0].to_bits(),
+                ref_verts[0].normal[1][1].to_bits(),
+                ref_verts[0].normal[1][2].to_bits(),
+                0
+            ]
+        );
+        assert_eq!(
+            ntb_ext[1],
+            [
+                ref_verts[0].normal[2][0].to_bits(),
+                ref_verts[0].normal[2][1].to_bits(),
+                ref_verts[0].normal[2][2].to_bits(),
+                0
+            ]
+        );
+        assert_eq!([ntb_out[0].uv01[0], ntb_out[0].uv01[1]], ref_verts[0].tex_coords[0]);
+    }
 }
