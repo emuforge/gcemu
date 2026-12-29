@@ -1079,8 +1079,8 @@ pub fn encode_efb_to_texture(
                         for lx in 0..4 {
                             let c = sample_src(bx * 4 + lx, by * 4 + ly);
                             let off = blk_off + (ly * 4 + lx) * 2;
-                            write_mem_byte(mem1, off, c[0]);
-                            write_mem_byte(mem1, off + 1, c[1]);
+                            write_mem_byte(mem1, off, c[1]);
+                            write_mem_byte(mem1, off + 1, c[0]);
                         }
                     }
                 }
@@ -1089,8 +1089,8 @@ pub fn encode_efb_to_texture(
                         for lx in 0..4 {
                             let c = sample_src(bx * 4 + lx, by * 4 + ly);
                             let off = blk_off + (ly * 4 + lx) * 2;
-                            write_mem_byte(mem1, off, c[1]);
-                            write_mem_byte(mem1, off + 1, c[2]);
+                            write_mem_byte(mem1, off, c[2]);
+                            write_mem_byte(mem1, off + 1, c[1]);
                         }
                     }
                 }

@@ -526,7 +526,8 @@ impl CompiledVat {
         let pos_fmt = vat.pos_format();
         let pos_comps: u8 = if vat.pos_is_xyz() { 3 } else { 2 };
         let pos_frac = if pos_fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.pos_frac() };
-        let pos_scale = 1.0 / (1u64 << pos_frac) as f32;
+        let pos_scale =
+            if pos_fmt == ComponentFormat::Float { 1.0 } else { 1.0 / (1u64 << pos_frac) as f32 };
         vertex_size += match pos_mode {
             VertexCompFormat::NotPresent => 0,
             VertexCompFormat::Direct => u32::from(pos_comps) * pos_fmt.byte_size(),
@@ -597,7 +598,8 @@ impl CompiledVat {
             let fmt = vat.tex_format(t);
             let comps: u8 = if vat.tex_is_st(t) { 2 } else { 1 };
             let frac = if fmt.is_byte() && !vat.byte_dequant() { 0 } else { vat.tex_frac(t) };
-            let scale = 1.0 / (1u64 << frac) as f32;
+            let scale =
+                if fmt == ComponentFormat::Float { 1.0 } else { 1.0 / (1u64 << frac) as f32 };
             vertex_size += match mode {
                 VertexCompFormat::NotPresent => 0,
                 VertexCompFormat::Direct => u32::from(comps) * fmt.byte_size(),
@@ -1062,7 +1064,7 @@ impl CpState {
         let compiled = &self.compiled_vats[(vat_idx & 7) as usize];
         let mut v = self.default_input_vertex();
         let mut cursor = 0usize;
-        self.decode_vertex_into_compiled(stream, &mut cursor, compiled, mem1, &mut v);
+        let _ = self.decode_vertex_into_compiled(stream, &mut cursor, compiled, mem1, &mut v);
         v
     }
 
@@ -1107,9 +1109,15 @@ impl CpState {
 
         let compiled = &self.compiled_vats[(vat_idx & 7) as usize];
         let mut cursor = 0usize;
-        for v in out.iter_mut() {
-            self.decode_vertex_into_compiled(stream, &mut cursor, compiled, mem1, v);
+        let mut written = 0usize;
+        for _ in 0..count {
+            let v = &mut out[written];
+            *v = template;
+            if self.decode_vertex_into_compiled(stream, &mut cursor, compiled, mem1, v) {
+                written += 1;
+            }
         }
+        out.truncate(written);
     }
 
     /// Returns true if `vat_idx` uses extended per-vertex attributes (`NBT`
@@ -1254,7 +1262,7 @@ impl CpState {
             let pos_idx16 = pos_mode == VertexCompFormat::Index16;
             let pos_is_f32 = pos_fmt == ComponentFormat::Float;
             let has_pos_mtx = mtx_mask == 1;
-            match (pos_idx16, pos_is_f32, has_pos_mtx) {
+            let written = match (pos_idx16, pos_is_f32, has_pos_mtx) {
                 (true, true, false) => self.decode_raw_fast_idx::<true, true, false>(
                     stream,
                     compiled,
@@ -1311,8 +1319,8 @@ impl CpState {
                     mem1,
                     out,
                 ),
-            }
-            return count;
+            };
+            return written;
         }
 
         // Fast 64-byte path for other non-ext layouts (Direct/Index8/Index16 pos, 2D/3D,
@@ -1329,7 +1337,9 @@ impl CpState {
                 (self.array_bases[t.array_idx as usize], self.array_strides[t.array_idx as usize])
             });
             let mut cursor = 0usize;
-            for dst in out.iter_mut() {
+            let mut written = 0usize;
+            for _ in 0..count {
+                let vtx_start = cursor;
                 let mut mtx_a = base_mtx_a;
                 let mut mtx_b = base_mtx_b;
                 if mtx_mask != 0 {
@@ -1364,6 +1374,12 @@ impl CpState {
                     }
                     VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
                         let idx = read_index(stream, &mut cursor, pos_mode);
+                        let sentinel =
+                            if pos_mode == VertexCompFormat::Index8 { 0xFF } else { 0xFFFF };
+                        if idx == sentinel {
+                            cursor = vtx_start + vtx_size;
+                            continue;
+                        }
                         let mut off = pos_base.wrapping_add(idx.wrapping_mul(pos_stride)) as usize;
                         if pos_comps == 3 {
                             read_vec3_scaled(mem1, &mut off, pos_fmt, pos_scale)
@@ -1468,7 +1484,7 @@ impl CpState {
                     }
                 }
 
-                *dst = RawGpuVertex {
+                out[written] = RawGpuVertex {
                     pos,
                     mtx_a,
                     nrm0,
@@ -1479,15 +1495,18 @@ impl CpState {
                     ext_off: 0,
                     uv01,
                 };
+                written += 1;
             }
-            return count;
+            return written;
         }
 
         // Extended path (`NBT` tangent/binormal or `tex2..7`): writes 64-byte base
         // vertex plus 5 `uvec4` aux words into `ext_pool`.
         let template = self.default_raw_gpu_vertex(xf_hdr_offset);
         let mut cursor = 0usize;
-        for dst in out.iter_mut() {
+        let mut written = 0usize;
+        for _ in 0..count {
+            let vtx_start = cursor;
             let mut v = template;
             let mut nrm1 = [0.0f32; 3];
             let mut nrm2 = [0.0f32; 3];
@@ -1527,6 +1546,11 @@ impl CpState {
                 }
                 VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
                     let idx = read_index(stream, &mut cursor, pos_mode);
+                    let sentinel = if pos_mode == VertexCompFormat::Index8 { 0xFF } else { 0xFFFF };
+                    if idx == sentinel {
+                        cursor = vtx_start + vtx_size;
+                        continue;
+                    }
                     let mut off = pos_base.wrapping_add(idx.wrapping_mul(pos_stride)) as usize;
                     if pos_comps == 3 {
                         v.pos = read_vec3_scaled(mem1, &mut off, pos_fmt, pos_scale);
@@ -1649,9 +1673,10 @@ impl CpState {
                 *ext_written = local_word + 5;
                 v.ext_off = ext_base_word + (local_word as u32) + 1;
             }
-            *dst = v;
+            out[written] = v;
+            written += 1;
         }
-        count
+        written
     }
 
     #[inline(always)]
@@ -1666,7 +1691,7 @@ impl CpState {
         xf_hdr_offset: u32,
         mem1: &[u8],
         out: &mut [RawGpuVertex],
-    ) {
+    ) -> usize {
         let vtx_size = compiled.vertex_size as usize;
         let base_mtx_a = self.matrix_index_a & 0x3FFF_FFFF;
         let base_mtx_b = self.matrix_index_b & 0x00FF_FFFF;
@@ -1699,7 +1724,8 @@ impl CpState {
             (self.array_bases[t.array_idx as usize], self.array_strides[t.array_idx as usize])
         });
 
-        for (dst, chunk) in out.iter_mut().zip(stream.chunks_exact(vtx_size)) {
+        let mut written = 0usize;
+        for chunk in stream.chunks_exact(vtx_size).take(out.len()) {
             let mtx_a = if HAS_POS_MTX {
                 (base_mtx_a & !0x3F) | u32::from(chunk[0] & 0x3F)
             } else {
@@ -1711,6 +1737,9 @@ impl CpState {
             } else {
                 u32::from(chunk[pos_off])
             };
+            if (POS_IDX16 && pos_idx == 0xFFFF) || (!POS_IDX16 && pos_idx == 0xFF) {
+                continue;
+            }
             let pos_addr = pos_base.wrapping_add(pos_idx.wrapping_mul(pos_stride)) as usize;
             let pos = if POS_IS_F32 {
                 if let Some(s) = mem1.get(pos_addr..pos_addr + 12) {
@@ -1818,7 +1847,7 @@ impl CpState {
                 uv01[lane + 1] = st[1];
             }
 
-            *dst = RawGpuVertex {
+            out[written] = RawGpuVertex {
                 pos,
                 mtx_a,
                 nrm0,
@@ -1829,7 +1858,9 @@ impl CpState {
                 ext_off: 0,
                 uv01,
             };
+            written += 1;
         }
+        written
     }
 
     #[cold]
@@ -1889,7 +1920,8 @@ impl CpState {
         compiled: &CompiledVat,
         mem1: &[u8],
         v: &mut InputVertex,
-    ) {
+    ) -> bool {
+        let start_cursor = *cursor;
         // Matrix indices (fast-path skip when no per-vertex matrix indices exist)
         let mtx_mask = compiled.mtx_mask;
         if mtx_mask != 0 {
@@ -1919,6 +1951,12 @@ impl CpState {
             }
             VertexCompFormat::Index8 | VertexCompFormat::Index16 => {
                 let idx = read_index(stream, cursor, compiled.pos_mode);
+                let sentinel =
+                    if compiled.pos_mode == VertexCompFormat::Index8 { 0xFF } else { 0xFFFF };
+                if idx == sentinel {
+                    *cursor = start_cursor + compiled.vertex_size as usize;
+                    return false;
+                }
                 let mut off = self.array_addr(CpArray::Position, idx);
                 if compiled.pos_comps == 3 {
                     v.position =
@@ -2008,6 +2046,7 @@ impl CpState {
                 }
             }
         }
+        true
     }
 
     #[cold]

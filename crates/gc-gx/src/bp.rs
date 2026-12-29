@@ -671,7 +671,7 @@ impl BpState {
         let src_addr = ((self.regs[reg::PRELOAD_ADDR as usize] << 5) & BP_GC_ADDR_MASK) as usize;
         let mut even =
             ((self.regs[reg::PRELOAD_TMEM_EVEN as usize] & 0x7FFF) as usize) * TMEM_LINE_SIZE;
-        if preload_type == 0 {
+        if preload_type != 3 {
             let bytes = (count * TMEM_LINE_SIZE).min(TMEM_SIZE.saturating_sub(even));
             copy_from_mem1(&mut self.tmem[even..even + bytes], mem1, src_addr);
         } else {

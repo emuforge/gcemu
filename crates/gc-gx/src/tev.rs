@@ -82,7 +82,6 @@ pub fn shade_pixel(
     let mut cur_s = 0i32;
     let mut cur_t = 0i32;
     let mut raw_tex = [0u8; 4];
-    let mut tex_color = [0i16; 4];
 
     // Step 2: run 1..=16 TEV combiner stages
     for stage in 0..num_tev {
@@ -110,28 +109,28 @@ pub fn shade_pixel(
         let cc = bp.regs[reg::TEV_COLOR_ENV as usize + stage * 2];
         let ac = bp.regs[reg::TEV_ALPHA_ENV as usize + stage * 2];
 
-        if tex_enable {
-            raw_tex = if num_tex_gens > 0 {
-                sample_texture(
-                    bp,
-                    mem1,
-                    cur_s,
-                    cur_t,
-                    pixel.tex_lod[stage],
-                    pixel.tex_linear[stage],
-                    texmap,
-                )
-            } else {
-                [0, 0, 0, 0]
-            };
+        let tex_color = if tex_enable && num_tex_gens > 0 {
+            raw_tex = sample_texture(
+                bp,
+                mem1,
+                cur_s,
+                cur_t,
+                pixel.tex_lod[stage],
+                pixel.tex_linear[stage],
+                texmap,
+            );
             let tswap = bp.swap_table(((ac >> 2) & 3) as usize);
-            tex_color = [
+            [
                 i16::from(raw_tex[tswap[0]]),
                 i16::from(raw_tex[tswap[1]]),
                 i16::from(raw_tex[tswap[2]]),
                 i16::from(raw_tex[tswap[3]]),
-            ];
-        }
+            ]
+        } else if num_tex_gens == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [255, 255, 255, 255]
+        };
 
         let rswap = bp.swap_table((ac & 3) as usize);
         let ras_color = resolve_ras_color(color_chan, &pixel.color, rswap, alpha_bump);
