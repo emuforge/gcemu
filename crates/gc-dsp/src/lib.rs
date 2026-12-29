@@ -203,6 +203,10 @@ pub struct Dsp {
     pub dtk_fifo: VecDeque<i16>,
     /// Output stereo PCM ring buffer drained via [`DspInterface::drain_audio`].
     pub audio_out: Vec<i16>,
+    /// Transient 48 kHz <-> 32 kHz DTK resampler phase (not savestate).
+    dtk_resample_phase: u8,
+    /// Transient previous DTK stereo frame for linear interpolation (not savestate).
+    dtk_prev_frame: [i16; 2],
 }
 
 impl Default for Dsp {
@@ -232,6 +236,8 @@ impl Stateful for Dsp {
         // `audio_out` is transient host playback output drained every frame.
         if io.loading() {
             self.audio_out.clear();
+            self.dtk_resample_phase = 0;
+            self.dtk_prev_frame = [0, 0];
         }
     }
 }
@@ -264,6 +270,8 @@ impl Dsp {
             dtk_adpcm: StreamAdpcmDecoder::new(),
             dtk_fifo: VecDeque::with_capacity(DTK_FIFO_MAX_SAMPLES),
             audio_out: Vec::with_capacity(2048),
+            dtk_resample_phase: 0,
+            dtk_prev_frame: [0, 0],
         }
     }
 
@@ -285,6 +293,8 @@ impl Dsp {
         self.dtk_adpcm.reset();
         self.dtk_fifo.clear();
         self.audio_out.clear();
+        self.dtk_resample_phase = 0;
+        self.dtk_prev_frame = [0, 0];
     }
 
     /// Switches execution mode (`DspMode::Lle` vs `DspMode::Hle`) and resets
@@ -323,18 +333,77 @@ impl Dsp {
         self.ai.irq_pending()
     }
 
-    /// Decodes a 32-byte DVD DTK ADPCM block and appends its 28 stereo sample
-    /// pairs to the DTK mixing queue.
+    /// Decodes a 32-byte DVD DTK ADPCM block, resamples between `AIS` (`48/32 kHz`)
+    /// and `AID` (`32/48 kHz`) when the two clocks differ, and queues stereo frames
+    /// for mixing (or emits directly when Audio DMA is disabled).
     pub fn push_dtk_adpcm_block(&mut self, block: &[u8; ONE_BLOCK_SIZE]) {
         let mut pcm = [0i16; SAMPLES_PER_BLOCK * 2];
         self.dtk_adpcm.decode_block(block, &mut pcm);
-        for &[l, r] in pcm.as_chunks::<2>().0 {
-            if self.dtk_fifo.len() + 2 > DTK_FIFO_MAX_SAMPLES {
-                let _ = self.dtk_fifo.pop_front();
-                let _ = self.dtk_fifo.pop_front();
+        let ais_hz = self.ai.ais_sample_rate();
+        let aid_hz = self.ai.aid_sample_rate();
+        let direct_out = !self.audio_dma.enabled() && self.ai.is_playing();
+        let (vol_l, vol_r) = self.ai.streaming_volume();
+        let vol_l = i32::from(vol_l);
+        let vol_r = i32::from(vol_r);
+
+        let mut emit_pair = |l: i16, r: i16| {
+            if direct_out {
+                let sl = ((i32::from(l) * vol_l) >> 8).clamp(-0x8000, 0x7fff) as i16;
+                let sr = ((i32::from(r) * vol_r) >> 8).clamp(-0x8000, 0x7fff) as i16;
+                self.audio_out.push(sl);
+                self.audio_out.push(sr);
+            } else {
+                if self.dtk_fifo.len() + 2 > DTK_FIFO_MAX_SAMPLES {
+                    let _ = self.dtk_fifo.pop_front();
+                    let _ = self.dtk_fifo.pop_front();
+                }
+                self.dtk_fifo.push_back(l);
+                self.dtk_fifo.push_back(r);
             }
-            self.dtk_fifo.push_back(l);
-            self.dtk_fifo.push_back(r);
+        };
+
+        if ais_hz == aid_hz {
+            for &[l, r] in pcm.as_chunks::<2>().0 {
+                emit_pair(l, r);
+                self.dtk_prev_frame = [l, r];
+            }
+        } else if ais_hz == 48_000 && aid_hz == 32_000 {
+            // Exact 3:2 downsampling (48 kHz DTK -> 32 kHz AID):
+            // phase 0: emit s0; phase 1: store s1; phase 2: emit midpoint(s1, s2).
+            for &[l, r] in pcm.as_chunks::<2>().0 {
+                match self.dtk_resample_phase {
+                    0 => {
+                        emit_pair(l, r);
+                        self.dtk_resample_phase = 1;
+                    }
+                    1 => {
+                        self.dtk_resample_phase = 2;
+                    }
+                    _ => {
+                        let ml = ((i32::from(self.dtk_prev_frame[0]) + i32::from(l)) >> 1) as i16;
+                        let mr = ((i32::from(self.dtk_prev_frame[1]) + i32::from(r)) >> 1) as i16;
+                        emit_pair(ml, mr);
+                        self.dtk_resample_phase = 0;
+                    }
+                }
+                self.dtk_prev_frame = [l, r];
+            }
+        } else {
+            // Exact 2:3 upsampling (32 kHz DTK -> 48 kHz AID):
+            // phase 0: emit s0; phase 1: emit midpoint(s0, s1) and s1.
+            for &[l, r] in pcm.as_chunks::<2>().0 {
+                if self.dtk_resample_phase == 0 {
+                    emit_pair(l, r);
+                    self.dtk_resample_phase = 1;
+                } else {
+                    let ml = ((i32::from(self.dtk_prev_frame[0]) + i32::from(l)) >> 1) as i16;
+                    let mr = ((i32::from(self.dtk_prev_frame[1]) + i32::from(r)) >> 1) as i16;
+                    emit_pair(ml, mr);
+                    emit_pair(l, r);
+                    self.dtk_resample_phase = 0;
+                }
+                self.dtk_prev_frame = [l, r];
+            }
         }
     }
 

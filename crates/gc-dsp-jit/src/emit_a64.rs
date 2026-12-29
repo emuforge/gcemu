@@ -27,9 +27,9 @@
 use forge_jit_memory::CodeMemory;
 use gc_dsp::lle::ops::{DecodedInst, ExtOp, MainOp};
 use gc_dsp::lle::{
-    CR_HALT, DSP_REG_ACH0, DSP_REG_ACL0, DSP_REG_AR0, DSP_REG_AR3, DSP_REG_AXL0, DSP_REG_SR,
-    DspLle, SR_40_MODE_BIT, SR_100, SR_INT_ENABLE, SR_LOGIC_ZERO, SR_MUL_MODIFY, SR_MUL_UNSIGNED,
-    SR_OVER_S32,
+    CR_EXTERNAL_INT, CR_HALT, DSP_REG_ACH0, DSP_REG_ACL0, DSP_REG_AR0, DSP_REG_AR3, DSP_REG_AXL0,
+    DSP_REG_SR, DspLle, SR_40_MODE_BIT, SR_100, SR_EXT_INT_ENABLE, SR_INT_ENABLE, SR_LOGIC_ZERO,
+    SR_MUL_MODIFY, SR_MUL_UNSIGNED, SR_OVER_S32,
 };
 
 use crate::a64::{
@@ -169,6 +169,10 @@ pub fn emit_trampolines(code_mem: &mut CodeMemory) -> Trampolines {
     a.bcond(Cond::Le, l_exit_done);
     a.ldrh(X0, CTX, off(OFF_CONTROL_REG));
     a.tbnz(X0, CR_HALT.trailing_zeros(), l_exit_done);
+    let l_no_ext = a.new_label();
+    a.tbz(X0, CR_EXTERNAL_INT.trailing_zeros(), l_no_ext);
+    a.tbnz(SRR, SR_EXT_INT_ENABLE.trailing_zeros(), l_exit_fallback);
+    a.bind(l_no_ext);
     a.ldrb(X0, CTX, off(OFF_IFX_EVENT));
     a.cbnz32(X0, l_exit_event);
     let l_no_exc = a.new_label();

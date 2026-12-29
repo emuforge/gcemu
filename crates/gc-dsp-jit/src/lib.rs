@@ -385,6 +385,11 @@ mod native {
             if cycles == 0 || dsp.is_halted() {
                 return;
             }
+            if (dsp.control_reg & gc_dsp::lle::CR_EXTERNAL_INT) != 0
+                && (dsp.sr & gc_dsp::lle::SR_EXT_INT_ENABLE) != 0
+            {
+                dsp.check_external_interrupt();
+            }
 
             // Fast path 1: already parked in a fixed-point-verified pure idle wait loop.
             if let Some((loop_pc, loop_len)) = dsp.verified_idle()

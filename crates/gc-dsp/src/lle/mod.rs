@@ -484,12 +484,14 @@ impl DspLle {
 
     /// Returns true if any pending exception is currently enabled to fire
     /// (bit 7 external interrupt is always unmasked by `SR_INT_ENABLE`; bits 1..=6
-    /// require `SR_INT_ENABLE`).
+    /// require `SR_INT_ENABLE`, and a pending `CR_EXTERNAL_INT` fires once
+    /// `SR_EXT_INT_ENABLE` is set).
     #[inline(always)]
     #[must_use]
     pub const fn has_enabled_exception(&self) -> bool {
         let mask = if (self.sr & SR_INT_ENABLE) != 0 { 0xfe } else { 0x80 };
         (self.exceptions & mask) != 0
+            || ((self.control_reg & CR_EXTERNAL_INT) != 0 && (self.sr & SR_EXT_INT_ENABLE) != 0)
     }
 
     /// Returns true if the DSP is currently parked in a fixed-point-verified pure
@@ -575,9 +577,14 @@ impl DspLle {
         self.verified_idle = None;
         let mut started_init = false;
 
+        let prev_ext_int = self.control_reg & CR_EXTERNAL_INT;
         if (val & CR_RESET) != 0 {
             self.reset_vector();
             val &= !CR_RESET;
+        } else {
+            // Preserve a latched pending external interrupt until the DSP accepts it
+            // with `SR_EXT_INT_ENABLE == 1` (Zelda ucode masks ext ints in critical sections).
+            val |= prev_ext_int;
         }
 
         // Clearing `CR_INIT` triggers the hardware boot DMA of init ucode from `0x0100_0000`.

@@ -1308,3 +1308,78 @@ fn dsp_state_round_trip_and_pinned_shape_hash() {
     assert_eq!(probe.failed(), None);
     assert_eq!(probe.shape_hash(), 0xea63_86ff_2085_cdc1);
 }
+
+#[test]
+fn lle_latched_external_int_survives_control_writes_and_fires_on_sbset() {
+    use crate::lle::{CR_EXTERNAL_INT, SR_EXT_INT_ENABLE, SR_INT_ENABLE};
+
+    let mut mem = TestMem::new();
+    let mut dsp = Dsp::new(DspMode::Lle);
+    dsp.lle.control_reg = CR_INIT;
+    dsp.lle.pc = 0x0100;
+    dsp.lle.sr = SR_INT_ENABLE; // SR_EXT_INT_ENABLE initially masked off
+
+    // 0x0100: NOP; 0x0101: SBSET #0x05 (sets SR bit 11 = SR_EXT_INT_ENABLE); 0x0102: NOP; 0x0103: HALT
+    dsp.lle.iram[0x0100] = 0x0000;
+    dsp.lle.iram[0x0101] = 0x1305;
+    dsp.lle.iram[0x0102] = 0x0000;
+    dsp.lle.iram[0x0103] = 0x0021;
+    // External interrupt vector 0x000e: LRI $AR2, #0xcafe; HALT
+    dsp.lle.iram[0x000e] = 0x0082;
+    dsp.lle.iram[0x000f] = 0xcafe;
+    dsp.lle.iram[0x0010] = 0x0021;
+    dsp.lle.invalidate_iram_cache();
+
+    // CPU asserts CR_EXTERNAL_INT while masked, then writes DSP_CONTROL again without bit 1.
+    dsp.write_mmio16(DSP_CONTROL, CR_INIT | CR_EXTERNAL_INT, 0, &mut mem);
+    assert_ne!(dsp.lle.control_reg & CR_EXTERNAL_INT, 0);
+    assert_eq!(dsp.lle.pc, 0x0100, "masked external int must not vector yet");
+    dsp.write_mmio16(DSP_CONTROL, CR_INIT | INT_DSP_MASK, 0, &mut mem);
+    assert_ne!(
+        dsp.lle.control_reg & CR_EXTERNAL_INT,
+        0,
+        "subsequent non-reset control write must preserve latched CR_EXTERNAL_INT"
+    );
+
+    // Run until SBSET re-enables SR_EXT_INT_ENABLE; vector 0x000e must fire immediately.
+    dsp.lle.run_cycles(20, &mut mem);
+    assert!(dsp.lle.is_halted());
+    assert_eq!(dsp.lle.ar[2], 0xcafe);
+    assert_eq!(dsp.lle.control_reg & CR_EXTERNAL_INT, 0);
+    assert_eq!(dsp.lle.sr & SR_EXT_INT_ENABLE, 0);
+}
+
+#[test]
+fn dtk_adpcm_resamples_between_48khz_and_32khz_and_outputs_directly_without_aid() {
+    let mut dsp = Dsp::new(DspMode::Lle);
+    // Power-on defaults: AIS = 48 kHz (AISFR=1), AID = 32 kHz (AIDFR=1).
+    assert_eq!(dsp.ai.ais_sample_rate(), AUDIO_48KHZ);
+    assert_eq!(dsp.ai.aid_sample_rate(), AUDIO_32KHZ);
+
+    let mut adpcm_block = [0u8; ONE_BLOCK_SIZE];
+    for b in &mut adpcm_block[4..] {
+        *b = 0x24;
+    }
+
+    // 3 blocks * 28 frames = 84 input frames @ 48 kHz -> exactly 56 output frames @ 32 kHz (112 i16).
+    for _ in 0..3 {
+        dsp.push_dtk_adpcm_block(&adpcm_block);
+    }
+    assert_eq!(dsp.dtk_fifo.len(), 56 * 2);
+
+    // When PSTAT=1 and Audio DMA is disabled, DTK emits directly to audio_out scaled by AI_VOLUME.
+    dsp.write_ai_mmio32(AI_VOLUME, 0x0000_ffff, 0);
+    dsp.write_ai_mmio32(AI_CONTROL, AICR_PSTAT | AICR_AISFR | AICR_AIDFR, 0);
+    dsp.audio_out.clear();
+    for _ in 0..3 {
+        dsp.push_dtk_adpcm_block(&adpcm_block);
+    }
+    assert_eq!(dsp.audio_out.len(), 56 * 2);
+    assert!(dsp.audio_out.iter().any(|&s| s != 0));
+
+    // Also verify 32 kHz AIS -> 48 kHz AID (2:3 upsampling): 28 input frames -> 42 output frames (84 i16).
+    dsp.write_ai_mmio32(AI_CONTROL, AICR_PSTAT, 0); // AISFR=0 (32 kHz), AIDFR=0 (48 kHz)
+    dsp.audio_out.clear();
+    dsp.push_dtk_adpcm_block(&adpcm_block);
+    assert_eq!(dsp.audio_out.len(), 42 * 2);
+}

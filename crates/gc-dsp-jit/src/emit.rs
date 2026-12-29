@@ -11,10 +11,10 @@
 use forge_jit_memory::CodeMemory;
 use gc_dsp::lle::ops::{DecodedInst, ExtOp, MainOp};
 use gc_dsp::lle::{
-    CR_HALT, DSP_REG_ACH0, DSP_REG_ACL0, DSP_REG_AR0, DSP_REG_AR3, DSP_REG_AXL0, DSP_REG_SR,
-    DspLle, SR_40_MODE_BIT, SR_100, SR_ARITH_ZERO, SR_CARRY, SR_CMP_MASK, SR_INT_ENABLE,
-    SR_LOGIC_ZERO, SR_MUL_MODIFY, SR_MUL_UNSIGNED, SR_OVER_S32, SR_OVERFLOW, SR_OVERFLOW_STICKY,
-    SR_SIGN, SR_TOP2BITS,
+    CR_EXTERNAL_INT, CR_HALT, DSP_REG_ACH0, DSP_REG_ACL0, DSP_REG_AR0, DSP_REG_AR3, DSP_REG_AXL0,
+    DSP_REG_SR, DspLle, SR_40_MODE_BIT, SR_100, SR_ARITH_ZERO, SR_CARRY, SR_CMP_MASK,
+    SR_EXT_INT_ENABLE, SR_INT_ENABLE, SR_LOGIC_ZERO, SR_MUL_MODIFY, SR_MUL_UNSIGNED, SR_OVER_S32,
+    SR_OVERFLOW, SR_OVERFLOW_STICKY, SR_SIGN, SR_TOP2BITS,
 };
 
 use crate::context::{
@@ -108,6 +108,15 @@ pub fn emit_trampolines(code_mem: &mut CodeMemory) -> Trampolines {
     a.jcc(Cc::Ne, l_exit_done);
     a.test_mi8(Reg::Rbp, OFF_IFX_EVENT, 1);
     a.jcc(Cc::Ne, l_exit_event);
+
+    // If CR_EXTERNAL_INT is latched and SR_EXT_INT_ENABLE is set, exit so `dsp.step`
+    // promotes and vectors the external interrupt bit-exact.
+    let l_no_ext = a.new_label();
+    a.test_mi16(Reg::Rbp, OFF_CONTROL_REG, CR_EXTERNAL_INT);
+    a.jcc(Cc::E, l_no_ext);
+    a.test_mi16(Reg::Rbp, OFF_SR, SR_EXT_INT_ENABLE);
+    a.jcc(Cc::Ne, l_exit_fallback);
+    a.bind(l_no_ext);
 
     // Fast exception check: if exceptions != 0, verify enabled mask (0xFE if SR_INT_ENABLE else 0x80).
     let l_no_exc = a.new_label();

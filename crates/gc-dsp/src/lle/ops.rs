@@ -3962,6 +3962,11 @@ fn run_straight_hw_loop(
 /// Executes a single DSP instruction using the pre-decoded cache.
 #[inline]
 pub fn step_one(dsp: &mut DspLle, dma: &mut dyn DmaMemory) {
+    if (dsp.control_reg & crate::lle::CR_EXTERNAL_INT) != 0
+        && (dsp.sr & crate::lle::SR_EXT_INT_ENABLE) != 0
+    {
+        dsp.check_external_interrupt();
+    }
     if dsp.has_enabled_exception() {
         dsp.check_exceptions();
     }
@@ -4039,7 +4044,7 @@ pub fn run_cycles(dsp: &mut DspLle, mut cycles: u64, dma: &mut dyn DmaMemory) {
     while cycles > 0 && !dsp.is_halted() {
         // Fast path 1: already parked in a fixed-point-verified pure idle wait loop.
         if let Some((loop_pc, loop_len)) = dsp.verified_idle
-            && (dsp.exceptions == 0 || !dsp.has_enabled_exception())
+            && !dsp.has_enabled_exception()
             && dsp.pc == loop_pc
         {
             let len = u64::from(loop_len);
@@ -4053,6 +4058,11 @@ pub fn run_cycles(dsp: &mut DspLle, mut cycles: u64, dma: &mut dyn DmaMemory) {
             }
         }
 
+        if (dsp.control_reg & crate::lle::CR_EXTERNAL_INT) != 0
+            && (dsp.sr & crate::lle::SR_EXT_INT_ENABLE) != 0
+        {
+            dsp.check_external_interrupt();
+        }
         if dsp.exceptions != 0 && dsp.has_enabled_exception() {
             dsp.check_exceptions();
         }
@@ -4080,7 +4090,7 @@ pub fn run_cycles(dsp: &mut DspLle, mut cycles: u64, dma: &mut dyn DmaMemory) {
         let max_len = inst.wait_meta & WAIT_LEN_MASK;
         if max_len != 0
             && dsp.verified_idle.is_none()
-            && (dsp.exceptions == 0 || !dsp.has_enabled_exception())
+            && !dsp.has_enabled_exception()
             && cycles >= 2
         {
             cycles = try_verify_idle_loop(dsp, pc, max_len, cycles, dma);
@@ -4571,6 +4581,9 @@ fn execute_main(
             if dsp.check_condition(opc) {
                 dsp.sr = dsp.pop_stack(StackReg::Data);
                 dsp.pc = dsp.pop_stack(StackReg::Call);
+                if (dsp.control_reg & crate::lle::CR_EXTERNAL_INT) != 0 {
+                    dsp.check_external_interrupt();
+                }
             }
         }
         MainOp::Call => {
@@ -4610,6 +4623,9 @@ fn execute_main(
         MainOp::Sbset => {
             let bit = (opc & 0x7) + 6;
             dsp.sr |= 1u16 << bit;
+            if (dsp.control_reg & crate::lle::CR_EXTERNAL_INT) != 0 {
+                dsp.check_external_interrupt();
+            }
         }
         MainOp::Srbith => match (opc >> 8) & 0x7 {
             2 => dsp.sr &= !SR_MUL_MODIFY,

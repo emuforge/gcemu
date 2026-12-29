@@ -840,3 +840,28 @@ fn variant_chain_overflow_to_generic_and_iram_invalidation_match_interpreter() {
     jit.run_cycles(&mut lle, 16, &mut mem);
     assert_eq!(lle, ref_lle, "post-invalidation variant mismatch");
 }
+
+#[test]
+fn dsp_jit_fires_latched_external_int_after_sbset_matching_interpreter() {
+    let mut mem = TestMem::new();
+    let mut lle = setup_base_lle();
+    lle.pc = 0x0100;
+    lle.sr = SR_40_MODE_BIT | SR_INT_ENABLE; // SR_EXT_INT_ENABLE initially masked off
+    lle.control_reg = CR_INIT | CR_EXTERNAL_INT;
+
+    // 0x0100: NOP; 0x0101: SBSET #0x05 (SR_EXT_INT_ENABLE); 0x0102: NOP; 0x0103: HALT
+    lle.iram[0x0100] = 0x0000;
+    lle.iram[0x0101] = 0x1305;
+    lle.iram[0x0102] = 0x0000;
+    lle.iram[0x0103] = 0x0021;
+    // External interrupt vector 0x000e: LRI $AR2, #0xbeef; HALT
+    lle.iram[0x000e] = 0x0082;
+    lle.iram[0x000f] = 0xbeef;
+    lle.iram[0x0010] = 0x0021;
+    lle.invalidate_iram_cache();
+
+    run_lockstep(&mut lle, &[20], &mut mem);
+    assert!(lle.is_halted());
+    assert_eq!(lle.ar[2], 0xbeef);
+    assert_eq!(lle.control_reg & CR_EXTERNAL_INT, 0);
+}

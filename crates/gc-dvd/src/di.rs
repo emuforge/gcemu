@@ -318,6 +318,8 @@ pub struct DvdInterface {
     dtk_next_block_at: Cycle,
     dtk_block_cycles: Cycle,
     dtk_reset_filter_pending: bool,
+    /// Mirrors `AI_CONTROL.PSTAT` (not savestate; refreshed by `CoreBus` before DI catch-up).
+    dtk_ai_playing: bool,
 }
 
 impl Default for DvdInterface {
@@ -370,6 +372,7 @@ impl DvdInterface {
             dtk_next_block_at: NEVER,
             dtk_block_cycles: DTK_BLOCK_CYCLES_48KHZ,
             dtk_reset_filter_pending: false,
+            dtk_ai_playing: true,
         }
     }
 
@@ -505,6 +508,12 @@ impl DvdInterface {
     pub const fn set_dtk_sample_rate(&mut self, sample_rate_hz: u32) {
         self.dtk_block_cycles =
             if sample_rate_hz == 32_000 { DTK_BLOCK_CYCLES_32KHZ } else { DTK_BLOCK_CYCLES_48KHZ };
+    }
+
+    /// Updates whether `AI_CONTROL.PSTAT` is active so DTK playback pauses cleanly
+    /// when AI streaming is paused (matching Dolphin `DVDInterface.cpp`).
+    pub const fn set_dtk_ai_playing(&mut self, playing: bool) {
+        self.dtk_ai_playing = playing;
     }
 
     /// Returns true if DTK audio streaming is currently active.
@@ -1157,6 +1166,9 @@ impl DvdInterface {
         drive: &mut Option<&mut dyn DiscDrive>,
         result: &mut DiCatchUpResult,
     ) {
+        if !self.dtk_ai_playing {
+            return;
+        }
         let track_end = self.dtk_current_start.saturating_add(u64::from(self.dtk_current_len));
         if self.dtk_audio_pos >= track_end {
             self.dtk_audio_pos = self.dtk_next_start;

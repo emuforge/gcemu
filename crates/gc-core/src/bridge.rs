@@ -548,6 +548,7 @@ impl CoreBus<'_, '_> {
                 EventKind::External => {
                     let t_di = self.profile.as_ref().map(|_| Instant::now());
                     self.di.set_dtk_sample_rate(self.dsp.ai.ais_sample_rate());
+                    self.di.set_dtk_ai_playing(self.dsp.ai.is_playing());
                     let drive = self.disc.as_mut().and_then(DiscImage::as_drive_mut);
                     let di_res = self.di.catch_up_with_dma(at, &mut self.bus.mem, drive);
                     self.apply_di_catch_up(di_res);
