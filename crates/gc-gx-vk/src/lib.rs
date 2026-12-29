@@ -1002,6 +1002,7 @@ impl VkBatchCollector<'_> {
         let Some((key, new_rgba)) = self.tex_cache.resolve_unit_for_draw(bp, mem1, unit) else {
             return;
         };
+        self.tex_cache.drain_evictions(&mut self.batch.evict_textures);
         let mode0 = bp.tex_units[unit].mode0;
         let wrap_s = (mode0 & 3) as u8;
         let wrap_t = ((mode0 >> 2) & 3) as u8;
@@ -4959,5 +4960,154 @@ mod tests {
         let bot_px = ((340 * 512 + 256) as usize) * 4;
         assert_eq!(&rgba[top_px..top_px + 4], &[220, 40, 30, 255], "top band mismatch");
         assert_eq!(&rgba[bot_px..bot_px + 4], &[30, 80, 230, 255], "bottom band mismatch");
+    }
+
+    #[test]
+    fn vulkan_multi_palette_c4_same_batch_preserves_distinct_tluts() {
+        let cfg = GxRenderConfig {
+            render_scale: 1,
+            deinterlace: DeinterlaceMode::Bob,
+            fxaa: false,
+            ..GxRenderConfig::default()
+        };
+        let Ok(mut vk_gx) = VulkanGxBackend::new(cfg) else {
+            return;
+        };
+        let mut mem1 = vec![0u8; 4 * 1024 * 1024];
+
+        // One 8x8 C4 texture at 0x0010_0000 filled with index 1 (0x11 per byte).
+        let tex_addr: u32 = 0x0010_0000;
+        mem1[tex_addr as usize..tex_addr as usize + 32].fill(0x11);
+
+        // Two RGB565 TLUTs in MEM1 loaded to the SAME TMEM offset 0 in the same batch:
+        // Palette A (0x0011_0000): index 1 = pure red (0xF800)
+        // Palette B (0x0011_0100): index 1 = pure blue (0x001F)
+        let pal_a_addr: u32 = 0x0011_0000;
+        let pal_b_addr: u32 = 0x0011_0100;
+        mem1[pal_a_addr as usize + 2..pal_a_addr as usize + 4]
+            .copy_from_slice(&0xF800u16.to_be_bytes());
+        mem1[pal_b_addr as usize + 2..pal_b_addr as usize + 4]
+            .copy_from_slice(&0x001Fu16.to_be_bytes());
+
+        let mut fifo = Vec::new();
+        let push_bp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_BP_REG);
+            fifo.extend_from_slice(&(((u32::from(r)) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+        let push_cp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_CP_REG);
+            fifo.push(r);
+            fifo.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_xf = |fifo: &mut Vec<u8>, addr: u16, words: &[u32]| {
+            fifo.push(opcode::LOAD_XF_REG);
+            fifo.extend_from_slice(&((words.len() as u16) - 1).to_be_bytes());
+            fifo.extend_from_slice(&addr.to_be_bytes());
+            for w in words {
+                fifo.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let f2u = f32::to_bits;
+
+        push_xf(
+            &mut fifo,
+            0x0000,
+            &[
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+            ],
+        );
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[f2u(1.0), f2u(0.0), f2u(1.0), f2u(0.0), f2u(1.0), f2u(0.0), 1],
+        );
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[0]);
+        push_xf(&mut fifo, xf::addr::NUM_TEX_GENS, &[1]);
+        push_xf(&mut fifo, xf::addr::TEX_MTX_INFO, &[5 << 7]); // direct tex0
+        push_cp(&mut fifo, 0x50, 1 << 9); // pos direct
+        push_cp(&mut fifo, 0x60, 1); // tex0 direct
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (1 << 21) | (4 << 22)); // f32 xyz, f32 st
+        push_bp(&mut fifo, bp::reg::GENMODE, 1); // 1 texgen, 1 TEV stage
+        push_bp(&mut fifo, bp::reg::ZMODE, 0);
+        push_bp(&mut fifo, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut fifo, bp::reg::SU_SSIZE, 7);
+        push_bp(&mut fifo, bp::reg::SU_SSIZE + 1, 7);
+        push_bp(&mut fifo, 0x80, 0); // TX_SETMODE0
+        push_bp(&mut fifo, 0x88, 7 | (7 << 10) | (8 << 20)); // 8x8 C4
+        push_bp(&mut fifo, 0x94, tex_addr >> 5); // TX_SETIMAGE3
+        push_bp(&mut fifo, 0x98, 1 << 10); // TX_SETTLUT: tmem_offset=0, fmt=RGB565 (1)
+        push_bp(&mut fifo, bp::reg::TREF, (1 << 6) | (7 << 7)); // tex0 enabled, texcoord0
+        // Stage 0: output TEXC (d = 8)
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            8 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (4 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+
+        let emit_quad = |fifo: &mut Vec<u8>, x0: f32, x1: f32| {
+            fifo.push(0x80);
+            fifo.extend_from_slice(&4u16.to_be_bytes());
+            for (x, y, u, v) in [
+                (x0, 1.0f32, 0.0f32, 0.0f32),
+                (x1, 1.0, 1.0, 0.0),
+                (x1, -1.0, 1.0, 1.0),
+                (x0, -1.0, 0.0, 1.0),
+            ] {
+                for c in [x, y, -0.5, u, v] {
+                    fifo.extend_from_slice(&c.to_be_bytes());
+                }
+            }
+        };
+
+        // Draw 1 (left half): load Palette A -> TMEM offset 0, draw red quad.
+        push_bp(&mut fifo, bp::reg::LOAD_TLUT_0, pal_a_addr >> 5);
+        push_bp(&mut fifo, bp::reg::LOAD_TLUT_1, 1 << 10); // tmem_offset=0, 1 line (32B)
+        emit_quad(&mut fifo, -1.0, 0.0);
+
+        // Draw 2 (right half): overwrite TMEM offset 0 with Palette B, draw blue quad.
+        push_bp(&mut fifo, bp::reg::LOAD_TLUT_0, pal_b_addr >> 5);
+        push_bp(&mut fifo, bp::reg::LOAD_TLUT_1, 1 << 10); // SAME tmem_offset=0!
+        emit_quad(&mut fifo, 0.0, 1.0);
+
+        // Copy EFB -> XFB
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 639 | (479 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0020_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, 1 << 14);
+
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w, h), (640, 480));
+        let left_px = (240 * 640 + 160) * 4;
+        let right_px = (240 * 640 + 480) * 4;
+        assert_eq!(
+            &rgba[left_px..left_px + 4],
+            &[255, 0, 0, 255],
+            "left quad must preserve Palette A (red) instead of being clobbered by Palette B"
+        );
+        assert_eq!(
+            &rgba[right_px..right_px + 4],
+            &[0, 0, 255, 255],
+            "right quad must sample Palette B (blue)"
+        );
     }
 }

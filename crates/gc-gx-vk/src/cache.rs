@@ -745,6 +745,10 @@ pub struct TextureKey {
     pub tlut_offset: u32,
     /// Raw TLUT format code.
     pub tlut_format_raw: u8,
+    /// 64-bit hash of the active TLUT bytes (`0` for non-paletted textures and EFB copies).
+    /// Keeps multi-palette textures sharing one MEM1 address and TMEM TLUT slot (such as
+    /// multi-layer packed fonts) independently cached across draws in the same batch.
+    pub tlut_hash: u64,
     /// True when texture resides in TMEM (`TX_SETIMAGE1[21]`).
     pub manual_tmem: bool,
     /// True when backed by a GPU-resident EFB-to-Texture copy (no CPU upload).
@@ -812,6 +816,7 @@ pub struct TextureCache {
     entries: FxHashMap<TextureKey, CachedTextureEntry>,
     efb_copies: FxHashMap<u32, EfbTexRecord>,
     gpu_sampled_efb_addrs: FxHashSet<u32>,
+    pending_evictions: Vec<TextureKey>,
     unit_fast: [UnitFastCache; 8],
     next_generation: u64,
     epoch: u64,
@@ -835,6 +840,7 @@ impl TextureCache {
             entries: FxHashMap::default(),
             efb_copies: FxHashMap::default(),
             gpu_sampled_efb_addrs: FxHashSet::default(),
+            pending_evictions: Vec::new(),
             unit_fast: [UnitFastCache::default(); 8],
             next_generation: 0,
             epoch: 1,
@@ -896,6 +902,7 @@ impl TextureCache {
         self.entries.clear();
         self.efb_copies.clear();
         self.gpu_sampled_efb_addrs.clear();
+        self.pending_evictions.clear();
         self.unit_fast = [UnitFastCache::default(); 8];
         self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
         self.bump_epoch();
@@ -942,6 +949,14 @@ impl TextureCache {
         });
     }
 
+    /// Drains any evicted paletted texture keys so the Vulkan worker can destroy
+    /// their stale `VkImage`s cleanly on a subsequent fence wait.
+    pub fn drain_evictions(&mut self, dst: &mut Vec<TextureKey>) {
+        if !self.pending_evictions.is_empty() {
+            dst.append(&mut self.pending_evictions);
+        }
+    }
+
     /// Registers a GPU-resident EFB-to-Texture copy at `dest_addr` so subsequent
     /// draws sampling `dest_addr` bind the VRAM image directly with zero PCIe readback.
     pub fn register_efb_copy(
@@ -962,6 +977,7 @@ impl TextureCache {
             format_raw: copy_format_raw,
             tlut_offset: 0,
             tlut_format_raw: 0,
+            tlut_hash: 0,
             manual_tmem: false,
             is_efb_copy: true,
         };
@@ -1076,6 +1092,8 @@ impl TextureCache {
         }
         // O(1) zero-hash fast path when already validated in the current epoch.
         let fmt = TextureFormat::from_raw(unit.format_raw())?;
+        let tlut_offset = unit.tlut_tmem_addr() as u32;
+        let tlut_hash = compute_tlut_hash(bp, fmt, tlut_offset);
         let key = TextureKey {
             addr: if manual { unit.tmem_even_addr() as u32 } else { unit.image_base_addr() },
             odd_addr: if manual && fmt == TextureFormat::Rgba8 {
@@ -1086,8 +1104,9 @@ impl TextureCache {
             width: unit.width() as u16,
             height: unit.height() as u16,
             format_raw: unit.format_raw(),
-            tlut_offset: unit.tlut_tmem_addr() as u32,
+            tlut_offset,
             tlut_format_raw: unit.tlut_format_raw(),
+            tlut_hash,
             manual_tmem: manual,
             is_efb_copy: false,
         };
@@ -1121,14 +1140,17 @@ impl TextureCache {
         let addr = if manual { unit.tmem_even_addr() as u32 } else { unit.image_base_addr() };
         let odd_addr =
             if manual && fmt == TextureFormat::Rgba8 { unit.tmem_odd_addr() as u32 } else { 0 };
+        let tlut_offset = unit.tlut_tmem_addr() as u32;
+        let tlut_hash = compute_tlut_hash(bp, fmt, tlut_offset);
         let key = TextureKey {
             addr,
             odd_addr,
             width: unit.width() as u16,
             height: unit.height() as u16,
             format_raw: unit.format_raw(),
-            tlut_offset: unit.tlut_tmem_addr() as u32,
+            tlut_offset,
             tlut_format_raw: unit.tlut_format_raw(),
+            tlut_hash,
             manual_tmem: manual,
             is_efb_copy: false,
         };
@@ -1173,19 +1195,40 @@ impl TextureCache {
         };
 
         let tlut_slice = &bp.tmem[(tlut_off as usize).min(bp.tmem.len())..];
-        let tlut_hash_len = match fmt {
-            TextureFormat::C4 => 32,
-            TextureFormat::C8 => 512,
-            TextureFormat::C14X2 => 32768,
-            _ => 0,
-        };
         let mut hash = fast_hash64(src_slice);
         if is_split_rgba8 {
             hash = fast_hash64_extend(hash, src_gb_slice);
         }
-        if tlut_hash_len > 0 {
-            let t_end = tlut_hash_len.min(tlut_slice.len());
-            hash = fast_hash64_extend(hash, &tlut_slice[..t_end]);
+        if key.tlut_hash != 0 {
+            hash ^= key.tlut_hash.rotate_left(17);
+        }
+
+        // Bound stale palette variants per source texture so animated-palette effects
+        // never grow VRAM unboundedly while multi-layer fonts keep all active palettes cached.
+        if key.tlut_hash != 0 && !self.entries.contains_key(&key) {
+            let mut same_src_count = 0usize;
+            let mut oldest_stale: Option<(TextureKey, u64)> = None;
+            for (&k, e) in &self.entries {
+                if k.addr == key.addr
+                    && k.width == key.width
+                    && k.height == key.height
+                    && k.format_raw == key.format_raw
+                    && k.manual_tmem == key.manual_tmem
+                {
+                    same_src_count += 1;
+                    if e.validated_epoch != self.epoch
+                        && oldest_stale.is_none_or(|(_, g)| e.generation < g)
+                    {
+                        oldest_stale = Some((k, e.generation));
+                    }
+                }
+            }
+            if same_src_count >= 16
+                && let Some((evict_key, _)) = oldest_stale
+            {
+                self.entries.remove(&evict_key);
+                self.pending_evictions.push(evict_key);
+            }
         }
 
         match self.entries.entry(key) {
@@ -1362,6 +1405,19 @@ fn fast_hash64_extend(mut h: u64, bytes: &[u8]) -> u64 {
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     h ^= h >> 33;
     h
+}
+
+#[inline]
+fn compute_tlut_hash(bp: &BpState, fmt: TextureFormat, tlut_off: u32) -> u64 {
+    let tlut_len = match fmt {
+        TextureFormat::C4 => 32,
+        TextureFormat::C8 => 512,
+        TextureFormat::C14X2 => 32768,
+        _ => return 0,
+    };
+    let start = (tlut_off as usize).min(bp.tmem.len());
+    let end = start.saturating_add(tlut_len).min(bp.tmem.len());
+    fast_hash64(&bp.tmem[start..end]).max(1)
 }
 
 #[inline]

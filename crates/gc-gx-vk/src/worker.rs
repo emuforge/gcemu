@@ -303,6 +303,7 @@ pub(crate) struct GxFrameBatch {
     pub(crate) draws: Vec<GpuDrawCall>,
     pub(crate) ops: Vec<GxBatchOp>,
     pub(crate) texture_uploads: Vec<TextureUpload>,
+    pub(crate) evict_textures: Vec<TextureKey>,
     pub(crate) efb_copy_count: usize,
 }
 
@@ -344,6 +345,7 @@ impl GxFrameBatch {
             draws: Vec::with_capacity(512),
             ops: Vec::with_capacity(512),
             texture_uploads: Vec::with_capacity(64),
+            evict_textures: Vec::new(),
             efb_copy_count: 0,
         })
     }
@@ -357,11 +359,12 @@ impl GxFrameBatch {
         self.draws.clear();
         self.ops.clear();
         self.texture_uploads.clear();
+        self.evict_textures.clear();
         self.efb_copy_count = 0;
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.ops.is_empty() && self.texture_uploads.is_empty()
+        self.ops.is_empty() && self.texture_uploads.is_empty() && self.evict_textures.is_empty()
     }
 
     /// Interns `key` into this batch's deduplicated pipeline-key table and returns its index.
@@ -1555,6 +1558,28 @@ impl GpuWorker {
         slot_idx: usize,
         batch: &GxFrameBatch,
     ) -> Result<(), String> {
+        let mut evicted_any = false;
+        for &ev_key in &batch.evict_textures {
+            if let Some(old) = self.gpu_textures.remove(&ev_key) {
+                self.slots[slot_idx].deferred_destroy_images.push(old);
+                evicted_any = true;
+            }
+        }
+        if evicted_any {
+            self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
+            let sd = &mut self.slab_descs[batch.slab_id];
+            // SAFETY: `batch` is idle and no draw in this batch has bound from `ds_gfx_pool` yet.
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_descriptor_pool(sd.ds_gfx_pool, vk::DescriptorPoolResetFlags::empty())
+                    .map_err(|e| format!("reset_descriptor_pool(evict) failed: {e}"))?;
+            }
+            sd.ds_gfx_cache.clear();
+            sd.ds_gfx_allocs = 0;
+            sd.last_bound = None;
+            sd.ds_view_epoch = self.tex_view_epoch;
+        }
         if batch.texture_uploads.is_empty() {
             return Ok(());
         }
