@@ -142,12 +142,6 @@ impl BlockCompiler {
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
 
         if self.fastmem_active() {
-            let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
-                || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
-            if !skip_high {
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ns, slow_lbl);
-            }
             let skip_align = known_ea.is_some_and(|ea| (ea & 3) == 0)
                 || (!indexed && ra != 0 && self.gpr.is_aligned4(ra) && (simm & 3) == 0);
             if !skip_align {
@@ -158,6 +152,12 @@ impl BlockCompiler {
 
             let fault_stub_lbl = self.a.label();
             let resume_lbl = self.a.label();
+            let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
+                || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
+            if !skip_high {
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ns, fault_stub_lbl);
+            }
             let fault_offset = self.a.len();
             if double {
                 if self.cfg.has_movbe {
@@ -254,12 +254,12 @@ impl BlockCompiler {
         if update {
             let r_ra = self.gpr.lock_write(&mut self.a, ra, &gpr_nu);
             self.a.mov32_rr(r_ra, Reg::Rax);
-            if self.fastmem_active() {
+            if self.fastmem_active() && known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
                 self.gpr.mark_high_base(ra);
             }
             self.gpr.mark_aligned4(ra);
         } else if !indexed && ra != 0 {
-            if self.fastmem_active() {
+            if self.fastmem_active() && known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
                 self.gpr.mark_high_base(ra);
             }
             if (simm & 3) == 0 {
@@ -328,12 +328,6 @@ impl BlockCompiler {
             let fault_stub_lbl = self.a.label();
 
             if base_disp.is_none() {
-                let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
-                    || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
-                if !skip_high {
-                    self.a.test32_rr(Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ns, slow_lbl);
-                }
                 let skip_align = known_ea.is_some_and(|ea| (ea & 3) == 0)
                     || (!indexed && ra != 0 && self.gpr.is_aligned4(ra) && (simm & 3) == 0);
                 if !skip_align {
@@ -382,6 +376,15 @@ impl BlockCompiler {
                 }
             }
 
+            if base_disp.is_none() {
+                let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
+                    || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
+                if !skip_high {
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ns, fault_stub_lbl);
+                }
+            }
+
             let fault_offset = self.a.len();
             if double {
                 if self.cfg.has_movbe {
@@ -423,10 +426,14 @@ impl BlockCompiler {
             if update {
                 let r_ra = self.gpr.lock_write(&mut self.a, ra, &gpr_nu);
                 self.a.mov32_rr(r_ra, Reg::Rax);
-                self.gpr.mark_high_base(ra);
+                if known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
+                    self.gpr.mark_high_base(ra);
+                }
                 self.gpr.mark_aligned4(ra);
             } else if !indexed && ra != 0 {
-                self.gpr.mark_high_base(ra);
+                if known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
+                    self.gpr.mark_high_base(ra);
+                }
                 if (simm & 3) == 0 {
                     self.gpr.mark_aligned4(ra);
                 }

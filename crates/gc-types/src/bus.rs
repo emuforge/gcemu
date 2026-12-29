@@ -59,6 +59,13 @@ pub trait Bus {
     /// external interrupt line for the Gekko CPU (`MSR.EE`).
     fn external_irq_pending(&self) -> bool;
 
+    /// Returns the Gekko cycle of the earliest scheduled peripheral event on this
+    /// bus (`Cycle::MAX` when no earlier dynamic deadline applies).
+    #[inline]
+    fn next_event_cycle(&self) -> Cycle {
+        Cycle::MAX
+    }
+
     /// Promotes MEM1 into a 4 GiB hardware fastmem virtual address arena
     /// (aliasing 24 MiB MEM1 at `0x0000_0000`, `0x8000_0000`, and `0xC000_0000`)
     /// and returns its base pointer when supported on the current host.

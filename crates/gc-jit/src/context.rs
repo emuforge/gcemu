@@ -309,6 +309,13 @@ impl DispatchEntry {
     }
 }
 
+/// Number of entries in the JIT's direct-mapped software DTLB caches (256 x 4 KiB = 1 MiB).
+pub const DTLB_LEN: usize = 256;
+/// Bitmask for indexing [`DTLB_LEN`].
+pub const DTLB_MASK: u32 = (DTLB_LEN as u32) - 1;
+/// Invalid virtual-page tag sentinel (`0xFFFF_FFFF`, never matches `ea & 0xFFFF_F000`).
+pub const DTLB_INVALID: u32 = 0xFFFF_FFFF;
+
 /// Runtime execution context pinned in `RBP` (`x86_64`) or `X19` (`AArch64`).
 ///
 /// All hot fields sit within the first 128 bytes so `x86_64` uses compact
@@ -412,6 +419,8 @@ pub struct JitContext {
     pub mmio_val: u32,
     /// Type-erased `&mut B` (`B: Bus`) pointer valid during `run_slice_native`.
     pub bus_ptr: *mut (),
+    /// Type-erased `&mut Gekko` pointer valid during `run_slice_native` (for MMU TLB misses).
+    pub cpu_ptr: *mut (),
     /// Permanent ABI trampoline saving/restoring cached host regs around `mmio_read_fn`.
     pub mmio_read_tramp: *const u8,
     /// Permanent ABI trampoline saving/restoring cached host regs around `mmio_write_fn`.
@@ -424,10 +433,18 @@ pub struct JitContext {
     pub mmio_read_fn: *const (),
     /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMIO write helper.
     pub mmio_write_fn: *const (),
+    /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMU read helper.
+    pub mmu_read_fn: *const (),
+    /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMU write helper.
+    pub mmu_write_fn: *const (),
     /// Embedded 16-byte aligned SSE2/AVX FP constant table directly addressable off `RBP`.
     pub fp_consts: FpConsts,
     /// Inline 4 KiB (+32B headroom) Write Gather Pipe staging buffer (drained into `Bus`).
     pub wgp_buf: [u8; WGP_STAGING_BUF_LEN],
+    /// Direct-mapped 256-entry read DTLB (`[vpage_tag, phys_page]`) for paged MEM1 loads (`0x7xxx_xxxx`).
+    pub dtlb_r: [[u32; 2]; DTLB_LEN],
+    /// Direct-mapped 256-entry write DTLB (`[vpage_tag, phys_page]`, clean non-code MEM1 pages only).
+    pub dtlb_w: [[u32; 2]; DTLB_LEN],
 }
 
 const _: () = {
@@ -483,14 +500,19 @@ impl Default for JitContext {
             mmio_fast_ok: 0,
             mmio_val: 0,
             bus_ptr: core::ptr::null_mut(),
+            cpu_ptr: core::ptr::null_mut(),
             mmio_read_tramp: core::ptr::null(),
             mmio_write_tramp: core::ptr::null(),
             l2_smc_tramp: core::ptr::null(),
             locked_l1_ptr: core::ptr::null_mut(),
             mmio_read_fn: core::ptr::null(),
             mmio_write_fn: core::ptr::null(),
+            mmu_read_fn: core::ptr::null(),
+            mmu_write_fn: core::ptr::null(),
             fp_consts: FP_CONSTS,
             wgp_buf: [0; WGP_STAGING_BUF_LEN],
+            dtlb_r: [[DTLB_INVALID, 0]; DTLB_LEN],
+            dtlb_w: [[DTLB_INVALID, 0]; DTLB_LEN],
         }
     }
 }

@@ -20,7 +20,7 @@ use gc_cpu::regs::{Fpr, cr_bits, fpscr_bits, hid0_bits, msr_bits, spr, xer_bits}
 
 pub use crate::analyze::MAX_BLOCK_INSNS;
 use crate::analyze::{BlockAnalysis, can_fuse_cr_branch};
-use crate::context::{DISPATCH_MASK, DispatchEntry, FpConsts, JitContext, exit_reason};
+use crate::context::{DISPATCH_MASK, DTLB_MASK, DispatchEntry, FpConsts, JitContext, exit_reason};
 use crate::regcache::{FprCache, GprCache, RegFlushSnapshot};
 use crate::x64::{Asm, Cc, JmpPatch, Label, Reg, Xmm};
 
@@ -383,13 +383,18 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, us
         a.xor32_rr(Reg::Rdx, Reg::Rdx);
         a.ret();
 
-        // Polymorphic MEM1 load on an already-backpatched site.
+        // Polymorphic MEM1 load on an already-backpatched site, plus inline software DTLB
+        // + C-ABI MMU fallback for paged virtual memory (`0x7xxx_xxxx`).
         a.bind(check_mem1);
+        let dtlb_read = a.label();
+        let mmu_read_call = a.label();
+        let mem1_phys_ready = a.label();
         a.test32_rr(Reg::Rax, Reg::Rax);
-        a.jcc(Cc::Ns, slow_ret);
+        a.jcc(Cc::Ns, dtlb_read);
         a.mov32_rr(Reg::Rdx, Reg::Rax);
         a.and32_ri(Reg::Rdx, 0xBFFF_FFFF);
         a.add32_ri(Reg::Rdx, 0x8000_0000u32 as i32);
+        a.bind(mem1_phys_ready);
         a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_len) as i32);
         let m1_b = a.label();
         let m1_w = a.label();
@@ -424,6 +429,41 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, us
         a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
         a.mov32_rm_sib(Reg::Rax, Reg::Rax, Reg::Rdx);
         a.bswap32(Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // Direct-mapped 256-entry software DTLB lookup (`dtlb_r[(ea >> 12) & 0xFF]`).
+        a.bind(dtlb_read);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.shr32_ri(Reg::Rdx, 12);
+        a.and32_ri(Reg::Rdx, DTLB_MASK);
+        a.mov32_rm_sib_scale8_disp(
+            Reg::Rax,
+            Reg::Rbp,
+            Reg::Rdx,
+            offset_of!(JitContext, dtlb_r) as i32,
+        );
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, mmu_read_call);
+        a.xor32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+        a.cmp32_ri(Reg::Rax, 0xFFC);
+        a.jcc(Cc::A, mmu_read_call);
+        a.mov32_rm_sib_scale8_disp(
+            Reg::Rdx,
+            Reg::Rbp,
+            Reg::Rdx,
+            (offset_of!(JitContext, dtlb_r) + 4) as i32,
+        );
+        a.or32_rr(Reg::Rdx, Reg::Rax);
+        a.jmp(mem1_phys_ready);
+
+        // Software DTLB miss: call `jit_mmu_read(ctx, raw_ea, kind, now)`.
+        a.bind(mmu_read_call);
+        a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        emit_c_abi_call(&mut a, offset_of!(JitContext, mmu_read_fn) as i32, false);
+        a.cmp64_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, slow_ret);
         a.xor32_rr(Reg::Rdx, Reg::Rdx);
         a.ret();
 
@@ -496,6 +536,8 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, us
         a.bind(not_l1);
         let chk_real_w = a.label();
         let mmio_w_range_ok = a.label();
+        let dtlb_write = a.label();
+        let mmu_write_call = a.label();
         a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mmio_fast_ok) as i32);
         a.cmp32_ri(Reg::Rdx, 2);
         a.jcc(Cc::Ne, chk_real_w);
@@ -503,15 +545,15 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, us
         a.and32_ri(Reg::Rdx, 0xFFFF_8000);
         a.cmp32_ri(Reg::Rdx, 0xCC00_0000u32 as i32);
         a.jcc(Cc::E, mmio_w_range_ok);
-        a.jmp(slow_pop);
+        a.jmp(dtlb_write);
 
         a.bind(chk_real_w);
         a.cmp32_ri(Reg::Rdx, 1);
-        a.jcc(Cc::Ne, slow_pop);
+        a.jcc(Cc::Ne, dtlb_write);
         a.mov32_rr(Reg::Rdx, Reg::Rax);
         a.and32_ri(Reg::Rdx, 0xFFFF_8000);
         a.cmp32_ri(Reg::Rdx, 0x0C00_0000u32 as i32);
-        a.jcc(Cc::Ne, slow_pop);
+        a.jcc(Cc::Ne, dtlb_write);
 
         a.bind(mmio_w_range_ok);
         a.cmp32_ri(Reg::Rcx, 1);
@@ -538,6 +580,67 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, us
         a.test64_rr(Reg::Rax, Reg::Rax);
         a.jcc(Cc::S, irq_nopop);
         a.sub64_rr(Reg::R14, Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // 3. Direct-mapped 256-entry write DTLB (`dtlb_w[(ea >> 12) & 0xFF]`, clean non-code MEM1 pages).
+        a.bind(dtlb_write);
+        a.mov32_rr(Reg::Rdx, Reg::Rax);
+        a.shr32_ri(Reg::Rdx, 12);
+        a.and32_ri(Reg::Rdx, DTLB_MASK);
+        a.mov32_rm_sib_scale8_disp(
+            Reg::Rax,
+            Reg::Rbp,
+            Reg::Rdx,
+            offset_of!(JitContext, dtlb_w) as i32,
+        );
+        a.cmp32_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, mmu_write_call);
+        a.xor32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+        a.cmp32_ri(Reg::Rax, 0xFFC);
+        a.jcc(Cc::A, mmu_write_call);
+        a.mov32_rm_sib_scale8_disp(
+            Reg::Rdx,
+            Reg::Rbp,
+            Reg::Rdx,
+            (offset_of!(JitContext, dtlb_w) + 4) as i32,
+        );
+        a.or32_rr(Reg::Rdx, Reg::Rax);
+        a.mov64_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+        let dw_b = a.label();
+        let dw_w = a.label();
+        a.cmp32_ri(Reg::Rcx, 4);
+        a.jcc(Cc::E, dw_w);
+        a.cmp32_ri(Reg::Rcx, 1);
+        a.jcc(Cc::E, dw_b);
+        a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.rol16_8(Reg::Rcx);
+        a.mov16_mr_sib(Reg::Rax, Reg::Rdx, Reg::Rcx);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(dw_b);
+        a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.mov8_mr_sib(Reg::Rax, Reg::Rdx, Reg::Rcx);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+        a.bind(dw_w);
+        a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, mmio_val) as i32);
+        a.bswap32(Reg::Rcx);
+        a.mov32_mr_sib(Reg::Rax, Reg::Rdx, Reg::Rcx);
+        a.add64_ri(Reg::Rsp, 8);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        // Write DTLB miss: call `jit_mmu_write(ctx, raw_ea, size, now)`.
+        a.bind(mmu_write_call);
+        a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        emit_c_abi_call(&mut a, offset_of!(JitContext, mmu_write_fn) as i32, true);
+        a.add64_ri(Reg::Rsp, 8);
+        a.cmp64_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, slow_nopop);
         a.xor32_rr(Reg::Rdx, Reg::Rdx);
         a.ret();
 
@@ -2100,12 +2203,13 @@ impl BlockCompiler {
                 (slow_lbl, None)
             };
 
-            // Prevent `0x0000_xxxx` alias hit when `MSR.DR == 1`.
+            // Prevent `0x0000_xxxx` alias hit when `MSR.DR == 1`; route `< 0x8000_0000`
+            // directly to `stub_lbl` (software DTLB / MMU helper) when available.
             let skip_high_check = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
                 || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
             if !skip_high_check {
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ns, slow_lbl);
+                self.a.jcc(Cc::Ns, stub_lbl);
             }
 
             let fault_offset = self.a.len();
@@ -2148,9 +2252,15 @@ impl BlockCompiler {
             if update {
                 let r_ra = self.gpr.lock_write(&mut self.a, ra, &next_use);
                 self.a.mov32_rr(r_ra, Reg::Rax);
-                self.gpr.mark_high_base(ra);
-            } else if !indexed && ra != 0 && rd != ra {
-                // Non-faulting `[r_a + simm]` proves `r_a` is inside a high MEM1 BAT region!
+                if !can_be_mmio || known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
+                    self.gpr.mark_high_base(ra);
+                }
+            } else if !indexed
+                && ra != 0
+                && rd != ra
+                && (!can_be_mmio || known_ea.is_some_and(|ea| ea >= 0x8000_0000))
+            {
+                // Non-faulting `[r_a + simm]` without DTLB stub proves `r_a` is in a high BAT region!
                 self.gpr.mark_high_base(ra);
             }
             return LowerOutcome::Continue;
@@ -2274,12 +2384,15 @@ impl BlockCompiler {
             let fault_stub_lbl = self.a.label();
             let resume_lbl = self.a.label();
 
+            let can_be_mmio_or_wgp = !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
+            let low_ea_target =
+                if can_be_mmio_or_wgp && !byte_reversed { fault_stub_lbl } else { slow_lbl };
             if base_disp.is_none() {
                 let skip_high_check = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
                     || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
                 if !skip_high_check {
                     self.a.test32_rr(Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ns, slow_lbl);
+                    self.a.jcc(Cc::Ns, low_ea_target);
                 }
             }
 
@@ -2328,7 +2441,6 @@ impl BlockCompiler {
             });
             self.a.bind(resume_lbl);
 
-            let can_be_mmio_or_wgp = !matches!(ra, 1 | 2 | 13) && (indexed || ra != 0);
             self.fastmem_store_stubs.push(FastmemStoreStub {
                 stub_label: fault_stub_lbl,
                 resume_label: resume_lbl,
@@ -2349,8 +2461,16 @@ impl BlockCompiler {
             if update {
                 let r_ra = self.gpr.lock_write(&mut self.a, ra, &next_use);
                 self.a.mov32_rr(r_ra, Reg::Rax);
-                self.gpr.mark_high_base(ra);
-            } else if !indexed && ra != 0 {
+                if !(can_be_mmio_or_wgp && !byte_reversed)
+                    || known_ea.is_some_and(|ea| ea >= 0x8000_0000)
+                {
+                    self.gpr.mark_high_base(ra);
+                }
+            } else if !indexed
+                && ra != 0
+                && (!(can_be_mmio_or_wgp && !byte_reversed)
+                    || known_ea.is_some_and(|ea| ea >= 0x8000_0000))
+            {
                 self.gpr.mark_high_base(ra);
             }
             return LowerOutcome::Continue;
@@ -4462,15 +4582,16 @@ impl BlockCompiler {
                 self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
             } else {
                 // Non-MMIO-trampoline store (FP/PS or byte-reversed int): handle 16 KiB Locked L1
-                // Data Cache (`0xE000_0000..=0xE000_3FFF`) directly without SMC checks.
+                // Data Cache (`0xE000_0000..=0xE000_3FFF`) and inline `dtlb_w` for paged MEM1.
+                let check_dtlb_w = self.a.label();
                 self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
                 self.a.test64_rr(Reg::Rdx, Reg::Rdx);
-                self.a.jcc(Cc::E, stub.slow_label);
+                self.a.jcc(Cc::E, check_dtlb_w);
                 self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rax);
                 self.a.and32_ri(Reg::Rcx, 0xFFFF_C000);
                 self.a.cmp32_ri(Reg::Rcx, 0xE000_0000u32 as i32);
-                self.a.jcc(Cc::Ne, stub.slow_label);
+                self.a.jcc(Cc::Ne, check_dtlb_w);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rax);
                 self.a.and32_ri(Reg::Rcx, 0x3FFF);
                 if size > 1 {
@@ -4482,6 +4603,45 @@ impl BlockCompiler {
                     Reg::Rdx,
                     Reg::Rcx,
                     offset_of!(JitContext, locked_l1_ptr) as i32,
+                    stub.kind,
+                    stub.slow_label,
+                    has_movbe,
+                );
+                if stub.update {
+                    self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                }
+                self.a.jmp(stub.resume_label);
+
+                // Inline `dtlb_w` hit for paged FP/PS stores (e.g. `stfs`/`stfd` on `0x7Fxx_xxxx`).
+                self.a.bind(check_dtlb_w);
+                self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+                self.a.shr32_ri(Reg::Rdx, 12);
+                self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+                self.a.mov32_rm_sib_scale8_disp(
+                    Reg::Rcx,
+                    Reg::Rbp,
+                    Reg::Rdx,
+                    offset_of!(JitContext, dtlb_w) as i32,
+                );
+                self.a.cmp32_ri(Reg::Rcx, -1);
+                self.a.jcc(Cc::E, stub.slow_label);
+                self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+                self.a.cmp32_ri(Reg::Rcx, (4096 - size) as i32);
+                self.a.jcc(Cc::A, stub.slow_label);
+                self.a.mov32_rm_sib_scale8_disp(
+                    Reg::Rdx,
+                    Reg::Rbp,
+                    Reg::Rdx,
+                    (offset_of!(JitContext, dtlb_w) + 4) as i32,
+                );
+                self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+                self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+                emit_store_payload_to_mem1(
+                    &mut self.a,
+                    Reg::Rdx,
+                    Reg::Rcx,
+                    offset_of!(JitContext, mem1_ptr) as i32,
                     stub.kind,
                     stub.slow_label,
                     has_movbe,
@@ -4536,14 +4696,17 @@ impl BlockCompiler {
 
             if stub.check_mem1 {
                 self.a.bind(check_mem1_lbl);
+                let fp_dtlb_r = self.a.label();
+                let fp_mem1_ready = self.a.label();
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ns, stub.slow_label);
+                self.a.jcc(Cc::Ns, fp_dtlb_r);
                 self.a.mov32_rr(Reg::Rcx, Reg::Rax);
                 self.a.and32_ri(Reg::Rcx, 0xBFFF_FFFF);
                 self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
                 let max_start = mem1_len.saturating_sub(stub.size - 1);
                 self.a.cmp32_ri(Reg::Rcx, max_start as i32);
                 self.a.jcc(Cc::Ae, stub.slow_label);
+                self.a.bind(fp_mem1_ready);
                 self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
                 if stub.size == 8 {
                     if stub.use_movbe {
@@ -4557,6 +4720,31 @@ impl BlockCompiler {
                     self.a.mov32_rm_sib(Reg::Rdx, Reg::Rdx, Reg::Rcx);
                 }
                 self.a.jmp(stub.resume_label);
+
+                // Inline `dtlb_r` lookup for paged FP/PS loads (`lfs`/`lfd`/`psq_l` on `0x7Fxx_xxxx`).
+                self.a.bind(fp_dtlb_r);
+                self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+                self.a.shr32_ri(Reg::Rdx, 12);
+                self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+                self.a.mov32_rm_sib_scale8_disp(
+                    Reg::Rcx,
+                    Reg::Rbp,
+                    Reg::Rdx,
+                    offset_of!(JitContext, dtlb_r) as i32,
+                );
+                self.a.cmp32_ri(Reg::Rcx, -1);
+                self.a.jcc(Cc::E, stub.slow_label);
+                self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+                self.a.cmp32_ri(Reg::Rcx, (4096 - stub.size) as i32);
+                self.a.jcc(Cc::A, stub.slow_label);
+                self.a.mov32_rm_sib_scale8_disp(
+                    Reg::Rdx,
+                    Reg::Rbp,
+                    Reg::Rdx,
+                    (offset_of!(JitContext, dtlb_r) + 4) as i32,
+                );
+                self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+                self.a.jmp(fp_mem1_ready);
             }
         }
 

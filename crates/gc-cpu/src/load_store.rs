@@ -408,7 +408,7 @@ impl Gekko {
         }
         let ea = self.gpr[decode::rb(inst)];
         self.invalidate_tlb_entry(ea);
-        self.jit_inval_all = true;
+        self.jit_inval_tlb_sets |= 1u64 << ((ea >> 12) & 0x3F);
     }
 
     pub(crate) fn op_tlbsync(&mut self) {

@@ -1096,6 +1096,11 @@ impl Bus for CoreBus<'_, '_> {
     }
 
     #[inline]
+    fn next_event_cycle(&self) -> Cycle {
+        self.next_event()
+    }
+
+    #[inline]
     fn mem1(&self) -> &[u8] {
         &self.bus.mem.mem1
     }

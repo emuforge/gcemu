@@ -1023,6 +1023,12 @@ impl Asm {
         self.modrm_rr(src.lo(), dst.lo());
     }
 
+    pub fn xor32_rm(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.rex(0, dst.hi(), 0, base.hi());
+        self.push(0x33);
+        self.modrm_mem(dst.lo(), base, disp);
+    }
+
     pub fn xor32_ri(&mut self, dst: Reg, imm: u32) {
         self.rex(0, 0, 0, dst.hi());
         if (imm as i32) >= -128 && (imm as i32) <= 127 {

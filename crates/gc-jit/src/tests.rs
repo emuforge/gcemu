@@ -2380,3 +2380,94 @@ fn locked_l1_fp_ps_fastmem_and_quantized_stubs_match_interpreter_without_poisoni
         "HID2.LCE == 0 must not serve Locked L1 directly from fastmem"
     );
 }
+
+#[test]
+fn paged_mmu_dtlb_and_targeted_tlbie_match_interpreter() {
+    // Map virtual 0x7FC0_0000 -> physical 0x0010_0000 via SR7 + hashed PTE in MEM1,
+    // run integer + FP loads/stores and `tlbie` remapping to physical 0x0010_1000,
+    // and verify the JIT matches the interpreter bit-for-bit without wiping IBAT blocks.
+    let mut bus = JitTestBus::new(0x0020_0000);
+    let mut cpu = cpu_at(0x8000_1000);
+    cpu.msr = msr_bits::IR | msr_bits::DR | msr_bits::FP;
+    // Standard 24 MiB GameCube IBAT0/DBAT0 + 0xC000_0000 DBAT1.
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.rebuild_bats();
+
+    // Configure SR7 (VSID = 7) and 64 KiB page table at physical 0x0002_0000 (`SDR1 = 0x0002_0000`).
+    let vsid = 7u32;
+    cpu.sr[7] = vsid;
+    cpu.spr[spr::SDR1] = 0x0002_0000;
+    cpu.update_sdr1();
+
+    let ea = 0x7FC0_0000u32;
+    let page_idx = (ea >> 12) & 0xFFFF;
+    let api = (ea >> 22) & 0x3F;
+    let hash = (vsid ^ page_idx) & 0x3FF; // 64 KiB HTAB -> 1024 PTEGs
+    let pte_addr = 0x0002_0000 + (hash << 6);
+    let pte0 = 0x8000_0000 | (vsid << 7) | api;
+    let pte1_page_a = 0x0010_0000 | 0x182; // R=1, C=1, PP=10 (R/W)
+    let pte1_page_b = 0x0010_1000 | 0x182;
+
+    bus.write32(pte_addr, pte0, 0);
+    bus.write32(pte_addr + 4, pte1_page_a, 0);
+    bus.write32(0x0010_0000, 0xDEAD_BEEF, 0);
+    bus.write32(0x0010_0004, 0x3F80_0000, 0); // 1.0f
+    bus.write32(0x0010_1000, 0xCAFE_BABE, 0);
+    bus.write32(0x0010_1004, 0x4000_0000, 0); // 2.0f
+
+    // Program at 0x8000_1000:
+    //   lwz r4, 0(r3)         # load from page A (populates dtlb_r)
+    //   lwz r5, 0(r3)         # dtlb_r hit!
+    //   lfs f1, 4(r3)         # FP dtlb_r hit!
+    //   stw r4, 8(r3)         # store to page A (populates dtlb_w)
+    //   stw r5, 12(r3)        # dtlb_w hit!
+    //   stw r7, 4(r6)         # update PTE1 -> page B
+    //   tlbie r3              # invalidate TLB set for 0x7FC0_0000 (must NOT clear IBAT blocks!)
+    //   lwz r8, 0(r3)         # must now read 0xCAFE_BABE from page B!
+    //   stw r8, 16(r3)        # must now write 0xCAFE_BABE to page B!
+    //   b .
+    cpu.gpr[3] = ea;
+    cpu.gpr[6] = 0x8000_0000 | pte_addr;
+    cpu.gpr[7] = pte1_page_b;
+    let prog = [
+        d_form(32, 4, 3, 0),
+        d_form(32, 5, 3, 0),
+        d_form(48, 1, 3, 4),
+        d_form(36, 4, 3, 8),
+        d_form(36, 5, 3, 12),
+        d_form(36, 7, 6, 4),
+        x_form(31, 0, 0, 3, 306, false), // tlbie r3
+        d_form(32, 8, 3, 0),
+        d_form(36, 8, 3, 16),
+        i_form(0, false, false),
+    ];
+    bus.write_code(0x1000, &prog);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    ref_cpu.run_until(&mut ref_bus, 60);
+
+    let mut jit = GekkoJit::new();
+    let _ = jit.run_slice(&mut cpu, &mut bus, 60);
+
+    assert_eq!(cpu.gpr[4], 0xDEAD_BEEF);
+    assert_eq!(cpu.gpr[5], 0xDEAD_BEEF);
+    assert_eq!(cpu.gpr[8], 0xCAFE_BABE);
+    assert_eq!(cpu.gpr, ref_cpu.gpr, "GPR divergence on paged DTLB + tlbie");
+    assert_eq!(cpu.fpr[1].ps0, ref_cpu.fpr[1].ps0);
+    assert_eq!(bus.read32(0x0010_0008, 0).0, 0xDEAD_BEEF);
+    assert_eq!(bus.read32(0x0010_000C, 0).0, 0xDEAD_BEEF);
+    assert_eq!(bus.read32(0x0010_1010, 0).0, 0xCAFE_BABE);
+    assert_eq!(bus.read32(0x0010_0010, 0).0, 0);
+    // `tlbie` must NOT wipe the IBAT block at 0x8000_1000!
+    #[cfg(target_arch = "x86_64")]
+    assert!(
+        jit.compiled_blocks() >= 1,
+        "tlbie must preserve IBAT blocks instead of wiping entire JIT cache"
+    );
+}

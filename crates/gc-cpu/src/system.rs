@@ -147,7 +147,8 @@ impl Gekko {
         }
         self.sr[decode::sr_index(inst)] = self.gpr[decode::rs(inst)];
         self.invalidate_all_tlbs();
-        self.jit_inval_all = true;
+        self.jit_inval_paged_all = true;
+        self.jit_inval_dtlb = true;
     }
 
     pub(crate) fn op_mtsrin(&mut self, inst: u32) {
@@ -159,7 +160,8 @@ impl Gekko {
         let idx = ((self.gpr[decode::rb(inst)] >> 28) & 0xF) as usize;
         self.sr[idx] = self.gpr[decode::rs(inst)];
         self.invalidate_all_tlbs();
-        self.jit_inval_all = true;
+        self.jit_inval_paged_all = true;
+        self.jit_inval_dtlb = true;
     }
 
     // --- mftb / mfspr / mtspr ---
@@ -276,7 +278,8 @@ impl Gekko {
             }
             spr::SDR1 => {
                 self.update_sdr1();
-                self.jit_inval_all = true;
+                self.jit_inval_paged_all = true;
+                self.jit_inval_dtlb = true;
             }
             spr::HID0 => {
                 if (val & hid0_bits::ICFI) != 0 {
@@ -316,7 +319,7 @@ impl Gekko {
             spr::DBAT0U..=spr::DBAT3L | spr::DBAT4U..=spr::DBAT7L => {
                 if old != val {
                     self.rebuild_dbat();
-                    self.jit_inval_all = true;
+                    self.jit_inval_dtlb = true;
                 }
             }
             spr::THRM1 | spr::THRM2 | spr::THRM3 => {

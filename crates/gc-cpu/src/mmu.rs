@@ -327,6 +327,20 @@ impl Gekko {
         self.tlb[INST_TLB][idx].invalidate();
     }
 
+    /// Returns true if instruction address `ea` is translated by real mode (`MSR.IR == 0`)
+    /// or an active Instruction BAT entry (unaffected by `tlbie`, `mtsr`, or `SDR1`).
+    #[inline]
+    #[must_use]
+    pub fn is_ibat_mapped(&self, ea: u32) -> bool {
+        if (self.msr & msr_bits::IR) == 0 {
+            return true;
+        }
+        let entry = self.ibat_table[(ea >> BAT_INDEX_SHIFT) as usize];
+        let valid_bit =
+            if (self.msr & msr_bits::PR) != 0 { BAT_VALID_USER } else { BAT_VALID_SUPERVISOR };
+        (entry & valid_bit) != 0
+    }
+
     /// Translates effective address `ea` for `kind`, consulting BATs first and
     /// then the Segment Registers + TLB + hashed Page Table in `bus`.
     ///

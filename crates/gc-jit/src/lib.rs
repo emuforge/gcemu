@@ -315,7 +315,8 @@ unsafe extern "C" fn jit_mmio_read<B: Bus>(
     if bus.external_irq_pending() {
         ctx.irq_pending = 1;
     }
-    let irq_now = u64::from(ctx.irq_pending != 0 && (ctx.msr & msr_bits::EE) != 0);
+    let early_evt = bus.next_event_cycle() < ctx.limit;
+    let irq_now = u64::from((ctx.irq_pending != 0 && (ctx.msr & msr_bits::EE) != 0) || early_evt);
     u64::from(val) | (u64::from(cost) << 32) | (irq_now << 63)
 }
 
@@ -357,8 +358,130 @@ unsafe extern "C" fn jit_mmio_write<B: Bus>(
     if bus.external_irq_pending() {
         ctx.irq_pending = 1;
     }
-    let irq_now = u64::from(ctx.irq_pending != 0 && (ctx.msr & msr_bits::EE) != 0);
+    let early_evt = bus.next_event_cycle() < ctx.limit;
+    let irq_now = u64::from((ctx.irq_pending != 0 && (ctx.msr & msr_bits::EE) != 0) || early_evt);
     u64::from(cost) | (irq_now << 63)
+}
+
+/// Direct C-ABI paged-MMU read helper invoked on `dtlb_r` miss from `mmio_read_tramp`.
+///
+/// Translates `ea` through `Gekko::translate(Read)`. If it maps to a single-page MEM1
+/// location, caches the 4 KiB translation in `ctx.dtlb_r` (supervisor DR=1) and returns
+/// the host-endian value; returns `u64::MAX` on DSI fault, cross-page, or non-MEM1 access.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+unsafe extern "C" fn jit_mmu_read<B: Bus>(
+    ctx_ptr: *mut JitContext,
+    ea: u32,
+    kind: u32,
+    _now: u64,
+) -> u64 {
+    let size = match kind {
+        1 => 1usize,
+        2 | 6 => 2,
+        4 => 4,
+        _ => return u64::MAX,
+    };
+    if ((ea & 0xFFF) as usize) + size > 4096 {
+        return u64::MAX;
+    }
+    // SAFETY: `ctx_ptr` is valid and exclusively borrowed for `run_slice_native`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.cpu_ptr` points to the exclusively borrowed `&mut Gekko` for this slice.
+    let cpu = unsafe { &mut *ctx.cpu_ptr.cast::<Gekko>() };
+    // SAFETY: `ctx.bus_ptr` points to the exclusively borrowed `&mut B` for this slice.
+    let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+    cpu.msr = ctx.msr;
+    let phys = match cpu.translate(bus, ea, AccessKind::Read) {
+        Translation::Mapped { phys, .. } => phys,
+        _ => return u64::MAX,
+    };
+    let mem1 = bus.mem1();
+    let p = phys as usize;
+    if p + size > mem1.len() {
+        return u64::MAX;
+    }
+    if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+        && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1.len()
+    {
+        let idx = ((ea >> 12) & context::DTLB_MASK) as usize;
+        ctx.dtlb_r[idx] = [ea & 0xFFFF_F000, phys & 0xFFFF_F000];
+    }
+    let val = match kind {
+        1 => u32::from(mem1[p]),
+        2 => u32::from(u16::from_be_bytes([mem1[p], mem1[p + 1]])),
+        6 => u16::from_be_bytes([mem1[p], mem1[p + 1]]) as i16 as i32 as u32,
+        _ => u32::from_be_bytes([mem1[p], mem1[p + 1], mem1[p + 2], mem1[p + 3]]),
+    };
+    u64::from(val)
+}
+
+/// Direct C-ABI paged-MMU write helper invoked on `dtlb_w` miss from `mmio_write_tramp`.
+///
+/// Translates `ea` through `Gekko::translate(Write)`. If it maps to a single-page MEM1
+/// location with NO compiled JIT code (`code_pages[phys >> 12] == 0`), caches the 4 KiB
+/// translation in `ctx.dtlb_w` (supervisor DR=1), writes the value, and returns `0`;
+/// returns `u64::MAX` on DSI fault, cross-page, SMC code-page hazard, or non-MEM1 access.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+unsafe extern "C" fn jit_mmu_write<B: Bus>(
+    ctx_ptr: *mut JitContext,
+    ea: u32,
+    size: u32,
+    _now: u64,
+) -> u64 {
+    let sz = match size {
+        1 => 1usize,
+        2 => 2,
+        4 => 4,
+        _ => return u64::MAX,
+    };
+    if ((ea & 0xFFF) as usize) + sz > 4096 {
+        return u64::MAX;
+    }
+    // SAFETY: `ctx_ptr` is valid and exclusively borrowed for `run_slice_native`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.cpu_ptr` points to the exclusively borrowed `&mut Gekko` for this slice.
+    let cpu = unsafe { &mut *ctx.cpu_ptr.cast::<Gekko>() };
+    // SAFETY: `ctx.bus_ptr` points to the exclusively borrowed `&mut B` for this slice.
+    let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+    cpu.msr = ctx.msr;
+    let phys = match cpu.translate(bus, ea, AccessKind::Write) {
+        Translation::Mapped { phys, .. } => phys,
+        _ => return u64::MAX,
+    };
+    let p = phys as usize;
+    let page = p >> 12;
+    if page >= MEM1_PAGES {
+        return u64::MAX;
+    }
+    // SAFETY: `ctx.code_pages_ptr` points to `SmcBitmap::code_pages` (`MEM1_PAGES` bytes).
+    let has_code = unsafe { *ctx.code_pages_ptr.add(page) } != 0;
+    if has_code {
+        return u64::MAX;
+    }
+    let mem1 = bus.mem1_mut();
+    if p + sz > mem1.len() {
+        return u64::MAX;
+    }
+    if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+        && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1.len()
+    {
+        let idx = ((ea >> 12) & context::DTLB_MASK) as usize;
+        ctx.dtlb_w[idx] = [ea & 0xFFFF_F000, phys & 0xFFFF_F000];
+    }
+    let val = ctx.mmio_val;
+    match sz {
+        1 => mem1[p] = val as u8,
+        2 => {
+            let b = (val as u16).to_be_bytes();
+            mem1[p] = b[0];
+            mem1[p + 1] = b[1];
+        }
+        _ => {
+            let b = val.to_be_bytes();
+            mem1[p..p + 4].copy_from_slice(&b);
+        }
+    }
+    0
 }
 
 /// CPU execution mode flags governing native code generation for a basic block.
@@ -392,6 +515,11 @@ pub struct GekkoJit {
     blocks: HashMap<u64, BlockMeta>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     incoming: HashMap<u64, Vec<IncomingLink>>,
+    /// Non-IBAT (paged virtual memory) block keys bucketed by 6-bit PowerPC TLB set
+    /// `((pc >> 12) & 0x3F)` so `tlbie` evicts only the affected TLB set instead of
+    /// wiping the entire JIT code cache.
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    paged_blocks_by_tlb_set: Box<[Vec<u64>; 64]>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     smc: SmcBitmap,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
@@ -487,6 +615,7 @@ impl GekkoJit {
                 dispatch: Vec::new(),
                 blocks: HashMap::new(),
                 incoming: HashMap::new(),
+                paged_blocks_by_tlb_set: Box::new(core::array::from_fn(|_| Vec::new())),
                 smc: SmcBitmap::new(),
                 ctx: Box::new(JitContext::default()),
                 scratch_keys: Vec::new(),
@@ -665,7 +794,11 @@ impl GekkoJit {
         {
             self.blocks.clear();
             self.incoming.clear();
+            for bucket in self.paged_blocks_by_tlb_set.iter_mut() {
+                bucket.clear();
+            }
             self.smc.clear();
+            self.clear_dtlb();
             for part in &mut self.fastmem_faults {
                 part.clear();
             }
@@ -1320,6 +1453,8 @@ impl GekkoJit {
         self.ctx.spr_ptr = cpu.spr.as_mut_ptr();
         self.ctx.mmio_read_fn = jit_mmio_read::<B> as *const ();
         self.ctx.mmio_write_fn = jit_mmio_write::<B> as *const ();
+        self.ctx.mmu_read_fn = jit_mmu_read::<B> as *const ();
+        self.ctx.mmu_write_fn = jit_mmu_write::<B> as *const ();
         self.sync_tb_anchor(cpu);
         let mem1 = bus.mem1_mut();
         let mem1_ptr = mem1.as_mut_ptr();
@@ -1352,8 +1487,10 @@ impl GekkoJit {
         let mut inval_buf: Vec<(u32, u32)> = Vec::new();
         self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
 
-        while cpu.cycles < deadline {
-            let limit = deadline.min(cpu.next_event());
+        let min_end = start_cycles.saturating_add(1);
+        while cpu.cycles < deadline.min(bus.next_event_cycle().max(min_end)) {
+            let eff_deadline = deadline.min(bus.next_event_cycle().max(min_end));
+            let limit = eff_deadline.min(cpu.next_event());
             let ext_irq = bus.external_irq_pending();
             let sync_exc = (cpu.exceptions & !ASYNC_EXCS) != 0;
             let async_exc = (cpu.exceptions & ASYNC_EXCS) != 0 || ext_irq;
@@ -1425,6 +1562,7 @@ impl GekkoJit {
                     if l1_enabled { locked_l1_base_ptr } else { core::ptr::null_mut() };
                 self.ctx.fast_mem1_mode = f.fast_mem1_mode;
                 self.ctx.mode = m;
+                self.clear_dtlb();
                 (m, f)
             };
 
@@ -1471,6 +1609,7 @@ impl GekkoJit {
 
             self.fault_ctx.pending_len = 0;
             self.ctx.bus_ptr = (&raw mut *bus).cast::<()>();
+            self.ctx.cpu_ptr = (&raw mut *cpu).cast::<()>();
             self.ctx.irq_pending = u32::from(async_exc || sync_exc);
             self.ctx.wait_skips = 0;
             self.ctx.pc = cpu.pc;
@@ -1495,6 +1634,7 @@ impl GekkoJit {
             }
 
             self.ctx.bus_ptr = core::ptr::null_mut();
+            self.ctx.cpu_ptr = core::ptr::null_mut();
             self.handle_post_exit_fastmem_backpatch();
 
             cpu.msr = self.ctx.msr;
@@ -1579,6 +1719,22 @@ impl GekkoJit {
     }
 
     #[inline]
+    fn clear_dtlb(&mut self) {
+        self.ctx.dtlb_r.fill([context::DTLB_INVALID, 0]);
+        self.ctx.dtlb_w.fill([context::DTLB_INVALID, 0]);
+    }
+
+    #[inline]
+    fn invalidate_dtlb_tlb_set(&mut self, set: usize) {
+        let mut idx = set & 0x3F;
+        while idx < context::DTLB_LEN {
+            self.ctx.dtlb_r[idx][0] = context::DTLB_INVALID;
+            self.ctx.dtlb_w[idx][0] = context::DTLB_INVALID;
+            idx += 64;
+        }
+    }
+
+    #[inline]
     fn apply_cpu_invalidations<B: Bus>(
         &mut self,
         cpu: &mut Gekko,
@@ -1586,14 +1742,43 @@ impl GekkoJit {
         fastmem_available: bool,
         inval_buf: &mut Vec<(u32, u32)>,
     ) {
-        let all = cpu.drain_jit_invalidations(inval_buf);
-        if all {
+        let inv = cpu.drain_jit_invalidations(inval_buf);
+        if inv.all {
             self.clear();
             if fastmem_available {
                 self.sync_fastmem_unprotects(bus);
             }
             inval_buf.clear();
-        } else if !inval_buf.is_empty() {
+            return;
+        }
+        if inv.paged_all {
+            for set in 0..64 {
+                let mut keys = core::mem::take(&mut self.paged_blocks_by_tlb_set[set]);
+                for key in keys.drain(..) {
+                    self.evict_block_key(key, None);
+                }
+                self.paged_blocks_by_tlb_set[set] = keys;
+            }
+            self.clear_dtlb();
+        } else if inv.tlb_sets != 0 {
+            let mut mask = inv.tlb_sets;
+            while mask != 0 {
+                let set = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                self.invalidate_dtlb_tlb_set(set);
+                if !self.paged_blocks_by_tlb_set[set].is_empty() {
+                    let mut keys = core::mem::take(&mut self.paged_blocks_by_tlb_set[set]);
+                    for key in keys.drain(..) {
+                        self.evict_block_key(key, None);
+                    }
+                    self.paged_blocks_by_tlb_set[set] = keys;
+                }
+            }
+        }
+        if inv.clear_dtlb {
+            self.clear_dtlb();
+        }
+        if !inval_buf.is_empty() {
             for &(phys, len) in inval_buf.iter() {
                 self.invalidate_range(phys, len);
             }
@@ -1699,7 +1884,26 @@ impl GekkoJit {
         }
 
         self.code.as_mut()?.note(key, code_ptr, target_keys.iter().copied());
+        let first_code_page = (start_phys as usize) >> 12;
+        let last_code_page = ((start_phys as usize)
+            .saturating_add((compiled.insn_count as usize).saturating_mul(4).saturating_sub(1)))
+            >> 12;
+        let mut newly_marked_code_page = false;
+        for p in first_code_page..=last_code_page.min(MEM1_PAGES - 1) {
+            if self.smc.code_pages[p] == 0 {
+                newly_marked_code_page = true;
+                break;
+            }
+        }
         self.smc.mark_block(start_phys, compiled.insn_count, key);
+        if newly_marked_code_page {
+            // Ensure no cached `dtlb_w` entry bypasses SMC checks on this newly-compiled page.
+            self.ctx.dtlb_w.fill([context::DTLB_INVALID, 0]);
+        }
+        if !cpu.is_ibat_mapped(start_pc) {
+            let tlb_set = ((start_pc >> 12) & 0x3F) as usize;
+            self.paged_blocks_by_tlb_set[tlb_set].push(key);
+        }
 
         if self.active_fastmem_base != 0 && compiled.insn_count > 0 {
             let start = start_phys as usize;

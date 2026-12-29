@@ -31,6 +31,19 @@ use crate::wait::{WaitAction, WaitStats, WaitWatch};
 /// Retail Nintendo GameCube reset vector (`0xFFF0_0100`).
 pub const RESET_VECTOR: u32 = 0xFFF0_0100;
 
+/// Pending JIT code-cache and DTLB invalidations reported by [`Gekko`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JitInvalidation {
+    /// Flush the entire JIT code cache and DTLB (`HID0.ICFI`, `IBAT*`, `HID4`, reset, load).
+    pub all: bool,
+    /// Evict all non-IBAT (paged virtual memory) JIT blocks and flush DTLB (`mtsr`, `SDR1`).
+    pub paged_all: bool,
+    /// Bitmask of 64 TLB sets (`0..64`) invalidated by `tlbie` (evict matching paged blocks + DTLB sets).
+    pub tlb_sets: u64,
+    /// Clear the JIT's software DTLB cache (`DBAT*` updates without changing IBAT code).
+    pub clear_dtlb: bool,
+}
+
 /// IBM Gekko PowerPC 750CXe processor state.
 #[derive(Clone, Debug)]
 pub struct Gekko {
@@ -98,8 +111,14 @@ pub struct Gekko {
     pub(crate) wait_watch: WaitWatch,
     /// 32 KiB 8-way set-associative L1 Instruction Cache (not savestate).
     pub(crate) icache: Box<InstructionCache>,
-    /// Set when `tlbie`, `mtsr`, `SDR1`, `HID0.ICFI`, or BAT writes require a full JIT flush.
+    /// Set when `HID0.ICFI`, `IBAT*`, `HID4`, or reset require a full JIT flush.
     pub(crate) jit_inval_all: bool,
+    /// Set when `mtsr`, `mtsrin`, or `SDR1` invalidate all non-IBAT paged JIT blocks.
+    pub(crate) jit_inval_paged_all: bool,
+    /// Bitmask of 64 TLB sets invalidated by `tlbie`.
+    pub(crate) jit_inval_tlb_sets: u64,
+    /// Set when `DBAT*` writes require clearing the JIT's software DTLB cache.
+    pub(crate) jit_inval_dtlb: bool,
     /// Pending physical `(addr, len)` ranges invalidated by `icbi` or L1->MEM1 DMA.
     pub(crate) jit_inval_ranges: Vec<(u32, u32)>,
 }
@@ -148,6 +167,9 @@ impl Gekko {
             wait_watch: WaitWatch::default(),
             icache: Box::new(InstructionCache::new()),
             jit_inval_all: false,
+            jit_inval_paged_all: false,
+            jit_inval_tlb_sets: 0,
+            jit_inval_dtlb: false,
             jit_inval_ranges: Vec::new(),
         };
         cpu.reset();
@@ -199,6 +221,9 @@ impl Gekko {
         self.wait_watch.reset();
         self.icache.clear();
         self.jit_inval_all = true;
+        self.jit_inval_paged_all = false;
+        self.jit_inval_tlb_sets = 0;
+        self.jit_inval_dtlb = true;
         self.jit_inval_ranges.clear();
     }
 
@@ -265,20 +290,26 @@ impl Gekko {
 
     /// Drains any pending JIT invalidations signaled by `icbi`, `HID0.ICFI`, `tlbie`,
     /// `mtsr`/`mtsrin`, `SDR1`, `IBAT`/`DBAT`/`HID4`, or L1->MEM1 DMA.
-    ///
-    /// Returns `true` if the caller must flush the entire JIT code cache.
     #[inline]
-    pub fn drain_jit_invalidations(&mut self, out: &mut Vec<(u32, u32)>) -> bool {
-        let all = self.jit_inval_all;
+    pub fn drain_jit_invalidations(&mut self, out: &mut Vec<(u32, u32)>) -> JitInvalidation {
+        let inv = JitInvalidation {
+            all: self.jit_inval_all,
+            paged_all: self.jit_inval_paged_all,
+            tlb_sets: self.jit_inval_tlb_sets,
+            clear_dtlb: self.jit_inval_dtlb,
+        };
         self.jit_inval_all = false;
+        self.jit_inval_paged_all = false;
+        self.jit_inval_tlb_sets = 0;
+        self.jit_inval_dtlb = false;
         if !self.jit_inval_ranges.is_empty() {
-            if all {
+            if inv.all {
                 self.jit_inval_ranges.clear();
             } else {
                 out.append(&mut self.jit_inval_ranges);
             }
         }
-        all
+        inv
     }
 
     /// Enables or disables O(1) idle wait-loop fast-forwarding.
@@ -479,16 +510,19 @@ impl Gekko {
     /// Returns the total number of Gekko cycles advanced.
     pub fn run_slice<B: Bus>(&mut self, bus: &mut B, deadline: Cycle) -> Cycle {
         let start = self.cycles;
-        while self.cycles < deadline {
+        let min_end = start.saturating_add(1);
+        let mut effective_deadline = deadline.min(bus.next_event_cycle().max(min_end));
+        while self.cycles < effective_deadline {
             let prev_pc = self.pc;
             let _ = self.step(bus);
+            effective_deadline = deadline.min(bus.next_event_cycle().max(min_end));
 
             // Check for a taken backward branch to fast-forward idle polling loops in O(1).
             if self.pc <= prev_pc
-                && self.cycles < deadline
+                && self.cycles < effective_deadline
                 && ((self.msr & msr_bits::EE) == 0 || !bus.external_irq_pending())
             {
-                let limit = deadline.min(self.dec_fire_cycle);
+                let limit = effective_deadline.min(self.dec_fire_cycle);
                 let tb = self.timebase();
                 if let WaitAction::Advance(skip) = self.wait_watch.on_backward_branch(
                     self.pc,
@@ -833,6 +867,9 @@ impl Stateful for Gekko {
             self.wait_watch.reset();
             self.icache.clear();
             self.jit_inval_all = true;
+            self.jit_inval_paged_all = false;
+            self.jit_inval_tlb_sets = 0;
+            self.jit_inval_dtlb = true;
             self.jit_inval_ranges.clear();
         }
     }
