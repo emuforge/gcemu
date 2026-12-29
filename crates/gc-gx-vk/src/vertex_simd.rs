@@ -3,8 +3,8 @@
 //!
 //! Decodes dominant GameCube 3D vertex streams (bump-mapped NTB meshes, indexed
 //! 3D meshes, and direct WGP immediate streams) directly into persistently mapped
-//! [`RawGpuVertex`] / `XfPool` staging buffers with zero inner-loop function calls
-//! and direct 128-bit streaming SIMD stores.
+//! [`RawGpuVertex`] / `XfPool` staging buffers with strictly sequential 4 x 16-byte
+//! write-combining-friendly stores and zero inner-loop function calls.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -22,6 +22,8 @@ const _: () = {
     assert!(std::mem::offset_of!(RawGpuVertex, mtx_a) == 12);
     assert!(std::mem::offset_of!(RawGpuVertex, nrm0) == 16);
     assert!(std::mem::offset_of!(RawGpuVertex, mtx_b) == 28);
+    assert!(std::mem::offset_of!(RawGpuVertex, color0) == 32);
+    assert!(std::mem::offset_of!(RawGpuVertex, uv01) == 48);
 };
 
 /// Attempts to decode up to `count.min(out.len())` vertices using the x86_64 SSSE3
@@ -429,13 +431,15 @@ mod x64 {
     use super::*;
     use std::arch::x86_64::{
         __m128, __m128i, _mm_castps_si128, _mm_castsi128_ps, _mm_cvtepi32_ps, _mm_cvtsi32_si128,
-        _mm_loadl_epi64, _mm_loadu_si128, _mm_mul_ps, _mm_set1_ps, _mm_setr_epi8, _mm_setr_ps,
-        _mm_setzero_ps, _mm_shuffle_epi8, _mm_srai_epi32, _mm_storel_epi64, _mm_storeu_ps,
+        _mm_loadl_epi64, _mm_loadu_ps, _mm_loadu_si128, _mm_mul_ps, _mm_or_si128, _mm_set1_ps,
+        _mm_setr_epi8, _mm_setr_epi32, _mm_setr_ps, _mm_setzero_ps, _mm_shuffle_epi8,
+        _mm_slli_si128, _mm_srai_epi32, _mm_storel_epi64, _mm_storeu_ps, _mm_storeu_si128,
     };
 
     #[inline(always)]
     fn decode_col0_slot(
-        chunk: &[u8],
+        stream: &[u8],
+        vtx_base: usize,
         mem1: &[u8],
         off: usize,
         mode: VertexCompFormat,
@@ -443,19 +447,20 @@ mod x64 {
         base: u32,
         stride: u32,
     ) -> u32 {
+        let p = vtx_base + off;
         match mode {
             VertexCompFormat::NotPresent => 0xFF00_0000,
             VertexCompFormat::Index16 => {
-                let idx = u32::from(u16::from_be_bytes([chunk[off], chunk[off + 1]]));
+                let idx = u32::from(u16::from_be_bytes([stream[p], stream[p + 1]]));
                 let addr = base.wrapping_add(idx.wrapping_mul(stride)) as usize;
                 read_color_u32(mem1, addr, fmt)
             }
             VertexCompFormat::Index8 => {
-                let idx = u32::from(chunk[off]);
+                let idx = u32::from(stream[p]);
                 let addr = base.wrapping_add(idx.wrapping_mul(stride)) as usize;
                 read_color_u32(mem1, addr, fmt)
             }
-            VertexCompFormat::Direct => read_color_u32(chunk, off, fmt),
+            VertexCompFormat::Direct => read_color_u32(stream, p, fmt),
         }
     }
 
@@ -544,20 +549,20 @@ mod x64 {
     }
 
     macro_rules! store_tex_slot {
-        ($dst_uv:expr, $chunk:expr, $mem1:expr, $tc:expr, $base:expr, $stride:expr, $scale_v:expr, $shuf_f32_2:expr, $shuf_i16_2:expr, $shuf_u16_2:expr) => {{
+        ($dst_uv:expr, $stream:expr, $vtx_base:expr, $mem1:expr, $tc:expr, $base:expr, $stride:expr, $scale_v:expr, $shuf_f32_2:expr, $shuf_i16_2:expr, $shuf_u16_2:expr) => {{
             let tc = $tc;
-            let toff = usize::from(tc.byte_off);
+            let toff = $vtx_base + usize::from(tc.byte_off);
             let (src, off): (&[u8], usize) = match tc.mode {
                 VertexCompFormat::Index16 => {
-                    let idx = u32::from(u16::from_be_bytes([$chunk[toff], $chunk[toff + 1]]));
+                    let idx = u32::from(u16::from_be_bytes([$stream[toff], $stream[toff + 1]]));
                     ($mem1, $base.wrapping_add(idx.wrapping_mul($stride)) as usize)
                 }
                 VertexCompFormat::Index8 => {
-                    let idx = u32::from($chunk[toff]);
+                    let idx = u32::from($stream[toff]);
                     ($mem1, $base.wrapping_add(idx.wrapping_mul($stride)) as usize)
                 }
-                VertexCompFormat::Direct => ($chunk, toff),
-                VertexCompFormat::NotPresent => ($chunk, 0),
+                VertexCompFormat::Direct => ($stream, toff),
+                VertexCompFormat::NotPresent => ($stream, 0),
             };
             if tc.mode != VertexCompFormat::NotPresent {
                 let lane = (tc.tex_idx as usize) * 2;
@@ -568,7 +573,10 @@ mod x64 {
                             let w = src.as_ptr().add(off).cast::<i32>().read_unaligned();
                             let sh = _mm_shuffle_epi8(_mm_cvtsi32_si128(w), $shuf_i16_2);
                             let f = _mm_mul_ps(_mm_cvtepi32_ps(_mm_srai_epi32(sh, 16)), $scale_v);
-                            _mm_storel_epi64($dst_uv.as_mut_ptr().add(lane).cast::<__m128i>(), _mm_castps_si128(f));
+                            _mm_storel_epi64(
+                                $dst_uv.as_mut_ptr().add(lane).cast::<__m128i>(),
+                                _mm_castps_si128(f),
+                            );
                         }
                     }
                     ComponentFormat::Float if off + 8 <= src.len() => {
@@ -576,7 +584,10 @@ mod x64 {
                         unsafe {
                             let raw = _mm_loadl_epi64(src.as_ptr().add(off).cast::<__m128i>());
                             let f = _mm_castsi128_ps(_mm_shuffle_epi8(raw, $shuf_f32_2));
-                            _mm_storel_epi64($dst_uv.as_mut_ptr().add(lane).cast::<__m128i>(), _mm_castps_si128(f));
+                            _mm_storel_epi64(
+                                $dst_uv.as_mut_ptr().add(lane).cast::<__m128i>(),
+                                _mm_castps_si128(f),
+                            );
                         }
                     }
                     ComponentFormat::UShort if off + 4 <= src.len() => {
@@ -585,7 +596,10 @@ mod x64 {
                             let w = src.as_ptr().add(off).cast::<i32>().read_unaligned();
                             let sh = _mm_shuffle_epi8(_mm_cvtsi32_si128(w), $shuf_u16_2);
                             let f = _mm_mul_ps(_mm_cvtepi32_ps(sh), $scale_v);
-                            _mm_storel_epi64($dst_uv.as_mut_ptr().add(lane).cast::<__m128i>(), _mm_castps_si128(f));
+                            _mm_storel_epi64(
+                                $dst_uv.as_mut_ptr().add(lane).cast::<__m128i>(),
+                                _mm_castps_si128(f),
+                            );
                         }
                     }
                     _ => {
@@ -594,6 +608,33 @@ mod x64 {
                         $dst_uv[lane + 1] = st[1];
                     }
                 }
+            }
+        }};
+    }
+
+    /// Writes a full 64-byte [`RawGpuVertex`] in 4 strictly sequential, non-overlapping
+    /// 16-byte SIMD stores (`0..16`, `16..32`, `32..48`, `48..64`) so write-combining
+    /// Vulkan staging memory never splits a cache line.
+    macro_rules! store_vertex_64b {
+        ($dst:expr, $pos_v:expr, $mtx_a_lane3:expr, $n0_v:expr, $mtx_b_lane3:expr, $color0:expr, $xf_hdr_offset:expr, $ext_off:expr, $uv_arr:expr) => {{
+            let q0 = _mm_or_si128(_mm_castps_si128($pos_v), $mtx_a_lane3);
+            let q1 = _mm_or_si128(_mm_castps_si128($n0_v), $mtx_b_lane3);
+            let q2 = _mm_setr_epi32(
+                $color0 as i32,
+                0xFF00_0000u32 as i32,
+                $xf_hdr_offset as i32,
+                $ext_off as i32,
+            );
+            // SAFETY: `$uv_arr` is a local `[f32; 4]` (16 bytes), and compile-time layout
+            // assertions guarantee `RawGpuVertex` is 64 contiguous bytes (`pos+mtx_a`,
+            // `nrm0+mtx_b`, `color0..ext_off`, `uv01`).
+            unsafe {
+                let q3 = _mm_loadu_ps($uv_arr.as_ptr());
+                let p = ($dst as *mut RawGpuVertex).cast::<__m128i>();
+                _mm_storeu_si128(p, q0);
+                _mm_storeu_si128(p.add(1), q1);
+                _mm_storeu_si128(p.add(2), q2);
+                _mm_storeu_ps(p.add(3).cast::<f32>(), q3);
             }
         }};
     }
@@ -612,9 +653,12 @@ mod x64 {
         ext_written: &mut usize,
     ) -> usize {
         let vtx_size = compiled.vertex_size as usize;
+        let count = out.len().min(stream.len() / vtx_size);
         let has_pos_mtx = compiled.mtx_mask == 1;
         let base_mtx_a = cp.matrix_index_a & 0x3FFF_FFFF;
         let base_mtx_b = cp.matrix_index_b & 0x00FF_FFFF;
+        let base_mtx_a_lane3 = _mm_slli_si128::<12>(_mm_cvtsi32_si128(base_mtx_a as i32));
+        let base_mtx_b_lane3 = _mm_slli_si128::<12>(_mm_cvtsi32_si128(base_mtx_b as i32));
 
         let pos_off = usize::from(compiled.pos_off);
         let pos_scale = compiled.pos_scale;
@@ -672,40 +716,45 @@ mod x64 {
         let mut local_word = *ext_written;
         let ext_len = ext_pool.len();
 
-        for chunk in stream.chunks_exact(vtx_size).take(out.len()) {
-            let mtx_a = if has_pos_mtx {
-                (base_mtx_a & !0x3F) | u32::from(chunk[0] & 0x3F)
-            } else {
-                base_mtx_a
-            };
-
-            let pos_idx = if POS_IDX16 {
-                u32::from(u16::from_be_bytes([chunk[pos_off], chunk[pos_off + 1]]))
-            } else {
-                u32::from(chunk[pos_off])
-            };
-            if (POS_IDX16 && pos_idx == 0xFFFF) || (!POS_IDX16 && pos_idx == 0xFF) {
-                continue;
-            }
-            let pos_addr = pos_base.wrapping_add(pos_idx.wrapping_mul(pos_stride)) as usize;
-            let pos_v: __m128 = if POS_IS_F32 {
-                load_f32x3_v!(mem1, pos_addr, pos_shuf)
-            } else {
-                load_i16x3_v!(mem1, pos_addr, pos_shuf, pos_scale_v, pos_scale)
-            };
-
-            let (n0_v, n1_v, n2_v): (__m128, __m128, __m128) = if !norm_index3
-                && norm_fmt == ComponentFormat::Byte
-                && matches!(norm_mode, VertexCompFormat::Index8 | VertexCompFormat::Index16)
-            {
-                let idx = if norm_mode == VertexCompFormat::Index16 {
-                    u32::from(u16::from_be_bytes([chunk[norm_off], chunk[norm_off + 1]]))
+        // Hoisted fast loop for contiguous Byte9 NTB (`!norm_index3 && Byte && Index8/Index16`).
+        if !norm_index3
+            && norm_fmt == ComponentFormat::Byte
+            && matches!(norm_mode, VertexCompFormat::Index8 | VertexCompFormat::Index16)
+        {
+            let norm_idx16 = norm_mode == VertexCompFormat::Index16;
+            for i in 0..count {
+                let vtx_base = i * vtx_size;
+                let mtx_a_lane3 = if has_pos_mtx {
+                    let m = (base_mtx_a & !0x3F) | u32::from(stream[vtx_base] & 0x3F);
+                    _mm_slli_si128::<12>(_mm_cvtsi32_si128(m as i32))
                 } else {
-                    u32::from(chunk[norm_off])
+                    base_mtx_a_lane3
                 };
-                let off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
-                if off + 16 <= mem1.len() {
-                    // Single 16-byte load decodes all 9 bytes of N/B/T in parallel!
+
+                let p_off = vtx_base + pos_off;
+                let pos_idx = if POS_IDX16 {
+                    u32::from(u16::from_be_bytes([stream[p_off], stream[p_off + 1]]))
+                } else {
+                    u32::from(stream[p_off])
+                };
+                if (POS_IDX16 && pos_idx == 0xFFFF) || (!POS_IDX16 && pos_idx == 0xFF) {
+                    continue;
+                }
+                let pos_addr = pos_base.wrapping_add(pos_idx.wrapping_mul(pos_stride)) as usize;
+                let pos_v: __m128 = if POS_IS_F32 {
+                    load_f32x3_v!(mem1, pos_addr, pos_shuf)
+                } else {
+                    load_i16x3_v!(mem1, pos_addr, pos_shuf, pos_scale_v, pos_scale)
+                };
+
+                let n_off = vtx_base + norm_off;
+                let n_idx = if norm_idx16 {
+                    u32::from(u16::from_be_bytes([stream[n_off], stream[n_off + 1]]))
+                } else {
+                    u32::from(stream[n_off])
+                };
+                let off = norm_base.wrapping_add(n_idx.wrapping_mul(norm_stride)) as usize;
+                let (n0_v, n1_v, n2_v) = if off + 16 <= mem1.len() {
                     // SAFETY: Bounds check above guarantees `off..off + 16` is inside `mem1`.
                     let raw = unsafe { _mm_loadu_si128(mem1.as_ptr().add(off).cast::<__m128i>()) };
                     (
@@ -731,19 +780,103 @@ mod x64 {
                         _mm_setr_ps(a1[0], a1[1], a1[2], 0.0),
                         _mm_setr_ps(a2[0], a2[1], a2[2], 0.0),
                     )
+                };
+
+                let color0 = decode_col0_slot(
+                    stream,
+                    vtx_base,
+                    mem1,
+                    col0_off,
+                    col0_mode,
+                    col0_fmt,
+                    col0_base,
+                    col0_stride,
+                );
+
+                let ext_off = if local_word + 2 <= ext_len {
+                    // SAFETY: Bounds check guarantees `local_word..local_word + 2` in `ext_pool`.
+                    unsafe {
+                        let p = ext_pool.as_mut_ptr().add(local_word).cast::<f32>();
+                        _mm_storeu_ps(p, n1_v);
+                        _mm_storeu_ps(p.add(4), n2_v);
+                    }
+                    let eo = ext_base_word + (local_word as u32) + 1;
+                    local_word += 2;
+                    eo
+                } else {
+                    0
+                };
+
+                let mut uv01 = [0.0f32; 4];
+                if let Some(tc) = t0 {
+                    store_tex_slot!(
+                        uv01, stream, vtx_base, mem1, tc, t0_base, t0_stride, t0_scale_v,
+                        shuf_f32_2, shuf_i16_2, shuf_u16_2
+                    );
                 }
-            } else if norm_index3
+                if let Some(tc) = t1 {
+                    store_tex_slot!(
+                        uv01, stream, vtx_base, mem1, tc, t1_base, t1_stride, t1_scale_v,
+                        shuf_f32_2, shuf_i16_2, shuf_u16_2
+                    );
+                }
+
+                store_vertex_64b!(
+                    &mut out[written],
+                    pos_v,
+                    mtx_a_lane3,
+                    n0_v,
+                    base_mtx_b_lane3,
+                    color0,
+                    xf_hdr_offset,
+                    ext_off,
+                    uv01
+                );
+                written += 1;
+            }
+            *ext_written = local_word;
+            return written;
+        }
+
+        // General NTB SSSE3 loop (index3 Byte/Short/Float, Direct NTB, Short/Float single-idx).
+        for i in 0..count {
+            let vtx_base = i * vtx_size;
+            let mtx_a_lane3 = if has_pos_mtx {
+                let m = (base_mtx_a & !0x3F) | u32::from(stream[vtx_base] & 0x3F);
+                _mm_slli_si128::<12>(_mm_cvtsi32_si128(m as i32))
+            } else {
+                base_mtx_a_lane3
+            };
+
+            let p_off = vtx_base + pos_off;
+            let pos_idx = if POS_IDX16 {
+                u32::from(u16::from_be_bytes([stream[p_off], stream[p_off + 1]]))
+            } else {
+                u32::from(stream[p_off])
+            };
+            if (POS_IDX16 && pos_idx == 0xFFFF) || (!POS_IDX16 && pos_idx == 0xFF) {
+                continue;
+            }
+            let pos_addr = pos_base.wrapping_add(pos_idx.wrapping_mul(pos_stride)) as usize;
+            let pos_v: __m128 = if POS_IS_F32 {
+                load_f32x3_v!(mem1, pos_addr, pos_shuf)
+            } else {
+                load_i16x3_v!(mem1, pos_addr, pos_shuf, pos_scale_v, pos_scale)
+            };
+
+            let n_off = vtx_base + norm_off;
+            let (n0_v, n1_v, n2_v): (__m128, __m128, __m128) = if norm_index3
                 && matches!(norm_mode, VertexCompFormat::Index8 | VertexCompFormat::Index16)
             {
                 let (idx0, idx1, idx2) = if norm_mode == VertexCompFormat::Index16 {
-                    let s = &chunk[norm_off..norm_off + 6];
+                    let s = &stream[n_off..n_off + 6];
                     (
                         u32::from(u16::from_be_bytes([s[0], s[1]])),
                         u32::from(u16::from_be_bytes([s[2], s[3]])),
                         u32::from(u16::from_be_bytes([s[4], s[5]])),
                     )
                 } else {
-                    let s = &chunk[norm_off..norm_off + 3];
+                    let s = &stream[n_off..n_off + 3];
                     (u32::from(s[0]), u32::from(s[1]), u32::from(s[2]))
                 };
                 let off0 = norm_base.wrapping_add(idx0.wrapping_mul(norm_stride)) as usize;
@@ -805,14 +938,13 @@ mod x64 {
                 (_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps())
             } else {
                 let (src, base_off) = match norm_mode {
-                    VertexCompFormat::Direct => (chunk, norm_off),
+                    VertexCompFormat::Direct => (stream, n_off),
                     VertexCompFormat::Index16 => {
-                        let idx =
-                            u32::from(u16::from_be_bytes([chunk[norm_off], chunk[norm_off + 1]]));
+                        let idx = u32::from(u16::from_be_bytes([stream[n_off], stream[n_off + 1]]));
                         (mem1, norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize)
                     }
                     VertexCompFormat::Index8 => {
-                        let idx = u32::from(chunk[norm_off]);
+                        let idx = u32::from(stream[n_off]);
                         (mem1, norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize)
                     }
                     VertexCompFormat::NotPresent => unreachable!(),
@@ -858,7 +990,8 @@ mod x64 {
             };
 
             let color0 = decode_col0_slot(
-                chunk,
+                stream,
+                vtx_base,
                 mem1,
                 col0_off,
                 col0_mode,
@@ -868,8 +1001,7 @@ mod x64 {
             );
 
             let ext_off = if local_word + 2 <= ext_len {
-                // SAFETY: Bounds check guarantees `local_word..local_word + 2` in `ext_pool`,
-                // and each `[u32; 4]` is 16 writable bytes matching `_mm_storeu_ps`.
+                // SAFETY: Bounds check guarantees `local_word..local_word + 2` in `ext_pool`.
                 unsafe {
                     let p = ext_pool.as_mut_ptr().add(local_word).cast::<f32>();
                     _mm_storeu_ps(p, n1_v);
@@ -882,33 +1014,31 @@ mod x64 {
                 0
             };
 
-            let dst = &mut out[written];
-            // SAFETY: Compile-time layout assertions guarantee `pos` (0..12) + `mtx_a` (12..16)
-            // and `nrm0` (16..28) + `mtx_b` (28..32) are contiguous 16-byte spans of `RawGpuVertex`.
-            unsafe {
-                let p = (dst as *mut RawGpuVertex).cast::<f32>();
-                _mm_storeu_ps(p, pos_v);
-                _mm_storeu_ps(p.add(4), n0_v);
-            }
-            dst.mtx_a = mtx_a;
-            dst.mtx_b = base_mtx_b;
-            dst.color0 = color0;
-            dst.color1 = 0xFF00_0000;
-            dst.xf_hdr_off = xf_hdr_offset;
-            dst.ext_off = ext_off;
-            dst.uv01 = [0.0; 4];
+            let mut uv01 = [0.0f32; 4];
             if let Some(tc) = t0 {
                 store_tex_slot!(
-                    dst.uv01, chunk, mem1, tc, t0_base, t0_stride, t0_scale_v, shuf_f32_2,
+                    uv01, stream, vtx_base, mem1, tc, t0_base, t0_stride, t0_scale_v, shuf_f32_2,
                     shuf_i16_2, shuf_u16_2
                 );
             }
             if let Some(tc) = t1 {
                 store_tex_slot!(
-                    dst.uv01, chunk, mem1, tc, t1_base, t1_stride, t1_scale_v, shuf_f32_2,
+                    uv01, stream, vtx_base, mem1, tc, t1_base, t1_stride, t1_scale_v, shuf_f32_2,
                     shuf_i16_2, shuf_u16_2
                 );
             }
+
+            store_vertex_64b!(
+                &mut out[written],
+                pos_v,
+                mtx_a_lane3,
+                n0_v,
+                base_mtx_b_lane3,
+                color0,
+                xf_hdr_offset,
+                ext_off,
+                uv01
+            );
             written += 1;
         }
         *ext_written = local_word;
@@ -930,8 +1060,11 @@ mod x64 {
         out: &mut [RawGpuVertex],
     ) -> usize {
         let vtx_size = compiled.vertex_size as usize;
+        let count = out.len().min(stream.len() / vtx_size);
         let base_mtx_a = cp.matrix_index_a & 0x3FFF_FFFF;
         let base_mtx_b = cp.matrix_index_b & 0x00FF_FFFF;
+        let base_mtx_a_lane3 = _mm_slli_si128::<12>(_mm_cvtsi32_si128(base_mtx_a as i32));
+        let base_mtx_b_lane3 = _mm_slli_si128::<12>(_mm_cvtsi32_si128(base_mtx_b as i32));
 
         let pos_off = usize::from(compiled.pos_off);
         let pos_scale = compiled.pos_scale;
@@ -982,17 +1115,20 @@ mod x64 {
         });
 
         let mut written = 0usize;
-        for chunk in stream.chunks_exact(vtx_size).take(out.len()) {
-            let mtx_a = if HAS_POS_MTX {
-                (base_mtx_a & !0x3F) | u32::from(chunk[0] & 0x3F)
+        for i in 0..count {
+            let vtx_base = i * vtx_size;
+            let mtx_a_lane3 = if HAS_POS_MTX {
+                let m = (base_mtx_a & !0x3F) | u32::from(stream[vtx_base] & 0x3F);
+                _mm_slli_si128::<12>(_mm_cvtsi32_si128(m as i32))
             } else {
-                base_mtx_a
+                base_mtx_a_lane3
             };
 
+            let p_off = vtx_base + pos_off;
             let pos_idx = if POS_IDX16 {
-                u32::from(u16::from_be_bytes([chunk[pos_off], chunk[pos_off + 1]]))
+                u32::from(u16::from_be_bytes([stream[p_off], stream[p_off + 1]]))
             } else {
-                u32::from(chunk[pos_off])
+                u32::from(stream[p_off])
             };
             if (POS_IDX16 && pos_idx == 0xFFFF) || (!POS_IDX16 && pos_idx == 0xFF) {
                 continue;
@@ -1004,10 +1140,11 @@ mod x64 {
                 load_i16x3_v!(mem1, pos_addr, pos_shuf, pos_scale_v, pos_scale)
             };
 
+            let n_off = vtx_base + norm_off;
             let n0_v = match norm_mode {
                 VertexCompFormat::NotPresent => _mm_setzero_ps(),
                 VertexCompFormat::Index16 => {
-                    let idx = u32::from(u16::from_be_bytes([chunk[norm_off], chunk[norm_off + 1]]));
+                    let idx = u32::from(u16::from_be_bytes([stream[n_off], stream[n_off + 1]]));
                     let off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
                     load_vec3_v!(
                         mem1,
@@ -1023,7 +1160,7 @@ mod x64 {
                     )
                 }
                 VertexCompFormat::Index8 => {
-                    let idx = u32::from(chunk[norm_off]);
+                    let idx = u32::from(stream[n_off]);
                     let off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
                     load_vec3_v!(
                         mem1,
@@ -1040,8 +1177,8 @@ mod x64 {
                 }
                 VertexCompFormat::Direct => {
                     load_vec3_v!(
-                        chunk,
-                        norm_off,
+                        stream,
+                        n_off,
                         norm_fmt,
                         norm_scale_v,
                         norm_scale,
@@ -1055,7 +1192,8 @@ mod x64 {
             };
 
             let color0 = decode_col0_slot(
-                chunk,
+                stream,
+                vtx_base,
                 mem1,
                 col0_off,
                 col0_mode,
@@ -1064,38 +1202,39 @@ mod x64 {
                 col0_stride,
             );
 
-            let dst = &mut out[written];
-            // SAFETY: Compile-time layout assertions guarantee 16-byte spans for `pos+mtx_a` and `nrm0+mtx_b`.
-            unsafe {
-                let p = (dst as *mut RawGpuVertex).cast::<f32>();
-                _mm_storeu_ps(p, pos_v);
-                _mm_storeu_ps(p.add(4), n0_v);
-            }
-            dst.mtx_a = mtx_a;
-            dst.mtx_b = base_mtx_b;
-            dst.color0 = color0;
-            dst.color1 = 0xFF00_0000;
-            dst.xf_hdr_off = xf_hdr_offset;
-            dst.ext_off = 0;
-            dst.uv01 = [0.0; 4];
+            let mut uv01 = [0.0f32; 4];
             if let Some(tc) = t0 {
                 store_tex_slot!(
-                    dst.uv01, chunk, mem1, tc, t0_base, t0_stride, t0_scale_v, shuf_f32_2,
+                    uv01, stream, vtx_base, mem1, tc, t0_base, t0_stride, t0_scale_v, shuf_f32_2,
                     shuf_i16_2, shuf_u16_2
                 );
             }
             if let Some(tc) = t1 {
                 store_tex_slot!(
-                    dst.uv01, chunk, mem1, tc, t1_base, t1_stride, t1_scale_v, shuf_f32_2,
+                    uv01, stream, vtx_base, mem1, tc, t1_base, t1_stride, t1_scale_v, shuf_f32_2,
                     shuf_i16_2, shuf_u16_2
                 );
             }
+
+            store_vertex_64b!(
+                &mut out[written],
+                pos_v,
+                mtx_a_lane3,
+                n0_v,
+                base_mtx_b_lane3,
+                color0,
+                xf_hdr_offset,
+                0u32,
+                uv01
+            );
             written += 1;
         }
         written
     }
 
     /// SSSE3 decoder for direct immediate-mode 3D vertex streams.
+    /// Indexes into full `stream` (`vtx_base + off`) so 16-byte SIMD loads succeed
+    /// across all vertices except the very last vertex tail.
     #[target_feature(enable = "ssse3")]
     pub(super) fn decode_direct_ssse3<const POS_IS_F32: bool, const HAS_POS_MTX: bool>(
         cp: &CpState,
@@ -1106,8 +1245,11 @@ mod x64 {
         out: &mut [RawGpuVertex],
     ) -> usize {
         let vtx_size = compiled.vertex_size as usize;
+        let count = out.len().min(stream.len() / vtx_size);
         let base_mtx_a = cp.matrix_index_a & 0x3FFF_FFFF;
         let base_mtx_b = cp.matrix_index_b & 0x00FF_FFFF;
+        let base_mtx_a_lane3 = _mm_slli_si128::<12>(_mm_cvtsi32_si128(base_mtx_a as i32));
+        let base_mtx_b_lane3 = _mm_slli_si128::<12>(_mm_cvtsi32_si128(base_mtx_b as i32));
 
         let pos_off = usize::from(compiled.pos_off);
         let pos_scale = compiled.pos_scale;
@@ -1156,25 +1298,28 @@ mod x64 {
         });
 
         let mut written = 0usize;
-        for chunk in stream.chunks_exact(vtx_size).take(out.len()) {
-            let mtx_a = if HAS_POS_MTX {
-                (base_mtx_a & !0x3F) | u32::from(chunk[0] & 0x3F)
+        for i in 0..count {
+            let vtx_base = i * vtx_size;
+            let mtx_a_lane3 = if HAS_POS_MTX {
+                let m = (base_mtx_a & !0x3F) | u32::from(stream[vtx_base] & 0x3F);
+                _mm_slli_si128::<12>(_mm_cvtsi32_si128(m as i32))
             } else {
-                base_mtx_a
+                base_mtx_a_lane3
             };
 
             let pos_v = if POS_IS_F32 {
-                load_f32x3_v!(chunk, pos_off, pos_shuf)
+                load_f32x3_v!(stream, vtx_base + pos_off, pos_shuf)
             } else {
-                load_i16x3_v!(chunk, pos_off, pos_shuf, pos_scale_v, pos_scale)
+                load_i16x3_v!(stream, vtx_base + pos_off, pos_shuf, pos_scale_v, pos_scale)
             };
 
+            let n_off = vtx_base + norm_off;
             let n0_v = match norm_mode {
                 VertexCompFormat::NotPresent => _mm_setzero_ps(),
                 VertexCompFormat::Direct => {
                     load_vec3_v!(
-                        chunk,
-                        norm_off,
+                        stream,
+                        n_off,
                         norm_fmt,
                         norm_scale_v,
                         norm_scale,
@@ -1186,7 +1331,7 @@ mod x64 {
                     )
                 }
                 VertexCompFormat::Index16 => {
-                    let idx = u32::from(u16::from_be_bytes([chunk[norm_off], chunk[norm_off + 1]]));
+                    let idx = u32::from(u16::from_be_bytes([stream[n_off], stream[n_off + 1]]));
                     let off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
                     load_vec3_v!(
                         mem1,
@@ -1202,7 +1347,7 @@ mod x64 {
                     )
                 }
                 VertexCompFormat::Index8 => {
-                    let idx = u32::from(chunk[norm_off]);
+                    let idx = u32::from(stream[n_off]);
                     let off = norm_base.wrapping_add(idx.wrapping_mul(norm_stride)) as usize;
                     load_vec3_v!(
                         mem1,
@@ -1220,7 +1365,8 @@ mod x64 {
             };
 
             let color0 = decode_col0_slot(
-                chunk,
+                stream,
+                vtx_base,
                 mem1,
                 col0_off,
                 col0_mode,
@@ -1229,32 +1375,31 @@ mod x64 {
                 col0_stride,
             );
 
-            let dst = &mut out[written];
-            // SAFETY: Compile-time layout assertions guarantee 16-byte spans for `pos+mtx_a` and `nrm0+mtx_b`.
-            unsafe {
-                let p = (dst as *mut RawGpuVertex).cast::<f32>();
-                _mm_storeu_ps(p, pos_v);
-                _mm_storeu_ps(p.add(4), n0_v);
-            }
-            dst.mtx_a = mtx_a;
-            dst.mtx_b = base_mtx_b;
-            dst.color0 = color0;
-            dst.color1 = 0xFF00_0000;
-            dst.xf_hdr_off = xf_hdr_offset;
-            dst.ext_off = 0;
-            dst.uv01 = [0.0; 4];
+            let mut uv01 = [0.0f32; 4];
             if let Some(tc) = t0 {
                 store_tex_slot!(
-                    dst.uv01, chunk, mem1, tc, t0_base, t0_stride, t0_scale_v, shuf_f32_2,
+                    uv01, stream, vtx_base, mem1, tc, t0_base, t0_stride, t0_scale_v, shuf_f32_2,
                     shuf_i16_2, shuf_u16_2
                 );
             }
             if let Some(tc) = t1 {
                 store_tex_slot!(
-                    dst.uv01, chunk, mem1, tc, t1_base, t1_stride, t1_scale_v, shuf_f32_2,
+                    uv01, stream, vtx_base, mem1, tc, t1_base, t1_stride, t1_scale_v, shuf_f32_2,
                     shuf_i16_2, shuf_u16_2
                 );
             }
+
+            store_vertex_64b!(
+                &mut out[written],
+                pos_v,
+                mtx_a_lane3,
+                n0_v,
+                base_mtx_b_lane3,
+                color0,
+                xf_hdr_offset,
+                0u32,
+                uv01
+            );
             written += 1;
         }
         written
