@@ -1321,6 +1321,15 @@ impl Asm {
         self.modrm_sib(src.lo(), base, idx, 0, disp);
     }
 
+    /// `cvtsd2si r32, xmm` (round f64 -> i32 using MXCSR RN; returns `0x8000_0000` on overflow/NaN).
+    pub fn cvtsd2si32(&mut self, dst: Reg, src: Xmm) {
+        self.push(0xF2);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x2D);
+        self.modrm_rr(dst.lo(), src.lo());
+    }
+
     /// `cvttsd2si r32, xmm` (truncate f64 -> i32; returns `0x8000_0000` on overflow/NaN).
     pub fn cvttsd2si32(&mut self, dst: Reg, src: Xmm) {
         self.push(0xF2);

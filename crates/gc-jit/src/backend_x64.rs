@@ -5006,7 +5006,7 @@ impl BlockCompiler {
             }
         }
 
-        // 2e. Out-of-line quantized integer `psq_l*` (GQR types 4..=7) stubs (MEM1 + Locked L1).
+        // 2e. Out-of-line quantized integer `psq_l*` (GQR types 4..=7) stubs (MEM1 + DTLB + Locked L1).
         for psq in core::mem::take(&mut self.psq_int_load_stubs) {
             self.a.bind(psq.stub_label);
             self.a.shr32_ri(Reg::Rdx, 16);
@@ -5014,22 +5014,52 @@ impl BlockCompiler {
             self.a.cmp32_ri(Reg::Rdx, 4);
             self.a.jcc(Cc::B, psq.slow_label);
 
-            // Stash `ld_type` in `Xmm2` while resolving MEM1 vs Locked L1 base pointer.
+            // Stash `ld_type` in `Xmm2` while resolving MEM1 / DTLB / Locked L1 base pointer.
             self.a.movd_xr(Xmm::Xmm2, Reg::Rdx);
             self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, smc_phys) as i32, Reg::Rax);
             let psq_l_l1 = self.a.label();
+            let psq_l_dtlb = self.a.label();
+            let psq_l_mem1_base = self.a.label();
             let psq_l_have_base = self.a.label();
             self.a.mov32_rr(Reg::Rcx, Reg::Rax);
             if self.cfg.fast_mem1_mode == 2 {
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ns, psq_l_dtlb);
                 self.a.and32_ri(Reg::Rcx, 0xBFFF_FFFF);
                 self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
             }
             let max_start = mem1_len.saturating_sub(3);
             self.a.cmp32_ri(Reg::Rcx, max_start as i32);
             self.a.jcc(Cc::Ae, psq_l_l1);
+            self.a.bind(psq_l_mem1_base);
             self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
             self.a.movq_xr(Xmm::Xmm3, Reg::Rdx);
             self.a.jmp(psq_l_have_base);
+
+            // Inline `dtlb_r` lookup for paged quantized `psq_l*` (`0x7Fxx_xxxx`).
+            self.a.bind(psq_l_dtlb);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shr32_ri(Reg::Rdx, 12);
+            self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rcx,
+                Reg::Rbp,
+                Reg::Rdx,
+                offset_of!(JitContext, dtlb_r) as i32,
+            );
+            self.a.cmp32_ri(Reg::Rcx, -1);
+            self.a.jcc(Cc::E, psq.slow_label);
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp32_ri(Reg::Rcx, 4092);
+            self.a.jcc(Cc::A, psq.slow_label);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rdx,
+                Reg::Rbp,
+                Reg::Rdx,
+                (offset_of!(JitContext, dtlb_r) + 4) as i32,
+            );
+            self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+            self.a.jmp(psq_l_mem1_base);
 
             self.a.bind(psq_l_l1);
             self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
@@ -5131,7 +5161,7 @@ impl BlockCompiler {
             self.a.jmp(psq.done_label);
         }
 
-        // 2f. Out-of-line quantized integer `psq_st*` (GQR types 4..=7) stubs (MEM1 + Locked L1).
+        // 2f. Out-of-line quantized integer `psq_st*` (GQR types 4..=7) stubs (MEM1 + DTLB + Locked L1).
         for psq in core::mem::take(&mut self.psq_int_store_stubs) {
             self.a.bind(psq.stub_label);
             self.a.and32_ri(Reg::Rdx, 7);
@@ -5140,21 +5170,51 @@ impl BlockCompiler {
 
             self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, smc_phys) as i32, Reg::Rax);
             let psq_s_l1 = self.a.label();
+            let psq_s_dtlb = self.a.label();
+            let psq_s_mem1_ready = self.a.label();
             let psq_s_scale = self.a.label();
             self.a.mov32_rr(Reg::Rcx, Reg::Rax);
             if self.cfg.fast_mem1_mode == 2 {
+                self.a.test32_rr(Reg::Rax, Reg::Rax);
+                self.a.jcc(Cc::Ns, psq_s_dtlb);
                 self.a.and32_ri(Reg::Rcx, 0xBFFF_FFFF);
                 self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);
             }
             let max_start = mem1_len.saturating_sub(3);
             self.a.cmp32_ri(Reg::Rcx, max_start as i32);
             self.a.jcc(Cc::Ae, psq_s_l1);
+            self.a.bind(psq_s_mem1_ready);
             self.a.mov32_rr(Reg::Rax, Reg::Rcx);
             self.a.and32_ri(Reg::Rax, 0xFFF);
             self.a.cmp32_ri(Reg::Rax, 4092);
             self.a.jcc(Cc::A, psq.slow_label);
             self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, mmio_val) as i32, 0);
             self.a.jmp(psq_s_scale);
+
+            // Inline `dtlb_w` lookup for paged quantized `psq_st*` (`0x7Fxx_xxxx`).
+            self.a.bind(psq_s_dtlb);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shr32_ri(Reg::Rdx, 12);
+            self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rcx,
+                Reg::Rbp,
+                Reg::Rdx,
+                offset_of!(JitContext, dtlb_w) as i32,
+            );
+            self.a.cmp32_ri(Reg::Rcx, -1);
+            self.a.jcc(Cc::E, psq.slow_label);
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp32_ri(Reg::Rcx, 4092);
+            self.a.jcc(Cc::A, psq.slow_label);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rdx,
+                Reg::Rbp,
+                Reg::Rdx,
+                (offset_of!(JitContext, dtlb_w) + 4) as i32,
+            );
+            self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+            self.a.jmp(psq_s_mem1_ready);
 
             self.a.bind(psq_s_l1);
             self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);

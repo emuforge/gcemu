@@ -2471,3 +2471,85 @@ fn paged_mmu_dtlb_and_targeted_tlbie_match_interpreter() {
         "tlbie must preserve IBAT blocks instead of wiping entire JIT cache"
     );
 }
+
+#[test]
+fn fctiw_mffs_mtfsfi_and_paged_psq_match_interpreter() {
+    let mut bus = JitTestBus::new(0x0020_0000);
+    let mut cpu = cpu_at(0x8000_1000);
+    cpu.msr = msr_bits::FP | msr_bits::IR | msr_bits::DR;
+    cpu.spr[spr::HID2] = hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT1U] = 0xC000_01FE;
+    cpu.spr[spr::DBAT1L] = 0x0000_002A;
+    cpu.rebuild_bats();
+
+    // Paged SR7 mapping: 0x7FC0_0000 -> phys 0x0010_0000 (R/W)
+    let vsid = 7u32;
+    cpu.sr[7] = vsid;
+    cpu.spr[spr::SDR1] = 0x0002_0000;
+    cpu.update_sdr1();
+    let ea = 0x7FC0_0000u32;
+    let page_idx = (ea >> 12) & 0xFFFF;
+    let api = (ea >> 22) & 0x3F;
+    let hash = (vsid ^ page_idx) & 0x3FF;
+    let pte_addr = 0x0002_0000 + (hash << 6);
+    bus.write32(pte_addr, 0x8000_0000 | (vsid << 7) | api, 0);
+    bus.write32(pte_addr + 4, 0x0010_0000 | 0x182, 0);
+
+    // GQR0 = float32, GQR1 = i16 load/store (scale 0)
+    cpu.spr[spr::GQR0] = 0;
+    cpu.spr[spr::GQR0 + 1] = (7 << 16) | 7;
+    cpu.gpr[3] = ea;
+    cpu.fpr[1].ps0 = 3.75_f64.to_bits();
+    cpu.fpr[1].ps1 = (-2.5_f64).to_bits();
+    cpu.fpr[2].ps0 = 3.25_f64.to_bits();
+    cpu.fpr[2].ps1 = 1.0_f64.to_bits();
+    cpu.fpr[3].ps0 = (-0.25_f64).to_bits();
+    cpu.fpr[3].ps1 = 5.0_f64.to_bits();
+    cpu.fpr[4].ps0 = 42.0_f64.to_bits();
+    cpu.fpr[4].ps1 = 9.0_f64.to_bits();
+    cpu.fpr[5].ps0 = 12.5_f64.to_bits();
+    cpu.fpr[5].ps1 = (-6.25_f64).to_bits();
+
+    let mtfsfi =
+        |crfd: u32, imm: u32| -> u32 { (63 << 26) | (crfd << 23) | (imm << 12) | (134 << 1) };
+    let psq_d = |op: u32, fr: u32, ra: u32, w: u32, gqr: u32, disp: i16| -> u32 {
+        (op << 26) | (fr << 21) | (ra << 16) | (w << 15) | (gqr << 12) | ((disp as u32) & 0xFFF)
+    };
+
+    let prog = [
+        // fctiw cases + mffs readback + mtfsfi field 4 & field 7 (no-op RN=0)
+        x_form(63, 10, 0, 1, 14, false), // fctiw f10, f1 (+3.75 -> 4, FR=1, FI=1)
+        x_form(63, 11, 0, 0, 583, false), // mffs f11
+        x_form(63, 12, 0, 2, 14, false), // fctiw f12, f2 (+3.25 -> 3, FR=0, FI=1)
+        x_form(63, 13, 0, 0, 583, false), // mffs f13
+        x_form(63, 14, 0, 3, 14, false), // fctiw f14, f3 (-0.25 -> -0 -> 0xFFF8_0001_0000_0000)
+        x_form(63, 15, 0, 4, 14, false), // fctiw f15, f4 (42.0 -> 42, exact)
+        mtfsfi(4, 0xA),                  // mtfsfi 4, 0xA (FPRF nibble)
+        mtfsfi(7, 0x0),                  // mtfsfi 7, 0x0 (unchanged RN/NI/XE fast path)
+        x_form(63, 16, 0, 0, 583, false), // mffs f16
+        // Paged 0x7FC0_0000 psq_st / psq_l (Type 0 f32 + Type 7 i16)
+        psq_d(60, 5, 3, 0, 0, 0x00), // psq_st f5, 0x00(r3), 0, gqr0 (f32)
+        psq_d(56, 17, 3, 0, 0, 0x00), // psq_l  f17, 0x00(r3), 0, gqr0 (f32)
+        psq_d(60, 4, 3, 0, 1, 0x10), // psq_st f4, 0x10(r3), 0, gqr1 (i16)
+        psq_d(56, 18, 3, 0, 1, 0x10), // psq_l  f18, 0x10(r3), 0, gqr1 (i16)
+        i_form(0, false, false),
+    ];
+    bus.write_code(0x1000, &prog);
+    cpu.pc = 0x8000_1000;
+
+    let mut jit = GekkoJit::new();
+    jit.run_checked(&mut cpu, &mut bus, 120)
+        .expect("fctiw, mffs, mtfsfi, and paged psq_l/psq_st must match interpreter bit-for-bit");
+    assert_eq!(cpu.fpr[10].ps0, 0xFFF8_0000_0000_0004);
+    assert_eq!(cpu.fpr[12].ps0, 0xFFF8_0000_0000_0003);
+    assert_eq!(cpu.fpr[14].ps0, 0xFFF8_0001_0000_0000);
+    assert_eq!(cpu.fpr[15].ps0, 0xFFF8_0000_0000_002A);
+    assert_eq!(cpu.fpr[17].ps0_f64(), 12.5);
+    assert_eq!(cpu.fpr[17].ps1_f64(), -6.25);
+    assert_eq!(cpu.fpr[18].ps0_f64(), 42.0);
+    assert_eq!(cpu.fpr[18].ps1_f64(), 9.0);
+}

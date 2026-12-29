@@ -590,16 +590,16 @@ impl BlockCompiler {
 
         // --- Type 0: IEEE-754 float32 (ignores scale; uses hardware fastmem when active!) ---
         if self.fastmem_active() {
+            let fault_stub_lbl = self.a.label();
+            let resume_lbl = self.a.label();
             if !use_base_disp {
                 let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
                     || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
                 if !skip_high {
                     self.a.test32_rr(Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ns, slow_lbl);
+                    self.a.jcc(Cc::Ns, fault_stub_lbl);
                 }
             }
-            let fault_stub_lbl = self.a.label();
-            let resume_lbl = self.a.label();
             let fault_offset = self.a.len();
             if scalar {
                 if self.cfg.has_movbe {
@@ -720,10 +720,14 @@ impl BlockCompiler {
         if update {
             let r_ra = self.gpr.lock_write(&mut self.a, ra, &gpr_nu);
             self.a.mov32_rr(r_ra, Reg::Rax);
-            if self.fastmem_active() {
+            if self.fastmem_active() && known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
                 self.gpr.mark_high_base(ra);
             }
-        } else if !indexed && ra != 0 && self.fastmem_active() {
+        } else if !indexed
+            && ra != 0
+            && self.fastmem_active()
+            && known_ea.is_some_and(|ea| ea >= 0x8000_0000)
+        {
             self.gpr.mark_high_base(ra);
         }
         LowerOutcome::Continue
@@ -802,14 +806,6 @@ impl BlockCompiler {
             let snap = self.capture_snapshot();
             let fault_stub_lbl = self.a.label();
 
-            if base_disp.is_none() {
-                let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
-                    || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
-                if !skip_high {
-                    self.a.test32_rr(Reg::Rax, Reg::Rax);
-                    self.a.jcc(Cc::Ns, slow_lbl);
-                }
-            }
             if self.fpr.is_single(fs) {
                 if self.fpr.is_no_subnormal_f32(fs) {
                     // Already single-precision AND guaranteed subnormal-free (`NI == 1` arith):
@@ -872,6 +868,15 @@ impl BlockCompiler {
 
                 if base_disp.is_none() {
                     self.a.movd_rx(Reg::Rax, Xmm::Xmm3);
+                }
+            }
+
+            if base_disp.is_none() {
+                let skip_high = known_ea.is_some_and(|ea| ea >= 0x8000_0000)
+                    || (!indexed && ra != 0 && self.gpr.is_high_base(ra));
+                if !skip_high {
+                    self.a.test32_rr(Reg::Rax, Reg::Rax);
+                    self.a.jcc(Cc::Ns, fault_stub_lbl);
                 }
             }
 
@@ -955,10 +960,14 @@ impl BlockCompiler {
         if update {
             let r_ra = self.gpr.lock_write(&mut self.a, ra, &gpr_nu);
             self.a.mov32_rr(r_ra, Reg::Rax);
-            if self.fastmem_active() {
+            if self.fastmem_active() && known_ea.is_some_and(|ea| ea >= 0x8000_0000) {
                 self.gpr.mark_high_base(ra);
             }
-        } else if !indexed && ra != 0 && self.fastmem_active() {
+        } else if !indexed
+            && ra != 0
+            && self.fastmem_active()
+            && known_ea.is_some_and(|ea| ea >= 0x8000_0000)
+        {
             self.gpr.mark_high_base(ra);
         }
         LowerOutcome::Continue
@@ -2079,13 +2088,18 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 LowerOutcome::Continue
             }
-            15 if self.cfg.fp_arith_fast => {
-                // fctiwz (preserves fd.ps1!)
+            14 | 15 if self.cfg.fp_arith_fast => {
+                // fctiw (RN == 0 round-ties-even) / fctiwz (truncate toward zero), preserves fd.ps1!
+                let is_trunc = decode::subop10(inst) == 15;
                 self.before_non_fprf_write(fd);
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
                 self.a.movsd_rr(Xmm::Xmm0, xb);
-                self.a.cvttsd2si32(Reg::Rax, Xmm::Xmm0);
+                if is_trunc {
+                    self.a.cvttsd2si32(Reg::Rax, Xmm::Xmm0);
+                } else {
+                    self.a.cvtsd2si32(Reg::Rax, Xmm::Xmm0);
+                }
                 self.a.cmp32_ri(Reg::Rax, i32::MIN);
                 self.a.jcc(Cc::E, slow_lbl);
 
@@ -2099,6 +2113,16 @@ impl BlockCompiler {
                 self.a.test32_ri(Reg::Rdx, fpscr_bits::XE);
                 self.a.jcc(Cc::Ne, slow_lbl);
                 self.a.and32_ri(Reg::Rdx, !fpscr_bits::FR);
+                if !is_trunc {
+                    // `fctiw`: set `FR` iff `|rounded| > |b|`.
+                    self.a.andpd_xm(Xmm::Xmm1, Reg::Rbp, FP_ABS_MASK);
+                    self.a.andpd_xm(Xmm::Xmm0, Reg::Rbp, FP_ABS_MASK);
+                    let no_fr = self.a.label();
+                    self.a.ucomisd(Xmm::Xmm1, Xmm::Xmm0);
+                    self.a.jcc(Cc::Be, no_fr);
+                    self.a.or32_ri(Reg::Rdx, fpscr_bits::FR);
+                    self.a.bind(no_fr);
+                }
                 self.a.or32_ri(Reg::Rdx, fpscr_bits::FI | fpscr_bits::XX | fpscr_bits::FX);
                 self.a.jmp(write_lbl);
 
@@ -2113,7 +2137,7 @@ impl BlockCompiler {
                 self.a.test32_rr(Reg::Rax, Reg::Rax);
                 let hi_done = self.a.label();
                 self.a.jcc(Cc::Ne, hi_done);
-                self.a.movq_rx(Reg::Rcx, Xmm::Xmm0);
+                self.a.movq_rx(Reg::Rcx, xb);
                 self.a.shr64_ri(Reg::Rcx, 63);
                 self.a.or32_rr(Reg::Rdx, Reg::Rcx);
                 self.a.bind(hi_done);
@@ -2125,6 +2149,43 @@ impl BlockCompiler {
                 self.a.movsd_rr(xd, Xmm::Xmm0);
                 self.fpr.set_is_single(fd, false);
                 LowerOutcome::Continue
+            }
+            583 => {
+                // mffs (reads full FPSCR into fd.ps0 with 0xFFF8_0000 prefix, preserves fd.ps1)
+                self.flush_deferred_fprf();
+                self.before_non_fprf_write(fd);
+                self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.mov64_ri(Reg::Rdx, 0xFFF8_0000_0000_0000);
+                self.a.or64_rr(Reg::Rax, Reg::Rdx);
+                self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
+                let xd = self.fpr.lock_read_write(&mut self.a, fd, &fpr_nu, Reg::Rdx);
+                self.a.movsd_rr(xd, Xmm::Xmm0);
+                self.fpr.set_is_single(fd, false);
+                LowerOutcome::Continue
+            }
+            134 => {
+                // mtfsfi: inline fast paths for field 7 (no-op when nibble unchanged) and field 4 (FPRF).
+                let field = decode::crfd(inst);
+                let imm = decode::mtfsfi_imm(inst);
+                if field == 7 {
+                    let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                    self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                    self.a.and32_ri(Reg::Rax, 0xF);
+                    self.a.cmp32_ri(Reg::Rax, imm as i32);
+                    self.a.jcc(Cc::Ne, slow_lbl);
+                    LowerOutcome::Continue
+                } else if field == 4 {
+                    self.flush_deferred_fprf();
+                    self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                    self.a.and32_ri(Reg::Rax, !0x0000_F000);
+                    if imm != 0 {
+                        self.a.or32_ri(Reg::Rax, imm << 12);
+                    }
+                    self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rax);
+                    LowerOutcome::Continue
+                } else {
+                    LowerOutcome::Fallback
+                }
             }
             0 | 32 => {
                 // fcmpu / fcmpo
