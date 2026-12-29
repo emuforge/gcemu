@@ -358,6 +358,41 @@ impl Machine {
         (w, h)
     }
 
+    /// Computes active VI scanout target `(xfb_addr, width, height, line_stride)`
+    /// for multi-band / partial Vulkan XFB stitching (Dolphin `StitchXFBCopy`).
+    #[must_use]
+    fn vi_xfb_target(&self) -> (u32, u32, u32, u32) {
+        let addr = self.bus.vi.xfb_address_top();
+        if addr == 0 {
+            return (0, 0, 0, 0);
+        }
+        let wpl = u32::from((self.bus.vi.picture_config >> 8) & 0x7F);
+        let width = (wpl * 16).min(640);
+        let field_height = u32::from((self.bus.vi.vertical_timing >> 4) & 0x3FF);
+        let non_interlaced = self.bus.vi.is_non_interlaced();
+        let height =
+            if non_interlaced { field_height } else { field_height.saturating_mul(2) }.min(528);
+        if width == 0 || height == 0 {
+            return (0, 0, 0, 0);
+        }
+        let raw_stride = u32::from(self.bus.vi.picture_config & 0xFF) * 32;
+        let line_stride = if !non_interlaced && raw_stride >= width * 4 {
+            raw_stride / 2
+        } else if raw_stride > 0 {
+            raw_stride
+        } else {
+            width * 2
+        };
+        (addr, width, height, line_stride)
+    }
+
+    fn sync_vulkan_vi_target(&mut self) {
+        let (addr, width, height, stride) = self.vi_xfb_target();
+        if let Some(vk) = self.gx.as_vulkan_mut() {
+            vk.set_vi_xfb_target(addr, width, height, stride);
+        }
+    }
+
     /// Presents the latest Vulkan frame into an exported Unix opaque-FD ring slot
     /// for zero-copy `forge_app::Screen::share` / `Screen::shared` presentation.
     ///
@@ -368,6 +403,7 @@ impl Machine {
         &mut self,
         released_ids: Vec<u32>,
     ) -> Result<Option<SharedPresent>, String> {
+        self.sync_vulkan_vi_target();
         let (w, h) = self.active_display_dims();
         if let Some(vk) = self.gx.as_vulkan_mut() {
             vk.present_shared(w, h, released_ids)
@@ -385,6 +421,7 @@ impl Machine {
         &mut self,
         released_ids: Vec<u32>,
     ) -> Result<Option<DmabufFrame>, String> {
+        self.sync_vulkan_vi_target();
         let (w, h) = self.active_display_dims();
         if let Some(vk) = self.gx.as_vulkan_mut() {
             vk.present_dmabuf(w, h, released_ids)
@@ -410,6 +447,7 @@ impl Machine {
         &mut self,
         released: Vec<(u32, Option<std::os::fd::OwnedFd>)>,
     ) -> Result<Option<AhbFrame>, String> {
+        self.sync_vulkan_vi_target();
         let (w, h) = self.active_display_dims();
         if let Some(vk) = self.gx.as_vulkan_mut() {
             vk.present_android_ahb(w, h, released)
@@ -489,7 +527,12 @@ impl Machine {
         let lang = u32::from(self.power_on.language.to_sram_byte());
         self.bus.exi.insert_memcard(
             idx,
-            MemoryCard::new_formatted_16mb(shift_jis, 0, lang, u64::from(self.power_on.rtc_gc_secs)),
+            MemoryCard::new_formatted_16mb(
+                shift_jis,
+                0,
+                lang,
+                u64::from(self.power_on.rtc_gc_secs),
+            ),
         );
         self.sync_memcard_flash_id(idx);
     }
@@ -856,6 +899,7 @@ impl Machine {
     ) -> FrameResult {
         self.bus.pads = *pads;
         let _ = self.bus.take_field_ready();
+        self.sync_vulkan_vi_target();
 
         let prof_on = self.profiling;
         let frame_t0 = if prof_on { Some(Instant::now()) } else { None };
@@ -943,6 +987,7 @@ impl Machine {
         // - Otherwise scan out the VI XFB from MEM1 (SoftwareGx or CPU-written MEM1 XFBs).
         let scan_t0 = if prof_on { Some(Instant::now()) } else { None };
         let (w, h) = if skip_cpu_scanout {
+            self.sync_vulkan_vi_target();
             self.vi_active_dims()
         } else {
             self.refresh_active_framebuffer()
@@ -976,6 +1021,7 @@ impl Machine {
     /// Populates [`Self::framebuffer`] from the active backend (async Vulkan GPU readback
     /// at all scales `1x..=8x` once GX has presented an XFB, or VI MEM1 YUV422 scanout).
     pub fn refresh_active_framebuffer(&mut self) -> (u32, u32) {
+        self.sync_vulkan_vi_target();
         let (w, h) =
             if self.gx.is_vulkan() && self.bus.vi.xfb_top != 0 && self.gx.has_presented_xfb() {
                 self.gx.readout_rgba(&mut self.framebuffer_rgba)

@@ -367,6 +367,8 @@ pub struct VulkanGxBackend {
     tex_invalidated_this_frame: bool,
     /// Persistent Z-freeze reference plane `[dz_dx, dz_dy, z_origin]` in normalized `[0, 1]` depth per EFB pixel.
     zfreeze_ref: [f32; 3],
+    /// Cached `(addr, width, height, line_stride)` sent to the worker for multi-band XFB stitching.
+    last_vi_target: (u32, u32, u32, u32),
 }
 
 impl std::fmt::Debug for VulkanGxBackend {
@@ -429,6 +431,7 @@ impl VulkanGxBackend {
             has_presented_xfb: false,
             tex_invalidated_this_frame: false,
             zfreeze_ref: [0.0, 0.0, 1.0],
+            last_vi_target: (0, 0, 0, 0),
         })
     }
 
@@ -489,6 +492,20 @@ impl VulkanGxBackend {
     /// render targets stall-free).
     pub fn set_efb_copy_to_ram(&mut self, enable: bool) {
         self.force_efb_copy_to_ram = enable;
+    }
+
+    /// Updates the active VI XFB scanout target `(addr, width, height, line_stride)`
+    /// so partial / multi-band XFB copies are stitched at presentation time matching
+    /// Dolphin's `TextureCacheBase::StitchXFBCopy`.
+    pub fn set_vi_xfb_target(&mut self, addr: u32, width: u32, height: u32, stride: u32) {
+        let target = (addr, width, height, stride);
+        if self.last_vi_target != target {
+            self.last_vi_target = target;
+            let _ = self.cmd_tx.send(GxCmd::SetViXfbTarget { addr, width, height, stride });
+            if addr != 0 {
+                self.snapshot_dirty = true;
+            }
+        }
     }
 
     /// Submits raw GX FIFO bytes with full MEM1 access for display lists, indexed
@@ -921,6 +938,7 @@ impl GxBackend for VulkanGxBackend {
         self.has_presented_xfb = false;
         self.tex_invalidated_this_frame = false;
         self.zfreeze_ref = [0.0, 0.0, 1.0];
+        self.last_vi_target = (0, 0, 0, 0);
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
             let _ = rx.recv();
@@ -1401,10 +1419,13 @@ impl GxEventSink for VkBatchCollector<'_> {
         // waits once at end of frame on the already-staged slot (`stage_readback = true`).
         let _ = self.cmd_tx.send(GxCmd::CopyXfbGpuOnly {
             batch,
+            dest_addr: req.dest_addr,
+            dest_stride: req.dest_stride,
             src_left: req.src_left,
             src_top: req.src_top,
             src_width: req.src_width,
             src_height: req.src_height,
+            y_scale: req.y_scale,
             odd_field: *self.odd_field,
             post_clear,
             stage_readback: !self.used_shared_present,
@@ -4809,5 +4830,134 @@ mod tests {
             assert_eq!((sw, sh), (640 * 4, 480 * 4));
             assert_eq!(&snap_rgba[right_px..right_px + 4], &[220, 110, 40, 255]);
         }
+    }
+
+    #[test]
+    fn vulkan_multi_band_xfb_stitching_and_dummy_clear_isolation() {
+        let cfg = GxRenderConfig {
+            render_scale: 1,
+            deinterlace: DeinterlaceMode::Bob,
+            fxaa: false,
+            ..GxRenderConfig::default()
+        };
+        let Ok(mut vk_gx) = VulkanGxBackend::new(cfg) else {
+            return;
+        };
+        let mut mem1 = vec![0u8; 4 * 1024 * 1024];
+
+        // Configure VI target to 512x450, line_stride = 1024 at 0x0020_0000
+        // (mirrors 3xMSAA half-height EFB games such as Rogue Squadron II/III).
+        let xfb_base: u32 = 0x0020_0000;
+        let line_stride: u32 = 512 * 2;
+        vk_gx.set_vi_xfb_target(xfb_base, 512, 450, line_stride);
+
+        let mut fifo = Vec::new();
+        let push_bp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_BP_REG);
+            fifo.extend_from_slice(&(((u32::from(r)) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+        let push_cp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_CP_REG);
+            fifo.push(r);
+            fifo.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_xf = |fifo: &mut Vec<u8>, addr: u16, words: &[u32]| {
+            fifo.push(opcode::LOAD_XF_REG);
+            fifo.extend_from_slice(&((words.len() as u16) - 1).to_be_bytes());
+            fifo.extend_from_slice(&addr.to_be_bytes());
+            for w in words {
+                fifo.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let f2u = f32::to_bits;
+
+        // Ortho full-screen quad setup, TEV stage 0 outputs vertex color.
+        push_xf(
+            &mut fifo,
+            0x0000,
+            &[
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+            ],
+        );
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[f2u(1.0), f2u(0.0), f2u(1.0), f2u(0.0), f2u(1.0), f2u(0.0), 1],
+        );
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[1]); // 1 color channel
+        push_xf(&mut fifo, xf::addr::COLOR_CHAN_0, &[1]); // color0 = vertex
+        push_xf(&mut fifo, xf::addr::ALPHA_CHAN_0, &[1]); // alpha0 = vertex
+        push_cp(&mut fifo, 0x50, (1 << 9) | (1 << 13)); // pos + clr0 direct
+        push_cp(&mut fifo, 0x70, (1 << 0) | (4 << 1) | (1 << 13) | (5 << 14)); // f32 xyz, rgba8
+        push_bp(&mut fifo, bp::reg::GENMODE, 1 << 4); // 1 color chan, 1 TEV stage
+        push_bp(&mut fifo, bp::reg::ZMODE, 0);
+        push_bp(&mut fifo, bp::reg::BLENDMODE, (1 << 3) | (1 << 4)); // color + alpha write
+        push_bp(&mut fifo, bp::reg::TREF, 0);
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19),
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+
+        let emit_quad = |fifo: &mut Vec<u8>, rgba: [u8; 4]| {
+            fifo.push(0x80); // Quads
+            fifo.extend_from_slice(&4u16.to_be_bytes());
+            for (x, y) in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                for c in [x, y, -0.5] {
+                    fifo.extend_from_slice(&c.to_be_bytes());
+                }
+                fifo.extend_from_slice(&rgba);
+            }
+        };
+
+        // Band 1: top 512x226 in red -> xfb_base + 0
+        emit_quad(&mut fifo, [220, 40, 30, 255]);
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 511 | (225 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, xfb_base >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, line_stride >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 11) | (1 << 14));
+
+        // Band 2: bottom 512x224 in blue -> xfb_base + 226 * line_stride
+        emit_quad(&mut fifo, [30, 80, 230, 255]);
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 511 | (223 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, (xfb_base + 226 * line_stride) >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, line_stride >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 11) | (1 << 14));
+
+        // Dummy scratch guard-line clear (512x2) to unrelated address (must NOT overwrite XFB!).
+        emit_quad(&mut fifo, [0, 255, 0, 255]);
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 511 | (1 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0038_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, line_stride >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (1 << 11) | (1 << 14));
+
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w, h), (512, 450), "stitched XFB must match full VI target dimensions");
+        let top_px = ((100 * 512 + 256) as usize) * 4;
+        let bot_px = ((340 * 512 + 256) as usize) * 4;
+        assert_eq!(&rgba[top_px..top_px + 4], &[220, 40, 30, 255], "top band mismatch");
+        assert_eq!(&rgba[bot_px..bot_px + 4], &[30, 80, 230, 255], "bottom band mismatch");
     }
 }

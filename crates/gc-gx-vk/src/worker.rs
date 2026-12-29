@@ -46,6 +46,8 @@ pub(crate) const MAX_SLOT_EFB_COPIES: usize = 64;
 const EFB_COPY_UBO_STRIDE: u64 = 256;
 /// Initial per-slot texture upload staging ring size (`8 MiB`, grows on demand).
 const INITIAL_TEX_STAGING_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum cached GPU XFB strips for multi-band / partial XFB stitching (Dolphin `StitchXFBCopy`).
+const MAX_XFB_STRIPS: usize = 12;
 /// Total sampler table size: `3 wrap_s * 3 wrap_t * 2 mag * 2 min = 36`.
 const SAMPLER_COUNT: usize = 36;
 
@@ -438,15 +440,22 @@ pub(crate) enum GxCmd {
     /// Toggles hybrid asynchronous specialized pipeline compilation (`true` = zero-stutter
     /// ubershader fallback while background thread compiles; `false` = synchronous compile).
     SetAsyncCompile { enable: bool },
+    /// Updates the active VI scanout target `(addr, width, height, line_stride)` so
+    /// multi-band / partial XFB copies can be stitched on the GPU matching Dolphin's
+    /// `TextureCacheBase::StitchXFBCopy`.
+    SetViXfbTarget { addr: u32, width: u32, height: u32, stride: u32 },
     /// Asynchronous GPU-only XFB copy (snapshots XFB before `post_clear`, zero CPU stall).
     /// When `stage_readback` is true, also copies the snapshot into the slot's host readback
     /// buffer on the same submission so a subsequent `ReadbackSnapshot` needs zero extra submit.
     CopyXfbGpuOnly {
         batch: GxFrameBatch,
+        dest_addr: u32,
+        dest_stride: u32,
         src_left: u16,
         src_top: u16,
         src_width: u16,
         src_height: u16,
+        y_scale: f32,
         odd_field: bool,
         post_clear: Option<EfbClearCmd>,
         stage_readback: bool,
@@ -652,6 +661,20 @@ struct StagedReadback {
     fence_waited: bool,
 }
 
+/// One GPU-resident RGBA8 XFB strip keyed by its MEM1 destination address and stride,
+/// used to stitch multi-band XFB renders (such as 3xMSAA half-height EFB games) and
+/// ignore off-screen scratch EFB clears at presentation time.
+struct XfbStripEntry {
+    dest_addr: u32,
+    dest_stride: u32,
+    native_w: u32,
+    native_h: u32,
+    scaled_w: u32,
+    scaled_h: u32,
+    buf: Buffer,
+    generation: u64,
+}
+
 #[cfg(unix)]
 struct StagedDmabuf {
     slot_idx: usize,
@@ -720,6 +743,10 @@ struct GpuWorker {
     xfb_snapshot_dims: (u32, u32),
     xfb_snapshot_force_opaque: bool,
     has_xfb_snapshot: bool,
+    xfb_strips: Vec<XfbStripEntry>,
+    xfb_strip_gen: u64,
+    multi_xfb_active: bool,
+    vi_xfb_target: Option<(u32, u32, u32, u32)>,
     staged_readback: Option<StagedReadback>,
     slots: [FrameSlot; 2],
     slab_descs: [SlabDescState; SLAB_COUNT],
@@ -888,6 +915,10 @@ impl GpuWorker {
                 xfb_snapshot_dims: (efb_w, 480 * scale),
                 xfb_snapshot_force_opaque: false,
                 has_xfb_snapshot: false,
+                xfb_strips: Vec::new(),
+                xfb_strip_gen: 0,
+                multi_xfb_active: false,
+                vi_xfb_target: None,
                 staged_readback: None,
                 slots: [slot0, slot1],
                 slab_descs,
@@ -966,22 +997,32 @@ impl GpuWorker {
                 GxCmd::SetAsyncCompile { enable } => {
                     self.async_pipeline_compile = enable;
                 }
+                GxCmd::SetViXfbTarget { addr, width, height, stride } => {
+                    self.vi_xfb_target = (addr != 0 && width > 0 && height > 0 && stride > 0)
+                        .then_some((addr, width, height, stride));
+                }
                 GxCmd::CopyXfbGpuOnly {
                     batch,
+                    dest_addr,
+                    dest_stride,
                     src_left,
                     src_top,
                     src_width,
                     src_height,
+                    y_scale,
                     odd_field,
                     post_clear,
                     stage_readback,
                 } => {
                     if let Some(returned) = self.execute_copy_xfb_async(
                         batch,
+                        dest_addr,
+                        dest_stride,
                         src_left,
                         src_top,
                         src_width,
                         src_height,
+                        y_scale,
                         odd_field,
                         post_clear,
                         stage_readback,
@@ -1130,6 +1171,12 @@ impl GpuWorker {
                     self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
                     self.has_xfb_snapshot = false;
                     self.xfb_snapshot_force_opaque = false;
+                    for strip in self.xfb_strips.drain(..) {
+                        self.ctx.destroy_buffer(strip.buf);
+                    }
+                    self.xfb_strip_gen = 0;
+                    self.multi_xfb_active = false;
+                    self.vi_xfb_target = None;
                     self.staged_readback = None;
                     self.efb_alpha_opaque = true;
                     #[cfg(unix)]
@@ -1221,6 +1268,11 @@ impl GpuWorker {
             self.tex_view_epoch = self.tex_view_epoch.wrapping_add(1).max(1);
             self.has_xfb_snapshot = false;
             self.xfb_snapshot_force_opaque = false;
+            for strip in self.xfb_strips.drain(..) {
+                self.ctx.destroy_buffer(strip.buf);
+            }
+            self.xfb_strip_gen = 0;
+            self.multi_xfb_active = false;
             self.staged_readback = None;
             self.efb_alpha_opaque = true;
             #[cfg(unix)]
@@ -2962,17 +3014,322 @@ impl GpuWorker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn ensure_xfb_strip_slot(
+        &mut self,
+        slot_idx: usize,
+        dest_addr: u32,
+        dest_stride: u32,
+        native_w: u32,
+        native_h: u32,
+        scaled_w: u32,
+        scaled_h: u32,
+    ) -> Result<vk::Buffer, String> {
+        let needed = (scaled_w as u64) * (scaled_h as u64) * 4;
+        self.xfb_strip_gen = self.xfb_strip_gen.wrapping_add(1).max(1);
+        let strip_gen = self.xfb_strip_gen;
+
+        if let Some(entry) = self.xfb_strips.iter_mut().find(|e| {
+            e.dest_addr == dest_addr
+                && e.dest_stride == dest_stride
+                && e.native_w == native_w
+                && e.native_h == native_h
+                && e.scaled_w == scaled_w
+                && e.scaled_h == scaled_h
+                && e.buf.size >= needed
+        }) {
+            entry.generation = strip_gen;
+            return Ok(entry.buf.handle);
+        }
+
+        let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC;
+        if self.xfb_strips.len() >= MAX_XFB_STRIPS
+            && let Some((evict_idx, _)) =
+                self.xfb_strips.iter().enumerate().min_by_key(|(_, e)| e.generation)
+        {
+            if self.xfb_strips[evict_idx].buf.size >= needed {
+                let entry = &mut self.xfb_strips[evict_idx];
+                entry.dest_addr = dest_addr;
+                entry.dest_stride = dest_stride;
+                entry.native_w = native_w;
+                entry.native_h = native_h;
+                entry.scaled_w = scaled_w;
+                entry.scaled_h = scaled_h;
+                entry.generation = strip_gen;
+                return Ok(entry.buf.handle);
+            }
+            let new_buf = self.ctx.create_buffer(needed, usage, BufferMem::DeviceLocal)?;
+            let handle = new_buf.handle;
+            let entry = &mut self.xfb_strips[evict_idx];
+            let old_buf = std::mem::replace(&mut entry.buf, new_buf);
+            self.slots[slot_idx].deferred_destroy_buffers.push(old_buf);
+            entry.dest_addr = dest_addr;
+            entry.dest_stride = dest_stride;
+            entry.native_w = native_w;
+            entry.native_h = native_h;
+            entry.scaled_w = scaled_w;
+            entry.scaled_h = scaled_h;
+            entry.generation = strip_gen;
+            return Ok(handle);
+        }
+
+        let buf = self.ctx.create_buffer(needed, usage, BufferMem::DeviceLocal)?;
+        let handle = buf.handle;
+        self.xfb_strips.push(XfbStripEntry {
+            dest_addr,
+            dest_stride,
+            native_w,
+            native_h,
+            scaled_w,
+            scaled_h,
+            buf,
+            generation: strip_gen,
+        });
+        Ok(handle)
+    }
+
+    fn collect_matching_xfb_strips(&self) -> Option<(u32, u32, u32, u32, Vec<usize>)> {
+        if !self.multi_xfb_active {
+            return None;
+        }
+        let (vi_addr, vi_w, vi_h, vi_stride) = self.vi_xfb_target?;
+        if vi_addr == 0 || vi_w == 0 || vi_h == 0 || vi_stride == 0 {
+            return None;
+        }
+        let vi_end = vi_addr.saturating_add(vi_h.saturating_mul(vi_stride));
+        let mut indices: Vec<usize> = self
+            .xfb_strips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                if s.dest_stride != vi_stride {
+                    return None;
+                }
+                let s_end = s.dest_addr.saturating_add(s.native_h.saturating_mul(s.dest_stride));
+                (s.dest_addr < vi_end && s_end > vi_addr).then_some(i)
+            })
+            .collect();
+        if indices.is_empty() {
+            return None;
+        }
+        indices.sort_by_key(|&i| self.xfb_strips[i].generation);
+        let scale = self.config.render_scale.clamp(1, 8);
+        Some((vi_addr, vi_stride, vi_w * scale, vi_h * scale, indices))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_stitch_xfb_to_buffer(
+        &self,
+        cmd: vk::CommandBuffer,
+        dst_buf: vk::Buffer,
+        vi_addr: u32,
+        vi_stride: u32,
+        dst_w: u32,
+        dst_h: u32,
+        strip_indices: &[usize],
+    ) {
+        let scale = self.config.render_scale.clamp(1, 8);
+        let byte_len = (dst_w as u64) * (dst_h as u64) * 4;
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            dst_buf,
+            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+        // SAFETY: `dst_buf` fits `byte_len` (4-byte aligned RGBA8) and is transfer-ready.
+        unsafe {
+            self.ctx.device.cmd_fill_buffer(cmd, dst_buf, 0, byte_len, 0);
+        }
+        buf_barrier(
+            &self.ctx,
+            cmd,
+            dst_buf,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::TRANSFER_WRITE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::TRANSFER,
+        );
+
+        let mut row_copies = Vec::new();
+        for (pos, &idx) in strip_indices.iter().enumerate() {
+            let s = &self.xfb_strips[idx];
+            let (nsrc_x, nsrc_y, ndst_x, ndst_y) = if s.dest_addr >= vi_addr {
+                let byte_off = s.dest_addr - vi_addr;
+                (0u32, 0u32, (byte_off % vi_stride) / 2, byte_off / vi_stride)
+            } else {
+                let byte_off = vi_addr - s.dest_addr;
+                ((byte_off % vi_stride) / 2, byte_off / vi_stride, 0u32, 0u32)
+            };
+            let sx = nsrc_x.saturating_mul(scale);
+            let sy = nsrc_y.saturating_mul(scale);
+            let dx = ndst_x.saturating_mul(scale);
+            let dy = ndst_y.saturating_mul(scale);
+            if sx >= s.scaled_w || sy >= s.scaled_h || dx >= dst_w || dy >= dst_h {
+                continue;
+            }
+            let copy_w = (s.scaled_w - sx).min(dst_w - dx);
+            let copy_h = (s.scaled_h - sy).min(dst_h - dy);
+            if copy_w == 0 || copy_h == 0 {
+                continue;
+            }
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                s.buf.handle,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            if sx == 0 && dx == 0 && s.scaled_w == dst_w && copy_w == dst_w {
+                let row_bytes = (dst_w as u64) * 4;
+                let reg = vk::BufferCopy {
+                    src_offset: (sy as u64) * row_bytes,
+                    dst_offset: (dy as u64) * row_bytes,
+                    size: (copy_h as u64) * row_bytes,
+                };
+                // SAFETY: Clamped extents fit inside both `s.buf` and `dst_buf`.
+                unsafe {
+                    self.ctx.device.cmd_copy_buffer(cmd, s.buf.handle, dst_buf, &[reg]);
+                }
+            } else {
+                row_copies.clear();
+                row_copies.reserve(copy_h as usize);
+                let src_row_bytes = (s.scaled_w as u64) * 4;
+                let dst_row_bytes = (dst_w as u64) * 4;
+                let copy_row_bytes = (copy_w as u64) * 4;
+                for row in 0..copy_h {
+                    row_copies.push(vk::BufferCopy {
+                        src_offset: ((sy + row) as u64) * src_row_bytes + (sx as u64) * 4,
+                        dst_offset: ((dy + row) as u64) * dst_row_bytes + (dx as u64) * 4,
+                        size: copy_row_bytes,
+                    });
+                }
+                // SAFETY: Every row copy is clamped to `s.buf` and `dst_buf` bounds.
+                unsafe {
+                    self.ctx.device.cmd_copy_buffer(cmd, s.buf.handle, dst_buf, &row_copies);
+                }
+            }
+            if pos + 1 < strip_indices.len() {
+                buf_barrier(
+                    &self.ctx,
+                    cmd,
+                    dst_buf,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn execute_copy_xfb_async(
         &mut self,
         batch: GxFrameBatch,
+        dest_addr: u32,
+        dest_stride: u32,
         src_left: u16,
         src_top: u16,
         src_width: u16,
         src_height: u16,
+        y_scale: f32,
         odd_field: bool,
         post_clear: Option<EfbClearCmd>,
         stage_readback: bool,
     ) -> Option<GxFrameBatch> {
+        let eff_lines =
+            ((f32::from(src_height) * y_scale.max(1.0)).round() as u32).max(u32::from(src_height));
+        if dest_addr != 0
+            && dest_stride != 0
+            && self
+                .vi_xfb_target
+                .is_some_and(|(_, _, vi_h, _)| vi_h >= 120 && eff_lines < (vi_h * 3) / 4)
+        {
+            self.multi_xfb_active = true;
+        }
+
+        if self.multi_xfb_active && dest_addr != 0 && dest_stride != 0 {
+            self.staged_readback = None;
+            #[cfg(unix)]
+            self.discard_staged_dmabuf();
+            #[cfg(target_os = "macos")]
+            self.discard_staged_iosurface();
+            #[cfg(target_os = "android")]
+            self.discard_staged_ahb();
+
+            let (_, _, scaled_w, scaled_h) =
+                self.scaled_efb_rect(src_left, src_top, src_width, src_height);
+            let Ok(slot_idx) = self.next_slot_ready() else {
+                return Some(batch);
+            };
+            let Ok(strip_buf) = self.ensure_xfb_strip_slot(
+                slot_idx,
+                dest_addr,
+                dest_stride,
+                u32::from(src_width),
+                u32::from(src_height),
+                scaled_w,
+                scaled_h,
+            ) else {
+                return Some(batch);
+            };
+            let cmd = self.slots[slot_idx].cmd;
+            let fence = self.slots[slot_idx].fence;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `cmd` is idle after fence wait.
+            let begin_ok = unsafe {
+                self.ctx
+                    .device
+                    .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .and_then(|()| self.ctx.device.begin_command_buffer(cmd, &begin))
+            };
+            if begin_ok.is_err() || self.record_batch_ops(slot_idx, &batch).is_err() {
+                return Some(batch);
+            }
+            if self.is_direct_bob() && self.efb_alpha_opaque {
+                let _ = self.record_direct_efb_to_buffers(
+                    cmd,
+                    src_left,
+                    src_top,
+                    src_width,
+                    src_height,
+                    &[strip_buf],
+                );
+            } else {
+                let (pw, ph, final_buf) = self.record_postprocess_copy(
+                    slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
+                );
+                let copy_reg = vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (pw as u64) * (ph as u64) * 4,
+                };
+                // SAFETY: `strip_buf` fits `pw * ph * 4` bytes and `final_buf` is transfer-ready.
+                unsafe {
+                    self.ctx.device.cmd_copy_buffer(cmd, final_buf, strip_buf, &[copy_reg]);
+                }
+            }
+            self.record_post_clear(cmd, post_clear);
+            // SAFETY: Ending command buffer and submitting asynchronously (zero CPU stall).
+            let sub_ok = unsafe {
+                let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+                self.ctx
+                    .device
+                    .end_command_buffer(cmd)
+                    .and_then(|()| self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence))
+            };
+            if sub_ok.is_err() {
+                return Some(batch);
+            }
+            self.slots[slot_idx].attached_batch = Some(batch);
+            return None;
+        }
+
         #[cfg(unix)]
         let (_, _, target_w, target_h) =
             self.scaled_efb_rect(src_left, src_top, src_width, src_height);
@@ -3613,6 +3970,54 @@ impl GpuWorker {
     }
 
     fn execute_readback_snapshot(&mut self, mut out_buf: Vec<u8>) -> ReadbackResult {
+        if let Some((vi_addr, vi_stride, dst_w, dst_h, strips)) = self.collect_matching_xfb_strips()
+        {
+            let byte_len = (dst_w as usize) * (dst_h as usize) * 4;
+            let slot_idx = self.next_slot_ready()?;
+            let cmd = self.slots[slot_idx].cmd;
+            let fence = self.slots[slot_idx].fence;
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: `cmd` is idle after fence wait.
+            unsafe {
+                self.ctx
+                    .device
+                    .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| format!("reset_command_buffer failed: {e}"))?;
+                self.ctx
+                    .device
+                    .begin_command_buffer(cmd, &begin)
+                    .map_err(|e| format!("begin_command_buffer failed: {e}"))?;
+            }
+            let rb_handle = self.slots[slot_idx].readback_buf.handle;
+            self.record_stitch_xfb_to_buffer(
+                cmd, rb_handle, vi_addr, vi_stride, dst_w, dst_h, &strips,
+            );
+            // SAFETY: Submitting stitched XFB readback and waiting for completion.
+            unsafe {
+                self.ctx
+                    .device
+                    .end_command_buffer(cmd)
+                    .map_err(|e| format!("end_command_buffer(stitch) failed: {e}"))?;
+                let submit = vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd));
+                self.ctx
+                    .device
+                    .queue_submit(self.ctx.queue, &[submit], fence)
+                    .map_err(|e| format!("queue_submit(stitch) failed: {e}"))?;
+                self.ctx
+                    .device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(|e| format!("wait_for_fences(stitch) failed: {e}"))?;
+            }
+            self.xfb_snapshot_dims = (dst_w, dst_h);
+            if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
+                copy_readback_bytes(&mut out_buf, mapped, byte_len, false);
+            } else {
+                out_buf.resize(byte_len, 0);
+            }
+            return Ok((dst_w, dst_h, out_buf));
+        }
+
         if let Some(ref mut st) = self.staged_readback {
             if !st.fence_waited {
                 let fence = self.slots[st.slot_idx].fence;
@@ -4034,14 +4439,17 @@ impl GpuWorker {
         // via `submit_draws_only` after signaling `ready_sem` so the compositor never waits
         // on next-frame work and never displays a half-drawn working EFB.
         let had_batch = !batch.is_empty();
-        let use_snapshot = self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot {
+        let stitched = self.collect_matching_xfb_strips();
+        let use_snapshot = stitched.is_none() && self.has_xfb_snapshot;
+        let staged_rb = if stitched.is_none() && !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
         };
         let scale = self.config.render_scale.clamp(1, 8);
-        let (target_w, target_h) = if use_snapshot {
+        let (target_w, target_h) = if let Some((_, _, dw, dh, _)) = stitched {
+            (dw, dh)
+        } else if use_snapshot {
             self.xfb_snapshot_dims
         } else if let Some((_, rw, rh)) = staged_rb {
             (rw, rh)
@@ -4082,83 +4490,88 @@ impl GpuWorker {
             return (Err(e), Some(batch));
         }
 
-        let used_existing_src = use_snapshot || staged_rb.is_some();
-        let (out_w, out_h, direct_copied) = if use_snapshot {
-            buf_barrier(
-                &self.ctx,
-                cmd,
-                self.xfb_snapshot_buf.handle,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-            );
-            let copy_reg = vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size: (target_w as u64) * (target_h as u64) * 4,
-            };
-            // SAFETY: Copying RGBA snapshot directly into the exported external-memory ring slot.
-            unsafe {
-                self.ctx.device.cmd_copy_buffer(
+        let used_existing_src = stitched.is_some() || use_snapshot || staged_rb.is_some();
+        let (out_w, out_h, direct_copied) =
+            if let Some((vi_addr, vi_stride, dw, dh, ref strips)) = stitched {
+                self.record_stitch_xfb_to_buffer(cmd, dst_buf, vi_addr, vi_stride, dw, dh, strips);
+                self.xfb_snapshot_dims = (dw, dh);
+                (dw, dh, true)
+            } else if use_snapshot {
+                buf_barrier(
+                    &self.ctx,
                     cmd,
                     self.xfb_snapshot_buf.handle,
-                    dst_buf,
-                    &[copy_reg],
-                );
-            }
-            (target_w, target_h, true)
-        } else if let Some((rb_slot, rw, rh)) = staged_rb {
-            let src_rb = self.slots[rb_slot].readback_buf.handle;
-            buf_barrier(
-                &self.ctx,
-                cmd,
-                src_rb,
-                vk::AccessFlags::TRANSFER_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-            );
-            let copy_reg = vk::BufferCopy {
-                src_offset: 0,
-                dst_offset: 0,
-                size: (rw as u64) * (rh as u64) * 4,
-            };
-            // SAFETY: Copying Frame 1 staged readback buffer into the exported ring slot.
-            unsafe {
-                self.ctx.device.cmd_copy_buffer(cmd, src_rb, dst_buf, &[copy_reg]);
-            }
-            (rw, rh, true)
-        } else {
-            if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
-                return (Err(e), Some(batch));
-            }
-            if self.is_direct_bob() && self.efb_alpha_opaque {
-                let (dw, dh) = self.record_direct_efb_to_buffers(
-                    cmd,
-                    src_left,
-                    src_top,
-                    src_width,
-                    src_height,
-                    &[dst_buf],
-                );
-                (dw, dh, true)
-            } else {
-                let (pw, ph, final_buf) = self.record_postprocess_copy(
-                    slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
                 );
                 let copy_reg = vk::BufferCopy {
                     src_offset: 0,
                     dst_offset: 0,
-                    size: (pw as u64) * (ph as u64) * 4,
+                    size: (target_w as u64) * (target_h as u64) * 4,
                 };
-                // SAFETY: Copying RGBA output directly into the exported external-memory ring slot.
+                // SAFETY: Copying RGBA snapshot directly into the exported external-memory ring slot.
                 unsafe {
-                    self.ctx.device.cmd_copy_buffer(cmd, final_buf, dst_buf, &[copy_reg]);
+                    self.ctx.device.cmd_copy_buffer(
+                        cmd,
+                        self.xfb_snapshot_buf.handle,
+                        dst_buf,
+                        &[copy_reg],
+                    );
                 }
-                (pw, ph, true)
-            }
-        };
+                (target_w, target_h, true)
+            } else if let Some((rb_slot, rw, rh)) = staged_rb {
+                let src_rb = self.slots[rb_slot].readback_buf.handle;
+                buf_barrier(
+                    &self.ctx,
+                    cmd,
+                    src_rb,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+                let copy_reg = vk::BufferCopy {
+                    src_offset: 0,
+                    dst_offset: 0,
+                    size: (rw as u64) * (rh as u64) * 4,
+                };
+                // SAFETY: Copying Frame 1 staged readback buffer into the exported ring slot.
+                unsafe {
+                    self.ctx.device.cmd_copy_buffer(cmd, src_rb, dst_buf, &[copy_reg]);
+                }
+                (rw, rh, true)
+            } else {
+                if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                    return (Err(e), Some(batch));
+                }
+                if self.is_direct_bob() && self.efb_alpha_opaque {
+                    let (dw, dh) = self.record_direct_efb_to_buffers(
+                        cmd,
+                        src_left,
+                        src_top,
+                        src_width,
+                        src_height,
+                        &[dst_buf],
+                    );
+                    (dw, dh, true)
+                } else {
+                    let (pw, ph, final_buf) = self.record_postprocess_copy(
+                        slot_idx, src_left, src_top, src_width, src_height, odd_field, false,
+                    );
+                    let copy_reg = vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset: 0,
+                        size: (pw as u64) * (ph as u64) * 4,
+                    };
+                    // SAFETY: Copying RGBA output directly into the exported external-memory ring slot.
+                    unsafe {
+                        self.ctx.device.cmd_copy_buffer(cmd, final_buf, dst_buf, &[copy_reg]);
+                    }
+                    (pw, ph, true)
+                }
+            };
         let _ = direct_copied;
 
         // SAFETY: Ending command buffer before semaphore-synchronized submit.
@@ -4246,7 +4659,9 @@ impl GpuWorker {
         // last presented frame. Copy the last completed DMA-BUF frame into the next free ring
         // slot so 60 Hz streaming hosts keep rotating cleanly without ever exposing a half-drawn
         // EFB, while still flushing any partial next-frame draws in `batch`.
-        if let Some((prev_buf, prev_w, prev_h)) = self.last_dmabuf_snapshot
+        let stitched = self.collect_matching_xfb_strips();
+        if stitched.is_none()
+            && let Some((prev_buf, prev_w, prev_h)) = self.last_dmabuf_snapshot
             && !self.has_xfb_snapshot
             && self.staged_readback.is_none()
         {
@@ -4348,14 +4763,16 @@ impl GpuWorker {
         }
 
         let had_batch = !batch.is_empty();
-        let use_snapshot = self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot {
+        let use_snapshot = stitched.is_none() && self.has_xfb_snapshot;
+        let staged_rb = if stitched.is_none() && !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
         };
         let scale = self.config.render_scale.clamp(1, 8);
-        let (target_w, target_h) = if use_snapshot {
+        let (target_w, target_h) = if let Some((_, _, dw, dh, _)) = stitched {
+            (dw, dh)
+        } else if use_snapshot {
             self.xfb_snapshot_dims
         } else if let Some((_, rw, rh)) = staged_rb {
             (rw, rh)
@@ -4402,7 +4819,15 @@ impl GpuWorker {
             return (Err(e), Some(batch));
         }
 
-        let (out_w, out_h) = if use_snapshot {
+        let (out_w, out_h) = if let Some((vi_addr, vi_stride, dw, dh, ref strips)) = stitched {
+            self.record_stitch_xfb_to_buffer(cmd, dst_buf, vi_addr, vi_stride, dw, dh, strips);
+            self.xfb_snapshot_dims = (dw, dh);
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.dmabuf_ring.mark_released(id);
+                return (Err(e), Some(batch));
+            }
+            (dw, dh)
+        } else if use_snapshot {
             buf_barrier(
                 &self.ctx,
                 cmd,
@@ -4562,7 +4987,9 @@ impl GpuWorker {
         // last presented frame. Copy the last completed IOSurface into the next free ring slot
         // so 60 Hz Metal / streaming hosts keep rotating cleanly without ever exposing a
         // half-drawn EFB, while still flushing any partial next-frame draws in `batch`.
-        if let Some((prev_img, prev_w, prev_h)) = self.last_iosurface_snapshot
+        let stitched = self.collect_matching_xfb_strips();
+        if stitched.is_none()
+            && let Some((prev_img, prev_w, prev_h)) = self.last_iosurface_snapshot
             && !self.has_xfb_snapshot
             && self.staged_readback.is_none()
         {
@@ -4724,14 +5151,16 @@ impl GpuWorker {
         }
 
         let had_batch = !batch.is_empty();
-        let use_snapshot = self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot {
+        let use_snapshot = stitched.is_none() && self.has_xfb_snapshot;
+        let staged_rb = if stitched.is_none() && !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
         };
         let scale = self.config.render_scale.clamp(1, 8);
-        let (target_w, target_h) = if use_snapshot {
+        let (target_w, target_h) = if let Some((_, _, dw, dh, _)) = stitched {
+            (dw, dh)
+        } else if use_snapshot {
             self.xfb_snapshot_dims
         } else if let Some((_, rw, rh)) = staged_rb {
             (rw, rh)
@@ -4779,7 +5208,35 @@ impl GpuWorker {
             return (Err(e), Some(batch));
         }
 
-        let (copy_w, copy_h) = if use_snapshot {
+        let (copy_w, copy_h) = if let Some((vi_addr, vi_stride, dw, dh, ref strips)) = stitched {
+            let snap_handle = self.xfb_snapshot_buf.handle;
+            self.record_stitch_xfb_to_buffer(cmd, snap_handle, vi_addr, vi_stride, dw, dh, strips);
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                snap_handle,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let dims = self.record_buffer_to_image(
+                cmd,
+                snap_handle,
+                dw,
+                dh,
+                dst_img,
+                old_layout,
+                target_w,
+                target_h,
+            );
+            self.xfb_snapshot_dims = (dw, dh);
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.iosurface_ring.mark_released(id);
+                return (Err(e), Some(batch));
+            }
+            dims
+        } else if use_snapshot {
             buf_barrier(
                 &self.ctx,
                 cmd,
@@ -4916,7 +5373,9 @@ impl GpuWorker {
         // last presented frame. Copy the last completed AHB into the next free ring slot (keeping
         // `prev_img` in `GENERAL` layout so concurrent GLES sampling has zero layout hazard)
         // while flushing any partial next-frame draws in `batch`.
-        if let Some((prev_img, prev_w, prev_h)) = self.last_ahb_snapshot
+        let stitched = self.collect_matching_xfb_strips();
+        if stitched.is_none()
+            && let Some((prev_img, prev_w, prev_h)) = self.last_ahb_snapshot
             && !self.has_xfb_snapshot
             && self.staged_readback.is_none()
         {
@@ -5080,14 +5539,16 @@ impl GpuWorker {
         }
 
         let had_batch = !batch.is_empty();
-        let use_snapshot = self.has_xfb_snapshot;
-        let staged_rb = if !use_snapshot {
+        let use_snapshot = stitched.is_none() && self.has_xfb_snapshot;
+        let staged_rb = if stitched.is_none() && !use_snapshot {
             self.staged_readback.as_ref().map(|st| (st.slot_idx, st.width, st.height))
         } else {
             None
         };
         let scale = self.config.render_scale.clamp(1, 8);
-        let (target_w, target_h) = if use_snapshot {
+        let (target_w, target_h) = if let Some((_, _, dw, dh, _)) = stitched {
+            (dw, dh)
+        } else if use_snapshot {
             self.xfb_snapshot_dims
         } else if let Some((_, rw, rh)) = staged_rb {
             (rw, rh)
@@ -5135,7 +5596,35 @@ impl GpuWorker {
             return (Err(e), Some(batch));
         }
 
-        let (copy_w, copy_h) = if use_snapshot {
+        let (copy_w, copy_h) = if let Some((vi_addr, vi_stride, dw, dh, ref strips)) = stitched {
+            let snap_handle = self.xfb_snapshot_buf.handle;
+            self.record_stitch_xfb_to_buffer(cmd, snap_handle, vi_addr, vi_stride, dw, dh, strips);
+            buf_barrier(
+                &self.ctx,
+                cmd,
+                snap_handle,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::TRANSFER_READ,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+            );
+            let dims = self.record_buffer_to_image(
+                cmd,
+                snap_handle,
+                dw,
+                dh,
+                dst_img,
+                old_layout,
+                target_w,
+                target_h,
+            );
+            self.xfb_snapshot_dims = (dw, dh);
+            if had_batch && let Err(e) = self.record_batch_ops(slot_idx, &batch) {
+                self.ahb_ring.mark_released(id, release_fd);
+                return (Err(e), Some(batch));
+            }
+            dims
+        } else if use_snapshot {
             buf_barrier(
                 &self.ctx,
                 cmd,
@@ -5316,6 +5805,9 @@ impl GpuWorker {
         self.ctx.destroy_buffer(self.out_buf_b);
         self.ctx.destroy_buffer(self.prev_field_buf);
         self.ctx.destroy_buffer(self.xfb_snapshot_buf);
+        for strip in self.xfb_strips.drain(..) {
+            self.ctx.destroy_buffer(strip.buf);
+        }
     }
 }
 
