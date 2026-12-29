@@ -783,6 +783,7 @@ impl BlockCompiler {
         if !known_type0 {
             // Test `st_type = GQR[gqr_idx] & 7`; dispatch quantized types 4..=7 out-of-line!
             let smc_int_lbl = self.make_smc_exit(pc, prior_cycles);
+            let snap_int = self.capture_snapshot();
             self.a.mov64_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
             self.a.mov32_rm(Reg::Rdx, Reg::Rcx, ((spr::GQR0 + gqr_idx) * 4) as i32);
             let type_int = self.a.label();
@@ -793,10 +794,15 @@ impl BlockCompiler {
                 resume_label: resume_lbl,
                 slow_label: slow_lbl,
                 smc_exit_label: smc_int_lbl,
+                pc,
+                prior_cycles,
+                cost,
+                ra,
                 gqr_idx,
                 scalar,
                 update,
                 xmm_fs,
+                snap: snap_int,
             });
         }
 

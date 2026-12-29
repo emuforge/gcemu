@@ -1353,6 +1353,152 @@ fn bulk_4kib_wgp_staging_and_sync_flush_match_interpreter() {
 }
 
 #[test]
+fn quantized_psq_st_wgp_matches_interpreter() {
+    #[derive(Clone)]
+    struct QuantWgpBus {
+        mem1: Vec<u8>,
+        wgp_bytes: Vec<u8>,
+    }
+    impl QuantWgpBus {
+        fn new() -> Self {
+            Self { mem1: vec![0; 0x10000], wgp_bytes: Vec::new() }
+        }
+        fn write_code(&mut self, addr: u32, words: &[u32]) {
+            for (i, &w) in words.iter().enumerate() {
+                let off = (addr as usize) + i * 4;
+                self.mem1[off..off + 4].copy_from_slice(&w.to_be_bytes());
+            }
+        }
+    }
+    impl Bus for QuantWgpBus {
+        fn read8(&mut self, addr: u32, _: Cycle) -> (u8, Cost) {
+            (self.mem1.get(addr as usize).copied().unwrap_or(0), 0)
+        }
+        fn read16(&mut self, addr: u32, _: Cycle) -> (u16, Cost) {
+            let a = addr as usize;
+            let v = if a + 2 <= self.mem1.len() {
+                u16::from_be_bytes([self.mem1[a], self.mem1[a + 1]])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read32(&mut self, addr: u32, _: Cycle) -> (u32, Cost) {
+            let a = addr as usize;
+            let v = if a + 4 <= self.mem1.len() {
+                u32::from_be_bytes([
+                    self.mem1[a],
+                    self.mem1[a + 1],
+                    self.mem1[a + 2],
+                    self.mem1[a + 3],
+                ])
+            } else {
+                0
+            };
+            (v, 0)
+        }
+        fn read64(&mut self, addr: u32, now: Cycle) -> (u64, Cost) {
+            let (hi, c0) = self.read32(addr, now);
+            let (lo, c1) = self.read32(addr.wrapping_add(4), now);
+            ((u64::from(hi) << 32) | u64::from(lo), c0 + c1)
+        }
+        fn write8(&mut self, addr: u32, value: u8, _: Cycle) -> Cost {
+            if let Some(slot) = self.mem1.get_mut(addr as usize) {
+                *slot = value;
+            }
+            0
+        }
+        fn write16(&mut self, addr: u32, value: u16, _: Cycle) -> Cost {
+            let a = addr as usize;
+            if a + 2 <= self.mem1.len() {
+                self.mem1[a..a + 2].copy_from_slice(&value.to_be_bytes());
+            }
+            0
+        }
+        fn write32(&mut self, addr: u32, value: u32, _: Cycle) -> Cost {
+            let a = addr as usize;
+            if a + 4 <= self.mem1.len() {
+                self.mem1[a..a + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            0
+        }
+        fn write64(&mut self, addr: u32, value: u64, now: Cycle) -> Cost {
+            self.write32(addr, (value >> 32) as u32, now)
+                + self.write32(addr.wrapping_add(4), value as u32, now)
+        }
+        fn write_gather_pipe(&mut self, burst: &[u8; 32], _: Cycle) {
+            self.wgp_bytes.extend_from_slice(burst);
+        }
+        fn write_gather_pipe_bulk(&mut self, bytes: &[u8], _: Cycle) {
+            self.wgp_bytes.extend_from_slice(bytes);
+        }
+        fn mem1(&self) -> &[u8] {
+            &self.mem1
+        }
+        fn mem1_mut(&mut self) -> &mut [u8] {
+            &mut self.mem1
+        }
+        fn external_irq_pending(&self) -> bool {
+            false
+        }
+    }
+
+    let mut jit = GekkoJit::new();
+    let mut bus = QuantWgpBus::new();
+    let mut cpu = cpu_at(0x1000);
+    cpu.msr = msr_bits::FP;
+    cpu.spr[spr::HID2] = hid2_bits::WPE | hid2_bits::PSE | hid2_bits::LSQE;
+    cpu.spr[spr::WPAR] = 0x0C00_8000;
+    cpu.gpr[3] = 0x0C00_8000;
+    cpu.gpr[7] = 16; // 16 * 18 = 288 bytes (9 exact 32-byte WGP bursts!)
+
+    // Configure GQR4..GQR7 for all 4 quantized store types with non-zero scales:
+    // GQR4: u8 (4), scale +2; GQR5: u16 (5), scale +4; GQR6: i8 (6), scale +1; GQR7: i16 (7), scale +6
+    cpu.spr[spr::GQR0 + 4] = (2 << 8) | 4;
+    cpu.spr[spr::GQR0 + 5] = (4 << 8) | 5;
+    cpu.spr[spr::GQR0 + 6] = (1 << 8) | 6;
+    cpu.spr[spr::GQR0 + 7] = (6 << 8) | 7;
+
+    cpu.fpr[1].set_both_f32(31.75, -5.0);
+    cpu.fpr[2].set_both_f32(123.5, 5000.0);
+    cpu.fpr[3].set_both_f32(-42.25, 200.0);
+    cpu.fpr[4].set_both_f32(-300.5, 412.25);
+
+    let psq_st = |fs: u32, ra: u32, w: u32, i: u32, disp: u32| -> u32 {
+        (60 << 26) | (fs << 21) | (ra << 16) | (w << 15) | (i << 12) | (disp & 0xFFF)
+    };
+    let code = [
+        // 2 + 1 + 4 + 2 + 2 + 1 + 4 + 2 = 18 bytes per iteration
+        psq_st(1, 3, 0, 4, 0),           // u8 paired (2B)
+        psq_st(1, 3, 1, 4, 0),           // u8 scalar (1B)
+        psq_st(2, 3, 0, 5, 0),           // u16 paired (4B)
+        psq_st(2, 3, 1, 5, 0),           // u16 scalar (2B)
+        psq_st(3, 3, 0, 6, 0),           // i8 paired (2B)
+        psq_st(3, 3, 1, 6, 0),           // i8 scalar (1B)
+        psq_st(4, 3, 0, 7, 0),           // i16 paired (4B)
+        psq_st(4, 3, 1, 7, 0),           // i16 scalar (2B)
+        d_form(14, 7, 7, u16::MAX),      // addi r7, r7, -1
+        d_form(11, 0, 7, 0),             // cmpwi r7, 0
+        b_form(4, 2, -40, false, false), // bne loop
+        x_form(31, 0, 0, 0, 598, false), // sync
+        i_form(0, false, false),         // b .
+    ];
+    bus.write_code(0x1000, &code);
+
+    let mut ref_cpu = cpu.clone();
+    let mut ref_bus = bus.clone();
+    jit.run_checked(&mut cpu, &mut bus, 400)
+        .expect("quantized psq_st WGP fast path must match interpreter bit-for-bit");
+    ref_cpu.run_slice(&mut ref_bus, 400);
+
+    assert_eq!(bus.wgp_bytes, ref_bus.wgp_bytes);
+    assert_eq!(bus.wgp_bytes.len(), 9 * 32);
+    assert_eq!(cpu.wgp_buffered_bytes(), 0);
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(jit.stats().interp_steps, 0);
+}
+
+#[test]
 fn blr_hardware_rsb_deep_recursion_and_extended_rc_fusion_match_interpreter() {
     let mut jit = GekkoJit::new();
     let mut bus = JitTestBus::new(0x10000);

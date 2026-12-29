@@ -863,10 +863,15 @@ pub(crate) struct PsqIntStoreStub {
     pub resume_label: Label,
     pub slow_label: Label,
     pub smc_exit_label: Label,
+    pub pc: u32,
+    pub prior_cycles: u32,
+    pub cost: u32,
+    pub ra: usize,
     pub gqr_idx: usize,
     pub scalar: bool,
     pub update: bool,
     pub xmm_fs: Xmm,
+    pub snap: RegFlushSnapshot,
 }
 
 /// Deferred out-of-line `mtmsr` mode/IRQ-change exit stub (commits `eax` into `ctx.msr`
@@ -5217,6 +5222,22 @@ impl BlockCompiler {
             self.a.jmp(psq_s_mem1_ready);
 
             self.a.bind(psq_s_l1);
+            // Inline Write Gather Pipe (`0xCC00_8000`) staging for quantized `psq_st*`
+            // (used heavily by games streaming quantized S16/U16/S8/U8 vertices to GX).
+            let psq_s_not_wgp = self.a.label();
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.and32_ri(Reg::Rdx, 0xFFFF_F000);
+            self.a.cmp32_mr(Reg::Rbp, offset_of!(JitContext, wgp_fast_ea) as i32, Reg::Rdx);
+            self.a.jcc(Cc::Ne, psq_s_not_wgp);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.and32_ri(Reg::Rdx, 0xFFF);
+            self.a.cmp32_ri(Reg::Rdx, 4092);
+            self.a.jcc(Cc::A, psq.slow_label);
+            self.a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, wgp_len) as i32);
+            self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, mmio_val) as i32, 2);
+            self.a.jmp(psq_s_scale);
+
+            self.a.bind(psq_s_not_wgp);
             self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
             self.a.test64_rr(Reg::Rdx, Reg::Rdx);
             self.a.jcc(Cc::E, psq.slow_label);
@@ -5275,7 +5296,14 @@ impl BlockCompiler {
             self.a.jmp(psq_s_have_base);
 
             self.a.bind(psq_s_use_l1);
+            let psq_s_use_wgp = self.a.label();
+            self.a.cmp32_ri(Reg::Rax, 2);
+            self.a.jcc(Cc::E, psq_s_use_wgp);
             self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, locked_l1_ptr) as i32);
+            self.a.jmp(psq_s_have_base);
+            self.a.bind(psq_s_use_wgp);
+            self.a.mov64_rr(Reg::Rdx, Reg::Rbp);
+            self.a.add64_ri(Reg::Rdx, wgp_buf_off);
 
             self.a.bind(psq_s_have_base);
             let clamp_to_i32 = |a: &mut Asm, src: Xmm, dst: Reg, lo: f32, hi: f32| {
@@ -5313,6 +5341,7 @@ impl BlockCompiler {
                 clamp_to_i32(&mut self.a, Xmm::Xmm1, Reg::Rax, 0.0, 255.0);
                 self.a.mov8_mr_sib_disp(Reg::Rdx, Reg::Rcx, 1, Reg::Rax);
             }
+            self.a.add32_ri(Reg::Rcx, if psq.scalar { 1 } else { 2 });
             self.a.jmp(done_int);
 
             // Type 5: u16
@@ -5325,6 +5354,7 @@ impl BlockCompiler {
                 self.a.rol16_8(Reg::Rax);
                 self.a.mov16_mr_sib_disp(Reg::Rdx, Reg::Rcx, 2, Reg::Rax);
             }
+            self.a.add32_ri(Reg::Rcx, if psq.scalar { 2 } else { 4 });
             self.a.jmp(done_int);
 
             // Type 6: i8
@@ -5335,6 +5365,7 @@ impl BlockCompiler {
                 clamp_to_i32(&mut self.a, Xmm::Xmm1, Reg::Rax, -128.0, 127.0);
                 self.a.mov8_mr_sib_disp(Reg::Rdx, Reg::Rcx, 1, Reg::Rax);
             }
+            self.a.add32_ri(Reg::Rcx, if psq.scalar { 1 } else { 2 });
             self.a.jmp(done_int);
 
             // Type 7: i16
@@ -5347,12 +5378,39 @@ impl BlockCompiler {
                 self.a.rol16_8(Reg::Rax);
                 self.a.mov16_mr_sib_disp(Reg::Rdx, Reg::Rcx, 2, Reg::Rax);
             }
+            self.a.add32_ri(Reg::Rcx, if psq.scalar { 2 } else { 4 });
 
             self.a.bind(done_int);
+            let not_wgp_done = self.a.label();
+            let wgp_flush_lbl = self.a.label();
+            self.a.cmp32_mi(Reg::Rbp, offset_of!(JitContext, mmio_val) as i32, 2);
+            self.a.jcc(Cc::Ne, not_wgp_done);
+            self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, wgp_len) as i32, Reg::Rcx);
+            self.a.cmp32_mr(Reg::Rbp, offset_of!(JitContext, wgp_limit) as i32, Reg::Rcx);
+            self.a.jcc(Cc::Be, wgp_flush_lbl);
+            self.a.bind(not_wgp_done);
             if psq.update {
                 self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
             }
             self.a.jmp(psq.resume_label);
+
+            self.a.bind(wgp_flush_lbl);
+            psq.snap.emit_flush(&mut self.a, Reg::Rdx);
+            if let Some((f, is_ps1)) = psq.snap.deferred_fprf {
+                emit_cold_deferred_fprf(&mut self.a, f, is_ps1);
+            }
+            if psq.update {
+                self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+                self.a.mov32_mr(Reg::R12, (psq.ra * 4) as i32, Reg::Rax);
+            }
+            self.a.sub64_ri(Reg::R14, (psq.prior_cycles + psq.cost) as i32);
+            self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, pc) as i32, psq.pc.wrapping_add(4));
+            self.a.mov32_mi(
+                Reg::Rbp,
+                offset_of!(JitContext, exit_reason) as i32,
+                exit_reason::WGP_FLUSH,
+            );
+            self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
         }
 
         // 3. Software-fastmem Level-2 `word_bitmap` checks (compact call to `l2_smc_tramp`).
