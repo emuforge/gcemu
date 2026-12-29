@@ -778,6 +778,7 @@ pub struct CachedTextureEntry {
 #[derive(Clone, Copy, Debug)]
 struct EfbTexRecord {
     key: TextureKey,
+    dest_stride: u32,
     byte_len: u32,
     sentinel_hash: u64,
 }
@@ -1033,14 +1034,72 @@ impl TextureCache {
         }
     }
 
+    /// Invalidates only CPU-decoded MEM1 cache entries overlapping `[start_addr, start_addr + len)`
+    /// while preserving GPU-resident `efb_copies` (used when compositing a partial band copy into
+    /// a parent GPU EFB texture).
+    pub fn invalidate_cpu_entries_range(&mut self, start_addr: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let end_addr = start_addr.saturating_add(len);
+        self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
+        for fc in &mut self.unit_fast {
+            fc.valid = false;
+        }
+        self.entries.retain(|k, entry| {
+            if k.manual_tmem {
+                return true;
+            }
+            let e_start = k.addr;
+            let e_end = e_start.saturating_add(entry.byte_len);
+            e_end <= start_addr || e_start >= end_addr
+        });
+    }
+
+    /// Finds an active parent GPU EFB-to-Texture copy whose address range contains a
+    /// matching-width, matching-format, tile-row-aligned sub-band write at `dest_addr`
+    /// (matching Dolphin's `DoPartialTextureUpdates` for multi-band EFB-to-Texture copies).
+    #[must_use]
+    pub fn find_overlapping_efb_parent(
+        &self,
+        dest_addr: u32,
+        dst_w: u16,
+        copy_format_raw: u8,
+        dest_stride: u32,
+        tile_h: u32,
+    ) -> Option<(TextureKey, u16)> {
+        if dest_stride == 0 || tile_h == 0 {
+            return None;
+        }
+        for (&parent_addr, rec) in &self.efb_copies {
+            if parent_addr < dest_addr
+                && dest_addr < parent_addr.saturating_add(rec.byte_len)
+                && rec.key.width == dst_w
+                && rec.key.format_raw == copy_format_raw
+                && rec.dest_stride == dest_stride
+            {
+                let delta = dest_addr - parent_addr;
+                if delta.is_multiple_of(dest_stride) {
+                    let dst_y = (delta / dest_stride).saturating_mul(tile_h);
+                    if dst_y < u32::from(rec.key.height) {
+                        return Some((rec.key, dst_y as u16));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Registers a GPU-resident EFB-to-Texture copy at `dest_addr` so subsequent
     /// draws sampling `dest_addr` bind the VRAM image directly with zero PCIe readback.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_efb_copy(
         &mut self,
         dest_addr: u32,
         dst_w: u16,
         dst_h: u16,
         copy_format_raw: u8,
+        dest_stride: u32,
         byte_len: u32,
         mem1: &[u8],
     ) -> TextureKey {
@@ -1058,8 +1117,10 @@ impl TextureCache {
             is_efb_copy: true,
         };
         let sentinel_hash = mem1_sentinel_hash(mem1, dest_addr);
-        self.efb_copies
-            .insert(dest_addr, EfbTexRecord { key, byte_len: byte_len.max(32), sentinel_hash });
+        self.efb_copies.insert(
+            dest_addr,
+            EfbTexRecord { key, dest_stride, byte_len: byte_len.max(32), sentinel_hash },
+        );
         key
     }
 

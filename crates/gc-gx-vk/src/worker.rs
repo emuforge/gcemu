@@ -109,6 +109,9 @@ pub(crate) struct GpuEfbCopyTexCmd {
     pub(crate) src_top: u16,
     pub(crate) src_width: u16,
     pub(crate) src_height: u16,
+    /// Destination Y offset in 1x native texels (`0` for full copies; `> 0` for
+    /// partial sub-band updates composited into a larger parent GPU EFB texture).
+    pub(crate) dst_y: u16,
     pub(crate) copy_format: u8,
     pub(crate) half_scale: bool,
     pub(crate) intensity_yuv: bool,
@@ -1755,8 +1758,16 @@ impl GpuWorker {
         let src_h = (u32::from(efb_cmd.src_height) * scale).clamp(1, self.efb_color.height - y);
         let dst_w = if efb_cmd.half_scale { src_w.div_ceil(2) } else { src_w };
         let dst_h = if efb_cmd.half_scale { src_h.div_ceil(2) } else { src_h };
+        let tex_w = (u32::from(efb_cmd.key.width).max(1) * scale).max(dst_w);
+        let tex_h = (u32::from(efb_cmd.key.height).max(1) * scale).max(dst_h);
+        let dst_y_px = u32::from(efb_cmd.dst_y) * scale;
+        let copy_w = dst_w.min(tex_w);
+        let copy_h = dst_h.min(tex_h.saturating_sub(dst_y_px));
+        if copy_w == 0 || copy_h == 0 {
+            return Ok(());
+        }
 
-        self.ensure_efb_tex_image(slot_idx, slab_id, efb_cmd.key, dst_w, dst_h)?;
+        self.ensure_efb_tex_image(slot_idx, slab_id, efb_cmd.key, tex_w, tex_h)?;
         let cmd = self.slots[slot_idx].cmd;
 
         // Direct GPU-to-GPU image fast path: bypass linear `out_buf_a -> cp_efb_copy -> out_buf_b`
@@ -1795,6 +1806,8 @@ impl GpuWorker {
                 vk::PipelineStageFlags::TRANSFER,
             );
             if efb_cmd.half_scale {
+                let blit_src_w = (copy_w * 2).min(src_w);
+                let blit_src_h = (copy_h * 2).min(src_h);
                 let blit = vk::ImageBlit {
                     src_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1804,7 +1817,11 @@ impl GpuWorker {
                     },
                     src_offsets: [
                         vk::Offset3D { x: x as i32, y: y as i32, z: 0 },
-                        vk::Offset3D { x: (x + src_w) as i32, y: (y + src_h) as i32, z: 1 },
+                        vk::Offset3D {
+                            x: (x + blit_src_w) as i32,
+                            y: (y + blit_src_h) as i32,
+                            z: 1,
+                        },
                     ],
                     dst_subresource: vk::ImageSubresourceLayers {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1813,8 +1830,8 @@ impl GpuWorker {
                         layer_count: 1,
                     },
                     dst_offsets: [
-                        vk::Offset3D { x: 0, y: 0, z: 0 },
-                        vk::Offset3D { x: dst_w as i32, y: dst_h as i32, z: 1 },
+                        vk::Offset3D { x: 0, y: dst_y_px as i32, z: 0 },
+                        vk::Offset3D { x: copy_w as i32, y: (dst_y_px + copy_h) as i32, z: 1 },
                     ],
                 };
                 // SAFETY: Both images are `R8G8B8A8_UNORM` (guaranteed linear blit support in
@@ -1845,8 +1862,8 @@ impl GpuWorker {
                         base_array_layer: 0,
                         layer_count: 1,
                     },
-                    dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-                    extent: vk::Extent3D { width: dst_w, height: dst_h, depth: 1 },
+                    dst_offset: vk::Offset3D { x: 0, y: dst_y_px as i32, z: 0 },
+                    extent: vk::Extent3D { width: copy_w, height: copy_h, depth: 1 },
                 };
                 // SAFETY: Both images are `R8G8B8A8_UNORM` in valid transfer layouts with matching extents.
                 unsafe {
@@ -2055,13 +2072,15 @@ impl GpuWorker {
             vk::PipelineStageFlags::TRANSFER,
         );
         let dst_region = vk::BufferImageCopy::default()
+            .buffer_row_length(dst_w)
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 mip_level: 0,
                 base_array_layer: 0,
                 layer_count: 1,
             })
-            .image_extent(vk::Extent3D { width: dst_w, height: dst_h, depth: 1 });
+            .image_offset(vk::Offset3D { x: 0, y: dst_y_px as i32, z: 0 })
+            .image_extent(vk::Extent3D { width: copy_w, height: copy_h, depth: 1 });
         // SAFETY: `target` is in `TRANSFER_DST_OPTIMAL` and `out_buf_b` holds `dst_w * dst_h * 4` bytes.
         unsafe {
             self.ctx.device.cmd_copy_buffer_to_image(

@@ -1425,24 +1425,45 @@ impl GxEventSink for VkBatchCollector<'_> {
             let tile_h: u32 = if req.format == gc_gx::EfbCopyFormat::R4 { 8 } else { 4 };
             let copy_bytes =
                 req.dest_stride.saturating_mul(u32::from(dst_h).div_ceil(tile_h)).max(32);
-            let needs_ram_sync = !mem1.is_empty()
-                && (self.force_efb_copy_to_ram
-                    || (!*self.has_presented_xfb
-                        && !self.tex_cache.is_gpu_sampled_efb(req.dest_addr)));
-            let efb_key = self.tex_cache.register_efb_copy(
+
+            // Check Dolphin-style partial EFB-to-Texture sub-band compositing: if this
+            // copy lands on a tile-row boundary inside an existing GPU EFB texture of the
+            // same width, stride, and format (e.g. multi-band 640x480 copies writing top
+            // half at `base` and bottom half at `base + 240*stride`), composite directly
+            // into the parent GPU image at `dst_y` instead of evicting the parent.
+            let parent = self.tex_cache.find_overlapping_efb_parent(
                 req.dest_addr,
                 dst_w.max(1),
-                dst_h.max(1),
                 req.format as u8,
-                copy_bytes,
-                mem1,
+                req.dest_stride,
+                tile_h,
             );
+            let (efb_key, dst_y, target_addr) = if let Some((parent_key, sub_y)) = parent {
+                self.tex_cache.invalidate_cpu_entries_range(req.dest_addr, copy_bytes);
+                (parent_key, sub_y, parent_key.addr)
+            } else {
+                let key = self.tex_cache.register_efb_copy(
+                    req.dest_addr,
+                    dst_w.max(1),
+                    dst_h.max(1),
+                    req.format as u8,
+                    req.dest_stride,
+                    copy_bytes,
+                    mem1,
+                );
+                (key, 0, req.dest_addr)
+            };
+
+            let needs_ram_sync = !mem1.is_empty()
+                && (self.force_efb_copy_to_ram || !self.tex_cache.is_gpu_sampled_efb(target_addr));
+
             self.batch.ops.push(GxBatchOp::EfbCopyToTex(GpuEfbCopyTexCmd {
                 key: efb_key,
                 src_left: req.src_left,
                 src_top: req.src_top,
                 src_width: req.src_width,
                 src_height: req.src_height,
+                dst_y,
                 copy_format: req.format as u8,
                 half_scale: req.half_scale,
                 intensity_yuv: req.intensity_yuv,
@@ -1501,7 +1522,7 @@ impl GxEventSink for VkBatchCollector<'_> {
                         req.intensity_yuv,
                         req.is_depth,
                     );
-                    self.tex_cache.update_efb_sentinel(req.dest_addr, mem1);
+                    self.tex_cache.update_efb_sentinel(target_addr, mem1);
                 }
                 if req.clear {
                     *self.efb_gpu_color_dirty = true;
@@ -5316,7 +5337,7 @@ mod tests {
         let mut bp = BpState::default();
 
         // Register a 128x128 RGB565 GPU EFB-to-Texture copy at 0x0010_0000.
-        let efb_key = cache.register_efb_copy(0x0010_0000, 128, 128, 4, 32_768, &mem1);
+        let efb_key = cache.register_efb_copy(0x0010_0000, 128, 128, 4, 1024, 32_768, &mem1);
 
         // Preload a regular non-EFB 4x4 RGB565 texture at TMEM 0x1000.
         bp.tmem[0x1000..0x1020].fill(0xFF);
@@ -5532,5 +5553,37 @@ mod tests {
             "foreground lit quad must pass depth test over oversized-Z background and not black out from light.dir overflow, got {:?}",
             &rgba[px..px + 4]
         );
+    }
+
+    #[test]
+    fn texture_cache_partial_efb_subband_parent_matching() {
+        let mut cache = TextureCache::new();
+        let mem1 = vec![0u8; 0x0040_0000];
+        let mut bp = BpState::default();
+
+        // Register a 640x480 RGB565 GPU EFB-to-Tex parent at 0x0010_0000 (stride 5120 = 4 rows).
+        let base_addr = 0x0010_0000u32;
+        let stride = 5120u32;
+        let byte_len = stride * (480 / 4);
+        let parent_key = cache.register_efb_copy(base_addr, 640, 480, 4, stride, byte_len, &mem1);
+
+        // Sub-band copy at +240 scanlines (`+60 * 5120 = +0x4B000`) matches parent at `dst_y = 240`.
+        let sub_addr = base_addr + 60 * stride;
+        let found = cache.find_overlapping_efb_parent(sub_addr, 640, 4, stride, 4);
+        assert_eq!(found, Some((parent_key, 240)));
+
+        // Non-matching stride, format, or unaligned offset must not match.
+        assert_eq!(cache.find_overlapping_efb_parent(sub_addr + 32, 640, 4, stride, 4), None);
+        assert_eq!(cache.find_overlapping_efb_parent(sub_addr, 640, 6, stride, 4), None);
+        assert_eq!(cache.find_overlapping_efb_parent(sub_addr, 320, 4, stride, 4), None);
+
+        // Invalidating CPU entries for the sub-band preserves the parent GPU EFB copy.
+        cache.invalidate_cpu_entries_range(sub_addr, byte_len);
+        bp.write_reg(0x88, 639 | (479 << 10) | (4 << 20));
+        bp.write_reg(0x94, base_addr >> 5);
+        assert!(matches!(
+            cache.resolve_unit_or_efb(&bp, &mem1, 0),
+            Some(ResolvedTexture::GpuEfb(k)) if k == parent_key
+        ));
     }
 }
