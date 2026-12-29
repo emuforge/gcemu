@@ -429,6 +429,9 @@ pub struct WorkerInitInfo {
     /// Whether Android `VK_ANDROID_external_memory_android_hardware_buffer` + `SYNC_FD`
     /// zero-copy export is supported.
     pub supports_android_ahb: bool,
+    /// Whether both `depthClamp` and `shaderClipDistance` are supported for vertex-stage
+    /// oversized/reversed Flipper viewport depth ranges.
+    pub supports_depth_clamp_clip: bool,
 }
 
 /// Readback result `(width, height, rgba8888)`.
@@ -613,6 +616,8 @@ pub(crate) fn spawn_worker(
                         supports_dmabuf: w.ctx.supports_dmabuf,
                         supports_iosurface: w.ctx.supports_iosurface,
                         supports_android_ahb: w.ctx.supports_android_ahb,
+                        supports_depth_clamp_clip: w.ctx.supports_depth_clamp
+                            && w.ctx.supports_clip_distance,
                     };
                     let _ = init_tx.send(Ok((info, initial_batch)));
                     w
@@ -3270,11 +3275,20 @@ impl GpuWorker {
             ((f32::from(src_height) * y_scale.max(1.0)).round() as u32).max(u32::from(src_height));
         if dest_addr != 0
             && dest_stride != 0
-            && self
-                .vi_xfb_target
-                .is_some_and(|(_, _, vi_h, _)| vi_h >= 120 && eff_lines < (vi_h * 3) / 4)
+            && let Some((vi_addr, vi_w, vi_h, _)) = self.vi_xfb_target
         {
-            self.multi_xfb_active = true;
+            if vi_h >= 120 && eff_lines < (vi_h * 3) / 4 {
+                self.multi_xfb_active = true;
+            } else if self.multi_xfb_active
+                && dest_addr == vi_addr
+                && u32::from(src_width) >= vi_w
+                && eff_lines >= (vi_h * 3) / 4
+            {
+                // Transitioned back from multi-band XFB (e.g. menu) to a full-frame
+                // single-pass XFB copy; exit stitching mode cleanly without dropping
+                // any in-flight strip buffers.
+                self.multi_xfb_active = false;
+            }
         }
 
         if self.multi_xfb_active && dest_addr != 0 && dest_stride != 0 {

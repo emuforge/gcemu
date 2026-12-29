@@ -16,7 +16,7 @@ use crate::spv::{SpvBuilder, enums, op};
 pub type GpuVertex = gc_gx::cp::RawGpuVertex;
 
 /// Number of 16-byte `uvec4` words in one `XfPool` draw header (`18 x 16 = 288` bytes).
-pub const XF_HDR_WORDS: usize = 18;
+pub const XF_HDR_WORDS: usize = 19;
 
 /// Uniform buffer consumed by the Uber-Vertex and Uber-Fragment TEV shaders (`set = 0, binding = 1`).
 ///
@@ -378,20 +378,37 @@ fn emit_xf_light_eval(
     let is_zero_dir = b.emit_res(op::F_ORD_EQUAL, bool_ty, &[ln2, f0]);
     let ldir_02 = select_vec(b, 3, is_zero_dir, norm0, ldir_norm);
 
+    // Helper evaluating `c.x + (c.y == 0 ? 0 : c.y * x) + (c.z == 0 ? 0 : (c.z * x) * x)`
+    // left-to-right to match Dolphin's `LightingShaderGen.cpp` (`// attn*attn may overflow`)
+    // and guarantee uninitialized `light.dir` (e.g. `NaN`/`Inf` when `cos_att = [1, 0, 0]`)
+    // never poisons attenuation via `0.0 * Inf` or `0.0 * NaN`.
+    let eval_quad = |b: &mut SpvBuilder, coeffs: u32, x: u32| -> u32 {
+        let c0 = b.extract(f32_ty, coeffs, 0);
+        let c1 = b.extract(f32_ty, coeffs, 1);
+        let c2 = b.extract(f32_ty, coeffs, 2);
+        let c1_nz = b.emit_res(op::F_ORD_NOT_EQUAL, bool_ty, &[c1, f0]);
+        let c2_nz = b.emit_res(op::F_ORD_NOT_EQUAL, bool_ty, &[c2, f0]);
+        let c1x = b.emit_res(op::F_MUL, f32_ty, &[c1, x]);
+        let t1 = b.emit_res(op::SELECT, f32_ty, &[c1_nz, c1x, f0]);
+        let c2x = b.emit_res(op::F_MUL, f32_ty, &[c2, x]);
+        let c2x2 = b.emit_res(op::F_MUL, f32_ty, &[c2x, x]);
+        let t2 = b.emit_res(op::SELECT, f32_ty, &[c2_nz, c2x2, f0]);
+        let s01 = b.emit_res(op::F_ADD, f32_ty, &[c0, t1]);
+        b.emit_res(op::F_ADD, f32_ty, &[s01, t2])
+    };
+
     // Case 1: specular attenuation
     let dot_ln = b.emit_res(op::DOT, f32_ty, &[ldir_norm, norm0]);
     let ln_ge0 = b.emit_res(op::F_ORD_GREATER_THAN_EQUAL, bool_ty, &[dot_ln, f0]);
     let dot_dir_n = b.emit_res(op::DOT, f32_ty, &[l_dir, norm0]);
     let pos_dir_n = b.glsl(f32_ty, enums::GLSL_FMAX, &[dot_dir_n, f0]);
     let spec_a = b.emit_res(op::SELECT, f32_ty, &[ln_ge0, pos_dir_n, f0]);
-    let spec_a2 = b.emit_res(op::F_MUL, f32_ty, &[spec_a, spec_a]);
-    let att_len = b.construct(vec3_ty, &[f1, spec_a, spec_a2]);
     let diff_nz = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[diffuse_fn, c0_u]);
     let l_dist_norm = emit_normalize3(b, l_dist, v3_zero);
     let d_att_spec = select_vec(b, 3, diff_nz, l_dist_norm, l_dist);
-    let num_spec_raw = b.emit_res(op::DOT, f32_ty, &[att_len, l_cos]);
+    let num_spec_raw = eval_quad(b, l_cos, spec_a);
     let num_spec = b.glsl(f32_ty, enums::GLSL_FMAX, &[num_spec_raw, f0]);
-    let den_spec = b.emit_res(op::DOT, f32_ty, &[att_len, d_att_spec]);
+    let den_spec = eval_quad(b, d_att_spec, spec_a);
     let attn_spec = emit_safe_div(b, num_spec, den_spec);
 
     // Case 3: spot attenuation
@@ -404,12 +421,9 @@ fn emit_xf_light_eval(
     let ldir_spot = select_vec(b, 3, dist_gt0, ldir_div, ldir_raw);
     let spot_dot = b.emit_res(op::DOT, f32_ty, &[ldir_spot, l_dir]);
     let spot_a = b.glsl(f32_ty, enums::GLSL_FMAX, &[spot_dot, f0]);
-    let spot_a2 = b.emit_res(op::F_MUL, f32_ty, &[spot_a, spot_a]);
-    let spot_cos_v = b.construct(vec3_ty, &[f1, spot_a, spot_a2]);
-    let spot_dist_v = b.construct(vec3_ty, &[f1, dist, dist2]);
-    let num_spot_raw = b.emit_res(op::DOT, f32_ty, &[spot_cos_v, l_cos]);
+    let num_spot_raw = eval_quad(b, l_cos, spot_a);
     let num_spot = b.glsl(f32_ty, enums::GLSL_FMAX, &[num_spot_raw, f0]);
-    let den_spot = b.emit_res(op::DOT, f32_ty, &[spot_dist_v, l_dist]);
+    let den_spot = eval_quad(b, l_dist, dist);
     let attn_spot = emit_safe_div(b, num_spot, den_spot);
 
     let is_spec = b.emit_res(op::I_EQUAL, bool_ty, &[attn_fn, c1_u]);
@@ -609,6 +623,7 @@ fn build_vertex_spirv_inner(spec: Option<&PipelineKey>, emit_clip_distance: bool
     let c11_u = b.const_u32(11);
     let c12_u = b.const_u32(12);
     let c17_u = b.const_u32(17);
+    let c18_u = b.const_u32(18);
     let c29_u = b.const_u32(29);
     let c61_u = b.const_u32(61);
 
@@ -855,12 +870,26 @@ fn build_vertex_spirv_inner(spec: Option<&PipelineKey>, emit_clip_distance: bool
         cy = b.load(f32_ty, cy_var);
     }
 
-    // Flipper clip space -> Vulkan NDC: x_vk = cx * x_flip, y_vk = cy * y_flip, z_vk = cz + cw
+    // Flipper clip space -> Vulkan NDC: x_vk = cx * x_flip, y_vk = cy * y_flip.
     // When `depthClamp` + `shaderClipDistance` are active, clip explicitly against Flipper's
-    // `-w <= cz <= 0` planes (`clipDist0 = cz*(1-1e-7) + cw`, `clipDist1 = -cz*(1-1e-7)`).
+    // `-w <= cz <= 0` planes (`clipDist0 = cz*(1-1e-7) + cw`, `clipDist1 = -cz*(1-1e-7)`),
+    // and apply vertex-stage depth range `(z_scale, z_bias)` from `hdr[18]` so oversized or
+    // reversed Flipper viewport depth ranges (`|farZ| > 2^24-1`, `|zRange| > 2^24-1`, or
+    // `zRange < 0`) map and clamp identically to Flipper hardware and Dolphin's
+    // `VertexShaderManager::UseVertexDepthRange()`.
     let vk_x = b.emit_res(op::F_MUL, f32_ty, &[cx, x_flip]);
     let vk_y = b.emit_res(op::F_MUL, f32_ty, &[cy, y_flip]);
-    let vk_z = b.emit_res(op::F_ADD, f32_ty, &[cz, cw]);
+    let vk_z = if emit_clip_distance {
+        let hdr_z = b.emit_res(op::I_ADD, u32_ty, &[xf_hdr, c18_u]);
+        let z_cfg = load_pool_vec4(&mut b, xf_pool, hdr_z);
+        let z_scale = b.extract(f32_ty, z_cfg, 0);
+        let z_bias = b.extract(f32_ty, z_cfg, 1);
+        let cz_s = b.emit_res(op::F_MUL, f32_ty, &[cz, z_scale]);
+        let cw_b = b.emit_res(op::F_MUL, f32_ty, &[cw, z_bias]);
+        b.emit_res(op::F_ADD, f32_ty, &[cz_s, cw_b])
+    } else {
+        b.emit_res(op::F_ADD, f32_ty, &[cz, cw])
+    };
     let vk_pos = b.construct(vec4_ty, &[vk_x, vk_y, vk_z, cw]);
     let gl_pos_ptr = b.access_chain(ptr_out_vec4, per_vtx_var, &[c0_i]);
     b.store(gl_pos_ptr, vk_pos);

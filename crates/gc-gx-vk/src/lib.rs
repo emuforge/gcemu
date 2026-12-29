@@ -148,6 +148,7 @@ impl XfUniformCache {
         &mut self,
         xf: &XfState,
         bp: &BpState,
+        supports_depth_clamp_clip: bool,
         xf_pool: &mut MappedBuf<[u32; 4]>,
     ) -> u32 {
         if self.batch_valid
@@ -225,6 +226,35 @@ impl XfUniformCache {
             self.lights_valid = true;
             if cursor + 40 <= spare.len() {
                 for l in &xf.lights {
+                    let dist_att0 = if l.dist_att[0].abs() < 1e-5
+                        && l.dist_att[1].abs() < 1e-5
+                        && l.dist_att[2].abs() < 1e-5
+                    {
+                        1e-5
+                    } else {
+                        l.dist_att[0]
+                    };
+                    // Match Dolphin `VertexShaderManager.cpp`: normalize light direction in
+                    // `f64` and sanitize `NaN`/`Inf` so uninitialized direction slots never
+                    // overflow or poison spotlight/specular dot products.
+                    let sanitize = |v: f32| -> f32 {
+                        if v.is_nan() {
+                            0.0
+                        } else if v.is_infinite() {
+                            if v.is_sign_positive() { 1.0 } else { -1.0 }
+                        } else {
+                            v
+                        }
+                    };
+                    let dx = f64::from(l.dir[0]);
+                    let dy = f64::from(l.dir[1]);
+                    let dz = f64::from(l.dir[2]);
+                    let inv_norm = 1.0 / (dx * dx + dy * dy + dz * dz).sqrt();
+                    let dir = [
+                        sanitize((dx * inv_norm) as f32),
+                        sanitize((dy * inv_norm) as f32),
+                        sanitize((dz * inv_norm) as f32),
+                    ];
                     spare[cursor] = f4_to_u4([
                         f32::from(l.color[0]),
                         f32::from(l.color[1]),
@@ -232,10 +262,9 @@ impl XfUniformCache {
                         f32::from(l.color[3]),
                     ]);
                     spare[cursor + 1] = f4_to_u4([l.cos_att[0], l.cos_att[1], l.cos_att[2], 0.0]);
-                    spare[cursor + 2] =
-                        f4_to_u4([l.dist_att[0], l.dist_att[1], l.dist_att[2], 0.0]);
+                    spare[cursor + 2] = f4_to_u4([dist_att0, l.dist_att[1], l.dist_att[2], 0.0]);
                     spare[cursor + 3] = f4_to_u4([l.pos[0], l.pos[1], l.pos[2], 0.0]);
-                    spare[cursor + 4] = f4_to_u4([l.dir[0], l.dir[1], l.dir[2], 0.0]);
+                    spare[cursor + 4] = f4_to_u4([dir[0], dir[1], dir[2], 0.0]);
                     cursor += 5;
                 }
             }
@@ -324,6 +353,14 @@ impl XfUniformCache {
             let pt_rx = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 320.0);
             let pt_ry = (((lp >> 8) & 0xFF).max(6) as f32) / (12.0 * 240.0);
             hdr[17] = f4_to_u4([line_half_ndc, pt_rx, pt_ry, 0.0]);
+            // 18: vertex-stage depth range [z_scale, z_bias, 0, 0]
+            let (z_scale, z_bias) =
+                if supports_depth_clamp_clip && needs_vertex_depth_range(&xf.viewport) {
+                    (xf.viewport.z_range / 16_777_215.0, xf.viewport.far_z / 16_777_215.0)
+                } else {
+                    (1.0, 1.0)
+                };
+            hdr[18] = f4_to_u4([z_scale, z_bias, 0.0, 0.0]);
             cursor += XF_HDR_WORDS;
         }
         xf_pool.advance_len(cursor);
@@ -526,6 +563,7 @@ impl VulkanGxBackend {
             odd_field: &mut self.odd_field,
             render_scale: self.config.render_scale.clamp(1, 8),
             use_specialized: self.use_specialized,
+            supports_depth_clamp_clip: self.info.supports_depth_clamp_clip,
             used_shared_present: self.used_shared_present,
             snapshot_dirty: &mut self.snapshot_dirty,
             efb_gpu_color_dirty: &mut self.efb_gpu_color_dirty,
@@ -556,6 +594,7 @@ impl VulkanGxBackend {
             odd_field: &mut self.odd_field,
             render_scale: self.config.render_scale.clamp(1, 8),
             use_specialized: self.use_specialized,
+            supports_depth_clamp_clip: self.info.supports_depth_clamp_clip,
             used_shared_present: self.used_shared_present,
             snapshot_dirty: &mut self.snapshot_dirty,
             efb_gpu_color_dirty: &mut self.efb_gpu_color_dirty,
@@ -963,6 +1002,7 @@ struct VkBatchCollector<'a> {
     odd_field: &'a mut bool,
     render_scale: u32,
     use_specialized: bool,
+    supports_depth_clamp_clip: bool,
     used_shared_present: bool,
     snapshot_dirty: &'a mut bool,
     efb_gpu_color_dirty: &'a mut bool,
@@ -1098,8 +1138,15 @@ impl VkBatchCollector<'_> {
         let vp_h = xf.viewport.ht.abs() * 2.0;
         let vp_x = xf.viewport.x_orig - x_off as f32 - xf.viewport.wd.abs();
         let vp_y = xf.viewport.y_orig - y_off as f32 - xf.viewport.ht.abs();
-        let near_z = ((xf.viewport.far_z - xf.viewport.z_range) / 16_777_215.0).clamp(0.0, 1.0);
-        let far_z = (xf.viewport.far_z / 16_777_215.0).clamp(0.0, 1.0);
+        let (near_z, far_z) =
+            if self.supports_depth_clamp_clip && needs_vertex_depth_range(&xf.viewport) {
+                (0.0, 1.0)
+            } else {
+                (
+                    ((xf.viewport.far_z - xf.viewport.z_range) / 16_777_215.0).clamp(0.0, 1.0),
+                    (xf.viewport.far_z / 16_777_215.0).clamp(0.0, 1.0),
+                )
+            };
         let (sc_l, sc_t, sc_r, sc_b) = bp.scissor_rect();
         let viewport = [vp_x, vp_y, vp_w, vp_h];
         let depth_range = [near_z, far_z];
@@ -1187,7 +1234,12 @@ impl GxEventSink for VkBatchCollector<'_> {
             self.flush_batch_async();
         }
 
-        let xf_hdr_off = self.xf_cache.sync_and_push(xf, bp, &mut self.batch.xf_pool);
+        let xf_hdr_off = self.xf_cache.sync_and_push(
+            xf,
+            bp,
+            self.supports_depth_clamp_clip,
+            &mut self.batch.xf_pool,
+        );
         let first_index = self.batch.indices.len() as u32;
         emit_raw_topology_indexed(
             primitive,
@@ -1249,7 +1301,12 @@ impl GxEventSink for VkBatchCollector<'_> {
             self.flush_batch_async();
         }
 
-        let xf_hdr_off = self.xf_cache.sync_and_push(xf, bp, &mut self.batch.xf_pool);
+        let xf_hdr_off = self.xf_cache.sync_and_push(
+            xf,
+            bp,
+            self.supports_depth_clamp_clip,
+            &mut self.batch.xf_pool,
+        );
         let first_index = self.batch.indices.len() as u32;
         emit_input_topology_indexed(
             packet.primitive,
@@ -1442,9 +1499,33 @@ impl GxEventSink for VkBatchCollector<'_> {
         self.tex_cache.bump_paletted_epoch();
     }
 
-    fn on_tmem_preload(&mut self, _bp: &BpState) {
+    fn on_tmem_preload(&mut self, bp: &BpState) {
         self.last_draw_state.valid = false;
-        self.tex_cache.invalidate_tmem();
+        // Guard against mid-batch clobbering: if an earlier draw in the current batch
+        // bound a decoded manual-TMEM texture in the range about to be overwritten,
+        // flush the batch so `record_texture_uploads` cannot overwrite that VkImage
+        // before the earlier draw executes.
+        if !self.batch.draws.is_empty() {
+            let mode = bp.regs[reg::PRELOAD_MODE as usize];
+            let count = mode & 0x7FFF;
+            let preload_type = (mode >> 15) & 3;
+            if count > 0 && preload_type != 0 {
+                let even_addr = (bp.regs[reg::PRELOAD_TMEM_EVEN as usize] & 0x7FFF) * 32;
+                let even_end = even_addr.saturating_add(count.saturating_mul(32));
+                let overlaps_prior_tmem = self.batch.draws.iter().any(|d| {
+                    d.bound_textures.iter().flatten().any(|(k, _)| {
+                        k.manual_tmem
+                            && !k.is_efb_copy
+                            && k.addr < even_end
+                            && k.addr.saturating_add(32) > even_addr
+                    })
+                });
+                if overlaps_prior_tmem {
+                    self.flush_batch_async();
+                }
+            }
+        }
+        self.tex_cache.on_tmem_preload(bp);
     }
 
     fn on_tex_invalidate(&mut self, _bp: &BpState) {
@@ -1453,6 +1534,19 @@ impl GxEventSink for VkBatchCollector<'_> {
         self.tex_cache.bump_epoch();
         *self.tex_invalidated_this_frame = true;
     }
+}
+
+/// Returns true when the Flipper XF viewport depth range lies outside Vulkan's
+/// `[0.0, 1.0]` viewport depth bounds or is inverted (`z_range < 0`), requiring
+/// vertex-stage depth scaling + `depthClamp` (Dolphin `UseVertexDepthRange`).
+#[inline]
+fn needs_vertex_depth_range(vp: &gc_gx::xf::Viewport) -> bool {
+    let near = vp.far_z - vp.z_range;
+    vp.z_range < 0.0
+        || vp.far_z < 0.0
+        || vp.far_z > 16_777_215.0
+        || near < 0.0
+        || near > 16_777_215.0
 }
 
 /// Copies a 1x GPU-synced EFB color (`RGBA8`) or depth (`D32_SFLOAT` -> 24-bit integer Z)
@@ -5108,6 +5202,231 @@ mod tests {
             &rgba[right_px..right_px + 4],
             &[0, 0, 255, 255],
             "right quad must sample Palette B (blue)"
+        );
+    }
+
+    #[test]
+    fn texture_cache_tmem_preload_aliases_gpu_efb_copy_and_selective_invalidation() {
+        let mut cache = TextureCache::new();
+        let mem1 = vec![0u8; 0x0020_0000];
+        let mut bp = BpState::default();
+
+        // Register a 128x128 RGB565 GPU EFB-to-Texture copy at 0x0010_0000.
+        let efb_key = cache.register_efb_copy(0x0010_0000, 128, 128, 4, 32_768, &mem1);
+
+        // Preload a regular non-EFB 4x4 RGB565 texture at TMEM 0x1000.
+        bp.tmem[0x1000..0x1020].fill(0xFF);
+        bp.tex_units[1].image0 = 3 | (3 << 10) | (4 << 20);
+        bp.tex_units[1].image1 = (0x1000 >> 5) | (1 << 21);
+        let (_, updated) = cache.resolve_unit(&bp, &mem1, 1).expect("regular manual TMEM");
+        assert!(updated);
+
+        // Preload the EFB copy from 0x0010_0000 into TMEM 0x71FE0 (`type=2`, `count=1024`).
+        bp.regs[bp::reg::PRELOAD_ADDR as usize] = 0x0010_0000 >> 5;
+        bp.regs[bp::reg::PRELOAD_TMEM_EVEN as usize] = 0x71FE0 / 32;
+        bp.regs[bp::reg::PRELOAD_MODE as usize] = (2 << 15) | 1024;
+        cache.on_tmem_preload(&bp);
+
+        // Unit 0 samples manual TMEM at 0x71FE0 -> must hit GPU EFB copy directly!
+        bp.tex_units[0].image0 = 127 | (127 << 10) | (4 << 20);
+        bp.tex_units[0].image1 = (0x71FE0 >> 5) | (1 << 21);
+        match cache.resolve_unit_or_efb(&bp, &mem1, 0) {
+            Some(ResolvedTexture::GpuEfb(k)) => assert_eq!(k, efb_key),
+            other => panic!("expected GpuEfb alias for preloaded EFB copy, got {other:?}"),
+        }
+
+        // Unrelated manual TMEM texture at 0x1000 must still be cached (hit without re-decode).
+        let (_, updated2) = cache.resolve_unit(&bp, &mem1, 1).expect("still cached");
+        assert!(
+            !updated2,
+            "selective TMEM preload invalidation must preserve non-overlapping slots"
+        );
+
+        // Overwriting 0x71FE0 with a non-EFB address clears the EFB alias.
+        bp.regs[bp::reg::PRELOAD_ADDR as usize] = 0x0015_0000 >> 5;
+        cache.on_tmem_preload(&bp);
+        assert!(matches!(
+            cache.resolve_unit_or_efb(&bp, &mem1, 0),
+            Some(ResolvedTexture::Decoded(_, _))
+        ));
+    }
+
+    #[test]
+    fn vulkan_oversized_depth_range_and_spotlight_dir_overflow_sanitization() {
+        let Ok(mut vk_gx) = VulkanGxBackend::new(GxRenderConfig::default()) else {
+            return;
+        };
+        if !vk_gx.info.supports_depth_clamp_clip {
+            return;
+        }
+        let mut mem1 = vec![0u8; 0x0040_0000];
+        let mut fifo = Vec::new();
+        let push_bp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_BP_REG);
+            fifo.extend_from_slice(&(((u32::from(r)) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+        let push_cp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_CP_REG);
+            fifo.push(r);
+            fifo.extend_from_slice(&val.to_be_bytes());
+        };
+        let push_xf = |fifo: &mut Vec<u8>, addr: u16, words: &[u32]| {
+            fifo.push(opcode::LOAD_XF_REG);
+            fifo.extend_from_slice(&((words.len() as u16) - 1).to_be_bytes());
+            fifo.extend_from_slice(&addr.to_be_bytes());
+            for w in words {
+                fifo.extend_from_slice(&w.to_be_bytes());
+            }
+        };
+        let f2u = f32::to_bits;
+
+        push_xf(
+            &mut fifo,
+            0x0000,
+            &[
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+            ],
+        );
+        push_xf(
+            &mut fifo,
+            0x0400,
+            &[
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+            ],
+        );
+        push_xf(
+            &mut fifo,
+            xf::addr::PROJECTION,
+            &[f2u(1.0), f2u(0.0), f2u(1.0), f2u(0.0), f2u(1.0), f2u(0.0), 1],
+        );
+        // Light 0: white sun at +Z with uninitialized garbage direction `[5.76e29, -3.86e36, -7.64e12]`
+        // and `cos_att = [1, 0, 0]`, `dist_att = [1, 0, 0]` (matches Rogue Leader Death Star sun).
+        push_xf(
+            &mut fifo,
+            0x0600,
+            &[
+                0,
+                0,
+                0,
+                0xFFFF_FFFF,
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(0.0),
+                f2u(1000.0),
+                f2u(5.76e29),
+                f2u(-3.86e36),
+                f2u(-7.64e12),
+            ],
+        );
+        push_xf(&mut fifo, xf::addr::NUM_CHAN, &[1]);
+        push_xf(&mut fifo, xf::addr::NUM_TEX_GENS, &[0]);
+        push_xf(&mut fifo, xf::addr::AMB_COLOR_0, &[0x0000_00FF]);
+        push_xf(&mut fifo, xf::addr::MAT_COLOR_0, &[0x00FF_00FF]);
+        // Color chan 0: mat=reg, enable_light=1, light0=1, amb=reg, diff=clamp(2), attn=spot(3) -> 0x706
+        push_xf(&mut fifo, xf::addr::COLOR_CHAN_0, &[0x0706]);
+        push_xf(&mut fifo, xf::addr::ALPHA_CHAN_0, &[0x0000]);
+        push_cp(&mut fifo, 0x50, (1 << 9) | (1 << 11)); // pos + normal direct
+        push_cp(&mut fifo, 0x60, 0);
+        push_cp(&mut fifo, 0x70, 1 | (4 << 1) | (4 << 10)); // f32 xyz, f32 nrm
+        push_bp(&mut fifo, bp::reg::GENMODE, 1 << 4); // 1 color chan, 1 TEV stage
+        push_bp(&mut fifo, bp::reg::ZMODE, 1 | (1 << 1) | (1 << 4)); // Z_TEST=LESS, Z_WRITE=1
+        push_bp(&mut fifo, bp::reg::BLENDMODE, (1 << 3) | (1 << 4));
+        push_bp(&mut fifo, bp::reg::TREF, 0); // RAS0
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_COLOR_ENV,
+            10 | (15 << 4) | (15 << 8) | (15 << 12) | (1 << 19), // d = RASC
+        );
+        push_bp(
+            &mut fifo,
+            bp::reg::TEV_ALPHA_ENV,
+            (5 << 4) | (7 << 7) | (7 << 10) | (7 << 13) | (1 << 19),
+        );
+
+        let emit_quad_z = |fifo: &mut Vec<u8>, z: f32| {
+            fifo.push(0x80);
+            fifo.extend_from_slice(&4u16.to_be_bytes());
+            for (x, y) in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                for c in [x, y, z, 0.0, 0.0, 1.0] {
+                    fifo.extend_from_slice(&c.to_be_bytes());
+                }
+            }
+        };
+
+        // Draw 1: Background quad (red) with 10x oversized viewport Z (`far_z=z_range=167_772_144`)
+        // at `z = -0.5` -> Flipper depth `10 + (-0.5)*10 = 5.0` -> clamped to `1.0` (far plane).
+        push_xf(&mut fifo, xf::addr::MAT_COLOR_0, &[0xFF00_00FF]);
+        push_xf(
+            &mut fifo,
+            xf::addr::VIEWPORT,
+            &[
+                f2u(320.0),
+                f2u(-240.0),
+                f2u(167_772_144.0),
+                f2u(320.0 + 342.0),
+                f2u(240.0 + 342.0),
+                f2u(167_772_144.0),
+            ],
+        );
+        emit_quad_z(&mut fifo, -0.5);
+
+        // Draw 2: Foreground quad (lit green by spotlight 0!) with standard viewport Z at `z = -0.2`
+        // (`depth = 0.8 < 1.0`), which must pass `Z_TEST = LESS` and be brightly lit (no NaN!).
+        push_xf(&mut fifo, xf::addr::MAT_COLOR_0, &[0x00FF_00FF]);
+        push_xf(
+            &mut fifo,
+            xf::addr::VIEWPORT,
+            &[
+                f2u(320.0),
+                f2u(-240.0),
+                f2u(16_777_215.0),
+                f2u(320.0 + 342.0),
+                f2u(240.0 + 342.0),
+                f2u(16_777_215.0),
+            ],
+        );
+        emit_quad_z(&mut fifo, -0.2);
+
+        push_bp(&mut fifo, bp::reg::EFB_TL, 0);
+        push_bp(&mut fifo, bp::reg::EFB_WH, 639 | (479 << 10));
+        push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0020_0000 >> 5);
+        push_bp(&mut fifo, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, 1 << 14);
+
+        vk_gx.submit_fifo_with_mem(&fifo, &mut mem1);
+
+        let mut rgba = Vec::new();
+        let (w, h) = vk_gx.readout_rgba(&mut rgba);
+        assert_eq!((w, h), (640, 480));
+        let px = (240 * 640 + 320) * 4;
+        assert!(
+            rgba[px] < 16 && rgba[px + 1] > 230 && rgba[px + 2] < 16,
+            "foreground lit quad must pass depth test over oversized-Z background and not black out from light.dir overflow, got {:?}",
+            &rgba[px..px + 4]
         );
     }
 }

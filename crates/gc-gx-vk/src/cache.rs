@@ -808,6 +808,14 @@ struct UnitFastCache {
     key: TextureKey,
 }
 
+/// TMEM alias linking a manually preloaded TMEM bank range (`BPMEM_PRELOAD_MODE`)
+/// back to a live GPU-resident EFB-to-Texture copy at `src_addr` (zero PCIe readback).
+#[derive(Clone, Copy, Debug)]
+struct TmemEfbAlias {
+    src_addr: u32,
+    byte_len: u32,
+}
+
 /// Content-hashed Flipper texture cache supporting all GC block-tiled formats,
 /// TMEM-preloaded split `RGBA8`, epoch-based zero-hash draw hits, and
 /// GPU-resident EFB-to-Texture tracking.
@@ -815,6 +823,7 @@ struct UnitFastCache {
 pub struct TextureCache {
     entries: FxHashMap<TextureKey, CachedTextureEntry>,
     efb_copies: FxHashMap<u32, EfbTexRecord>,
+    tmem_efb_aliases: FxHashMap<u32, TmemEfbAlias>,
     gpu_sampled_efb_addrs: FxHashSet<u32>,
     pending_evictions: Vec<TextureKey>,
     unit_fast: [UnitFastCache; 8],
@@ -839,6 +848,7 @@ impl TextureCache {
         Self {
             entries: FxHashMap::default(),
             efb_copies: FxHashMap::default(),
+            tmem_efb_aliases: FxHashMap::default(),
             gpu_sampled_efb_addrs: FxHashSet::default(),
             pending_evictions: Vec::new(),
             unit_fast: [UnitFastCache::default(); 8],
@@ -901,6 +911,7 @@ impl TextureCache {
     pub fn invalidate_all(&mut self) {
         self.entries.clear();
         self.efb_copies.clear();
+        self.tmem_efb_aliases.clear();
         self.gpu_sampled_efb_addrs.clear();
         self.pending_evictions.clear();
         self.unit_fast = [UnitFastCache::default(); 8];
@@ -925,6 +936,67 @@ impl TextureCache {
     pub fn invalidate_tmem(&mut self) {
         self.unit_fast = [UnitFastCache::default(); 8];
         self.entries.retain(|k, _| !k.manual_tmem);
+        if !self.tmem_efb_aliases.is_empty() {
+            self.tmem_efb_aliases.clear();
+            self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    /// Processes `BPMEM_PRELOAD_MODE`, selectively invalidating overwritten TMEM entries
+    /// and aliasing TMEM preloads sourced from a live GPU-resident EFB-to-Texture copy
+    /// directly to VRAM (zero PCIe readback, full internal resolution).
+    pub fn on_tmem_preload(&mut self, bp: &BpState) {
+        const BP_GC_ADDR_MASK: u32 = 0x01FF_FFFF;
+        const TMEM_LINE_SIZE: u32 = 32;
+        let mode = bp.regs[gc_gx::bp::reg::PRELOAD_MODE as usize];
+        let count = mode & 0x7FFF;
+        let preload_type = (mode >> 15) & 3;
+        if count == 0 || preload_type == 0 {
+            return;
+        }
+        let src_addr = (bp.regs[gc_gx::bp::reg::PRELOAD_ADDR as usize] << 5) & BP_GC_ADDR_MASK;
+        let even_addr =
+            (bp.regs[gc_gx::bp::reg::PRELOAD_TMEM_EVEN as usize] & 0x7FFF) * TMEM_LINE_SIZE;
+        let even_bytes = count.saturating_mul(TMEM_LINE_SIZE);
+        let even_end = even_addr.saturating_add(even_bytes);
+        let odd_range = if preload_type == 3 {
+            let odd_addr =
+                (bp.regs[gc_gx::bp::reg::PRELOAD_TMEM_ODD as usize] & 0x7FFF) * TMEM_LINE_SIZE;
+            Some((odd_addr, odd_addr.saturating_add(even_bytes)))
+        } else {
+            None
+        };
+
+        self.unit_fast = [UnitFastCache::default(); 8];
+        self.entries.retain(|k, entry| {
+            if !k.manual_tmem {
+                return true;
+            }
+            let e_start = k.addr;
+            let e_end = e_start.saturating_add(entry.byte_len.max(TMEM_LINE_SIZE));
+            let overlaps_even = e_start < even_end && e_end > even_addr;
+            let overlaps_odd = odd_range.is_some_and(|(os, oe)| {
+                let o_start = k.odd_addr;
+                let o_end = o_start.saturating_add(entry.byte_len.max(TMEM_LINE_SIZE));
+                (e_start < oe && e_end > os) || (k.odd_addr != 0 && o_start < oe && o_end > os)
+            });
+            !(overlaps_even || overlaps_odd)
+        });
+
+        let prev_alias_len = self.tmem_efb_aliases.len();
+        self.tmem_efb_aliases.retain(|&a_start, alias| {
+            let a_end = a_start.saturating_add(alias.byte_len.max(TMEM_LINE_SIZE));
+            a_end <= even_addr || a_start >= even_end
+        });
+        let removed = self.tmem_efb_aliases.len() != prev_alias_len;
+
+        if self.efb_copies.contains_key(&src_addr) {
+            self.tmem_efb_aliases
+                .insert(even_addr, TmemEfbAlias { src_addr, byte_len: even_bytes.max(32) });
+            self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
+        } else if removed {
+            self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
+        }
     }
 
     /// Invalidates any MEM1-backed texture or EFB copy overlapping `[start_addr, start_addr + len)`.
@@ -947,6 +1019,10 @@ impl TextureCache {
             let e_end = addr.saturating_add(rec.byte_len);
             e_end <= start_addr || addr >= end_addr
         });
+        if !self.tmem_efb_aliases.is_empty() {
+            let efb_copies = &self.efb_copies;
+            self.tmem_efb_aliases.retain(|_, alias| efb_copies.contains_key(&alias.src_addr));
+        }
     }
 
     /// Drains any evicted paletted texture keys so the Vulkan worker can destroy
@@ -1068,9 +1144,15 @@ impl TextureCache {
     ) -> Option<ResolvedTexture<'_>> {
         let unit = &bp.tex_units[unit_idx & 7];
         let manual = unit.cache_manually_managed();
-        if !manual && !self.efb_copies.is_empty() {
-            let addr = unit.image_base_addr();
-            if let Some(&rec) = self.efb_copies.get(&addr) {
+        if !self.efb_copies.is_empty() {
+            let efb_addr = if manual {
+                self.tmem_efb_aliases.get(&(unit.tmem_even_addr() as u32)).map(|a| a.src_addr)
+            } else {
+                Some(unit.image_base_addr())
+            };
+            if let Some(addr) = efb_addr
+                && let Some(&rec) = self.efb_copies.get(&addr)
+            {
                 let dims_match =
                     rec.key.width == unit.width() as u16 && rec.key.height == unit.height() as u16;
                 let fmt_match = efb_copy_format_matches_tex(rec.key.format_raw, unit.format_raw());
@@ -1086,6 +1168,9 @@ impl TextureCache {
                 } else {
                     self.efb_copies.remove(&addr);
                     self.gpu_sampled_efb_addrs.remove(&addr);
+                    if !self.tmem_efb_aliases.is_empty() {
+                        self.tmem_efb_aliases.retain(|_, alias| alias.src_addr != addr);
+                    }
                     self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
                 }
             }

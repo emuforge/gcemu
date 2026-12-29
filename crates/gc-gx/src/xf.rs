@@ -1058,10 +1058,14 @@ impl XfState {
                 *ldir = normalize3(*ldir);
                 let attn =
                     if dot3(*ldir, normal) >= 0.0 { dot3(light.dir, normal).max(0.0) } else { 0.0 };
-                let att_len = [1.0, attn, attn * attn];
                 let dist_att =
                     if diffuse_fn != 0 { normalize3(light.dist_att) } else { light.dist_att };
-                safe_div(dot3(att_len, light.cos_att).max(0.0), dot3(att_len, dist_att))
+                let eval_quad = |c: [f32; 3], x: f32| -> f32 {
+                    let t1 = if c[1] == 0.0 { 0.0 } else { c[1] * x };
+                    let t2 = if c[2] == 0.0 { 0.0 } else { (c[2] * x) * x };
+                    c[0] + t1 + t2
+                };
+                safe_div(eval_quad(light.cos_att, attn).max(0.0), eval_quad(dist_att, attn))
             }
             _ => {
                 // Spot attenuation
@@ -1073,10 +1077,13 @@ impl XfState {
                     ldir[2] /= dist;
                 }
                 let attn = dot3(*ldir, light.dir).max(0.0);
-                let cos_att =
-                    light.cos_att[0] + light.cos_att[1] * attn + light.cos_att[2] * attn * attn;
-                let dist_att =
-                    light.dist_att[0] + light.dist_att[1] * dist + light.dist_att[2] * dist2;
+                let eval_quad = |c: [f32; 3], x: f32| -> f32 {
+                    let t1 = if c[1] == 0.0 { 0.0 } else { c[1] * x };
+                    let t2 = if c[2] == 0.0 { 0.0 } else { (c[2] * x) * x };
+                    c[0] + t1 + t2
+                };
+                let cos_att = eval_quad(light.cos_att, attn);
+                let dist_att = eval_quad(light.dist_att, dist);
                 safe_div(cos_att.max(0.0), dist_att)
             }
         }
