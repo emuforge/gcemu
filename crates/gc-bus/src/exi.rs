@@ -409,6 +409,13 @@ impl ExpansionInterface {
 
         match (ch, cs) {
             (0 | 1, 1) if self.memcards[ch].present => {
+                // Match Dolphin `EXI_Channel.cpp` (`CEXIMemoryCard::UseDelayedTransferCompletion`):
+                // Memory cards suppress immediate `TCINT` on IMM transfers and only assert `TCINT`
+                // when scheduled DMA transfers complete. Asserting `TCINT` on IMM leaves a stale
+                // `TCINT` flag latched when Nintendo SDK `EXIDma` later enables `TCINTMASK`
+                // (without clearing W1C status bits), causing a spurious transfer-complete IRQ
+                // before the DMA transfer runs.
+                delayed_tc = true;
                 let card = &mut self.memcards[ch];
                 if !is_dma {
                     match rw {
@@ -442,9 +449,7 @@ impl ExpansionInterface {
                         }
                         _ => {}
                     }
-                    // Immediate transfers complete immediately (only DMA is delayed).
                 } else {
-                    delayed_tc = true;
                     match rw {
                         0 => card.dma_read(mem, mar, dma_len, now),
                         1 => card.dma_write(mem, mar, dma_len, now),
@@ -537,6 +542,11 @@ mod tests {
         exi.write32(reg::CR, 1 | (1 << 2) | (3 << 4), 10, &mut mem, None); // 4-byte imm write
         exi.write32(reg::DATA, 0x0000_0000, 20, &mut mem, None);
         exi.write32(reg::CR, 1 | (1 << 2), 20, &mut mem, None); // 1-byte imm write (BA=0)
+        // Immediate transfers on a Memory Card must NOT assert TCINT (matching Dolphin
+        // `CEXIMemoryCard::UseDelayedTransferCompletion`), otherwise EXIDma gets a
+        // premature TC interrupt as soon as TCINTMASK is enabled.
+        assert_eq!(exi.read32(reg::CSR) & csr::TCINT, 0);
+        assert!(!exi.irq_pending(None));
 
         // DMA write 8 bytes from MEM1 0x1000 to Memory Card flash.
         exi.write32(reg::MAR, 0x1000, 30, &mut mem, None);

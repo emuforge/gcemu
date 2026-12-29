@@ -487,11 +487,9 @@ impl Machine {
         let idx = slot.min(1);
         let shift_jis = self.power_on.region == gc_types::Region::NtscJ;
         let lang = u32::from(self.power_on.language.to_sram_byte());
-        self.bus.exi.memcards[idx] = MemoryCard::new_formatted_16mb(
-            shift_jis,
-            0,
-            lang,
-            u64::from(self.power_on.rtc_gc_secs),
+        self.bus.exi.insert_memcard(
+            idx,
+            MemoryCard::new_formatted_16mb(shift_jis, 0, lang, u64::from(self.power_on.rtc_gc_secs)),
         );
         self.sync_memcard_flash_id(idx);
     }
@@ -503,13 +501,14 @@ impl Machine {
     pub fn load_memcard_image(&mut self, slot: usize, bytes: Vec<u8>) -> Result<(), String> {
         let idx = slot.min(1);
         self.bus.exi.memcards[idx].load_image(bytes)?;
+        self.bus.exi.channels[idx].csr |= gc_bus::exi::csr::EXTINT;
         self.sync_memcard_flash_id(idx);
         Ok(())
     }
 
     /// Ejects the memory card in Slot A (`0`) or Slot B (`1`).
     pub fn eject_memcard(&mut self, slot: usize) {
-        self.bus.exi.memcards[slot.min(1)] = MemoryCard::empty_unplugged();
+        self.bus.exi.remove_memcard(slot.min(1));
     }
 
     /// Returns the monotonic write generation counter for Slot A (`0`) or Slot B (`1`)
@@ -1814,5 +1813,35 @@ mod tests {
         assert!(path_m.cpu.gpr[3] > 0);
 
         forge_disc::opened::withdraw_sources(root, &opener);
+    }
+
+    #[test]
+    fn gx_redirect_write_gather_pipe_streams_to_mem1_without_corrupting_gp_fifo() {
+        let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::Hle);
+        let payload: Vec<u8> = (0..64u8).map(|i| 0xA0u8.wrapping_add(i)).collect();
+        let target_phys = 0x0012_3400u32;
+
+        machine.with_bridge(|b| {
+            use gc_types::Bus;
+            // Match Nintendo SDK `GXRedirectWriteGatherPipe(ptr)`:
+            // unlink CP, set PI_FIFO_BASE=0, PI_FIFO_END=0x0400_0000 (masks to 0), PI_FIFO_WPTR=ptr.
+            b.write16(0xCC00_0002, 0x0001, 0); // GP_READ_ENABLE=1, GP_LINK_ENABLE=0
+            b.write32(0xCC00_300C, 0x0000_0000, 0); // PI_FIFO_BASE
+            b.write32(0xCC00_3010, 0x0400_0000, 0); // PI_FIFO_END (masks to 0)
+            b.write32(0xCC00_3014, target_phys, 0); // PI_FIFO_WPTR
+
+            let burst0: [u8; 32] = payload[0..32].try_into().unwrap();
+            b.write_gather_pipe(&burst0, 10);
+            b.write_gather_pipe_bulk(&payload[32..64], 20);
+        });
+
+        let mut got = [0u8; 64];
+        machine.read_mem1(target_phys, &mut got);
+        assert_eq!(&got[..], &payload[..], "redirected WGP bursts must land in MEM1");
+        assert_eq!(machine.bus.pi.fifo_wptr & 0x03FF_FFE0, target_phys + 64);
+        assert!(
+            machine.gx.gx_state().fifo.unread().is_empty(),
+            "redirected WGP bursts must not pollute GX FifoBuffer"
+        );
     }
 }

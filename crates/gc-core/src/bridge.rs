@@ -1022,7 +1022,13 @@ impl Bus for CoreBus<'_, '_> {
         if let Some(prof) = self.profile.as_deref_mut() {
             prof.wgp_bursts = prof.wgp_bursts.saturating_add(1);
         }
-        if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 {
+        // Only fall back to direct FIFO submission when PI FIFO registers have never been
+        // configured at all (`base == 0 && end == 0 && wptr == 0`). Nintendo SDK
+        // `GXRedirectWriteGatherPipe(ptr)` sets `PI_FIFO_BASE = 0`, `PI_FIFO_END = 0x0400_0000`
+        // (which masks to `0` under GameCube's 26-bit `0x03FF_FFE0` mask), and `PI_FIFO_WPTR = ptr`
+        // with `CP_CTRL.GP_LINK_ENABLE = 0` so WGP bursts stream straight to MEM1 at `ptr`
+        // without touching the GP FIFO (matching Dolphin `GPFifo.cpp` + `CommandProcessor.cpp`).
+        if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 && self.bus.pi.fifo_wptr == 0 {
             self.submit_direct_fifo(burst, now);
             return;
         }
@@ -1040,15 +1046,16 @@ impl Bus for CoreBus<'_, '_> {
         if let Some(prof) = self.profile.as_deref_mut() {
             prof.wgp_bursts = prof.wgp_bursts.saturating_add((total / 32) as u64);
         }
-        if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 {
+        if self.bus.pi.fifo_base == 0 && self.bus.pi.fifo_end == 0 && self.bus.pi.fifo_wptr == 0 {
             self.submit_direct_fifo(&bytes[..total], now);
             return;
         }
 
-        const PI_FIFO_ADDR_MASK: u32 = 0x01FF_FFE0;
+        const PI_FIFO_ADDR_MASK: u32 = 0x03FF_FFE0;
         const PI_FIFO_WRAP_BIT: u32 = 1 << 29;
         let fifo_base = self.bus.pi.fifo_base & PI_FIFO_ADDR_MASK;
         let fifo_end = self.bus.pi.fifo_end & PI_FIFO_ADDR_MASK;
+        let linked = (self.gx.gx_state().cp.ctrl & cp_ctrl::GP_LINK_ENABLE) != 0;
         let ring_cap = if fifo_end >= fifo_base {
             (fifo_end - fifo_base).saturating_add(32)
         } else {
@@ -1063,13 +1070,18 @@ impl Bus for CoreBus<'_, '_> {
                 let avail = (fifo_end - wptr) as usize + 32;
                 rem.min(avail)
             } else {
-                32
+                // Unbounded redirect (`wptr > fifo_end`, e.g. `GXRedirectWriteGatherPipe`
+                // with `fifo_end == 0`): advance linearly up to the 26-bit mask wrap.
+                let to_wrap = (PI_FIFO_ADDR_MASK.wrapping_sub(wptr) as usize) + 32;
+                rem.min(to_wrap)
             };
 
-            // Prevent overwriting unread bytes when a tiny GP FIFO ring is configured.
-            let cur_dist = self.gx.gx_state().cp.fifo_rw_distance;
-            if cur_dist > 0 && cur_dist.saturating_add(chunk as u32) > ring_cap {
-                self.drain_gp_fifo(now);
+            // Prevent overwriting unread bytes when a tiny linked GP FIFO ring is configured.
+            if linked {
+                let cur_dist = self.gx.gx_state().cp.fifo_rw_distance;
+                if cur_dist > 0 && cur_dist.saturating_add(chunk as u32) > ring_cap {
+                    self.drain_gp_fifo(now);
+                }
             }
 
             self.bus.mem.write_mem1(wptr, &bytes[offset..offset + chunk]);
@@ -1080,10 +1092,12 @@ impl Bus for CoreBus<'_, '_> {
                     | (self.bus.pi.fifo_wptr & PI_FIFO_WRAP_BIT);
             }
 
-            let n_bursts = chunk / 32;
-            let cp = &mut self.gx.gx_state_mut().cp;
-            for _ in 0..n_bursts {
-                cp.notify_wgp_burst();
+            if linked {
+                let n_bursts = chunk / 32;
+                let cp = &mut self.gx.gx_state_mut().cp;
+                for _ in 0..n_bursts {
+                    cp.notify_wgp_burst();
+                }
             }
             offset += chunk;
         }

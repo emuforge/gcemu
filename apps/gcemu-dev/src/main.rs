@@ -44,6 +44,7 @@ struct CliOptions {
     osreport: bool,
     state_roundtrip: bool,
     auto_input: bool,
+    memcard: bool,
     diagnose: bool,
     expect_pass: Option<String>,
     fail_pattern: Option<String>,
@@ -70,6 +71,7 @@ impl Default for CliOptions {
             osreport: false,
             state_roundtrip: false,
             auto_input: false,
+            memcard: false,
             diagnose: false,
             expect_pass: None,
             fail_pattern: None,
@@ -260,6 +262,7 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             "--osreport" => opts.osreport = true,
             "--state-roundtrip" => opts.state_roundtrip = true,
             "--auto-input" => opts.auto_input = true,
+            "--memcard" => opts.memcard = true,
             "--diagnose" => opts.diagnose = true,
             "--json" => opts.json = true,
             other if other.starts_with('-') => {
@@ -380,6 +383,9 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, opts.dsp_mode);
     machine.set_cpu_mode(opts.cpu_mode);
     machine.set_disc_speed(opts.disc_speed);
+    if opts.memcard {
+        machine.insert_formatted_memcard(0);
+    }
     machine
         .init_gpu(opts.gpu_mode, opts.render_config, opts.cache_dir.clone())
         .map_err(|e| format!("GPU initialization failed: {e}"))?;
@@ -1004,6 +1010,9 @@ fn run_single_hwtest(
     let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, opts.dsp_mode);
     machine.set_cpu_mode(opts.cpu_mode);
     machine.set_disc_speed(opts.disc_speed);
+    if opts.memcard {
+        machine.insert_formatted_memcard(0);
+    }
     machine
         .init_gpu(opts.gpu_mode, opts.render_config, opts.cache_dir.clone())
         .map_err(|e| format!("GPU initialization failed: {e}"))?;

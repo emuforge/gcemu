@@ -227,7 +227,8 @@ impl MemoryCard {
     ) -> Self {
         let mut card = Self::empty_unplugged();
         card.present = true;
-        card.flash = format_16mb_image(&[0; 12], shift_jis, rtc_bias, language, format_time);
+        card.flash =
+            format_16mb_image(b"GCEMUSLOT__A", shift_jis, rtc_bias, language, format_time);
         card
     }
 
