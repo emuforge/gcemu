@@ -286,6 +286,8 @@ pub struct PipelineKey {
     pub ztex_fmt: u8,
     /// True if fragment shader writes `gl_FragDepth` via Z-texture (`ztex_op != 0 && !early_z`).
     pub ztex_depth_write: bool,
+    /// True if Z-freeze (`GENMODE[19]`) overrides fragment depth from the reference triangle plane.
+    pub zfreeze: bool,
     /// Depth test enabled (`ZMODE[0]`).
     pub depth_test: bool,
     /// Depth write enabled (`ZMODE[4]`).
@@ -361,6 +363,7 @@ impl PartialEq for PipelineKey {
             || self.ztex_op != other.ztex_op
             || self.ztex_fmt != other.ztex_fmt
             || self.ztex_depth_write != other.ztex_depth_write
+            || self.zfreeze != other.zfreeze
             || self.ind_ref != other.ind_ref
         {
             return false;
@@ -406,7 +409,8 @@ impl std::hash::Hash for PipelineKey {
             | (u64::from(self.fog_range_enabled) << 30)
             | (u64::from(self.ztex_op) << 31)
             | (u64::from(self.ztex_fmt) << 33)
-            | (u64::from(self.ztex_depth_write) << 35);
+            | (u64::from(self.ztex_depth_write) << 35)
+            | (u64::from(self.zfreeze) << 36);
         state.write_u64(shader_hdr);
         if self.num_ind_stages > 0 {
             state.write_u32(u32::from_ne_bytes(self.ind_ref));
@@ -437,6 +441,18 @@ impl PipelineKey {
     /// disabling face culling for `Points`, `Lines`, and `LineStrip` per Flipper hardware.
     #[must_use]
     pub fn from_bp_with_prim(bp: &BpState, prim: Primitive, is_uber: bool) -> Self {
+        Self::from_bp_with_prim_and_flip(bp, prim, is_uber, false)
+    }
+
+    /// Derives a [`PipelineKey`] from `bp`, primitive topology `prim`, and viewport
+    /// handedness flip (`(viewport.wd < 0) ^ (viewport.ht > 0)` swaps `Front <-> Back`).
+    #[must_use]
+    pub fn from_bp_with_prim_and_flip(
+        bp: &BpState,
+        prim: Primitive,
+        is_uber: bool,
+        flip_cull: bool,
+    ) -> Self {
         let zmode = bp.regs[reg::ZMODE as usize];
         let blend = bp.regs[reg::BLENDMODE as usize];
         let gen_mode = bp.regs[reg::GENMODE as usize];
@@ -474,7 +490,17 @@ impl PipelineKey {
         let prim_has_corner =
             matches!(prim, Primitive::Lines | Primitive::LineStrip | Primitive::Points);
         let raw_cull = ((gen_mode >> 14) & 3) as u8;
-        let cull_mode = if prim_has_corner { 0 } else { raw_cull };
+        let cull_mode = if prim_has_corner {
+            0
+        } else if flip_cull {
+            match raw_cull {
+                1 => 2,
+                2 => 1,
+                other => other,
+            }
+        } else {
+            raw_cull
+        };
 
         if is_uber {
             return Self {
@@ -496,6 +522,7 @@ impl PipelineKey {
                 ztex_op: 2,
                 ztex_fmt: 2,
                 ztex_depth_write: true,
+                zfreeze: false,
                 depth_test,
                 depth_write,
                 depth_func,
@@ -533,7 +560,8 @@ impl PipelineKey {
         let ztex2 = bp.regs[reg::ZTEX_2 as usize];
         let ztex_op = ((ztex2 >> 2) & 3) as u8;
         let ztex_fmt = if ztex_op != 0 { (ztex2 & 3) as u8 } else { 0 };
-        let early_z = bp.early_z();
+        let zfreeze = bp.zfreeze();
+        let early_z = bp.early_z() && !zfreeze;
         let ztex_depth_write = ztex_op != 0 && !early_z;
 
         let num_tev = bp.num_tev_stages().clamp(1, 16);
@@ -597,8 +625,11 @@ impl PipelineKey {
             };
             let swaps = u16::from(ras_swap) | (u16::from(tex_swap) << 8);
 
-            let ind_cmd =
-                if has_indirect { bp.regs[reg::IND_CMD as usize + s] & 0x001F_FFFF } else { 0 };
+            // Even when `num_ind_stages == 0`, indirect coordinate wrapping (`sw`/`tw`) and
+            // `add_prev` still execute on Flipper hardware; mask off indirect-texel fields when
+            // no indirect stages are active so stale bits don't split pipeline keys.
+            let raw_ind = bp.regs[reg::IND_CMD as usize + s] & 0x001F_FFFF;
+            let ind_cmd = if has_indirect { raw_ind } else { raw_ind & 0x0017_E000 };
             *dst = TevStageUid { cc, ac, order, ksel, swaps, _pad: 0, ind_cmd };
         }
 
@@ -621,6 +652,7 @@ impl PipelineKey {
             ztex_op,
             ztex_fmt,
             ztex_depth_write,
+            zfreeze,
             depth_test,
             depth_write,
             depth_func,
@@ -655,7 +687,10 @@ impl PipelineKey {
     /// this specialized fragment shader (Dolphin `PixelShaderGen` `early_depth` rule).
     #[must_use]
     pub const fn uses_early_fragment_tests(&self) -> bool {
-        !self.is_uber && !self.ztex_depth_write && (self.alpha_test_mode == 0 || self.early_z)
+        !self.is_uber
+            && !self.ztex_depth_write
+            && !self.zfreeze
+            && (self.alpha_test_mode == 0 || self.early_z)
     }
 
     /// Returns the matching 16-stage TEV ubershader key sharing the exact same
@@ -683,6 +718,7 @@ impl PipelineKey {
             ztex_op: 2,
             ztex_fmt: 2,
             ztex_depth_write: true,
+            zfreeze: false,
             is_uber: true,
             ind_ref: [0; 4],
             stages: [TevStageUid::ZERO; 16],
@@ -1019,16 +1055,23 @@ impl TextureCache {
         if !manual && !self.efb_copies.is_empty() {
             let addr = unit.image_base_addr();
             if let Some(&rec) = self.efb_copies.get(&addr) {
-                // Verify CPU/DMA did not overwrite MEM1 at `addr` since the EFB copy.
+                let dims_match =
+                    rec.key.width == unit.width() as u16 && rec.key.height == unit.height() as u16;
+                let fmt_match = efb_copy_format_matches_tex(rec.key.format_raw, unit.format_raw());
+                // Verify CPU/DMA did not overwrite MEM1 at `addr` since the EFB copy,
+                // and that dimensions and format match the bound texture unit.
                 let cur_sentinel = mem1_sentinel_hash(mem1, addr);
                 if cur_sentinel == rec.sentinel_hash {
-                    self.gpu_sampled_efb_addrs.insert(addr);
-                    self.hits += 1;
-                    return Some(ResolvedTexture::GpuEfb(rec.key));
+                    if dims_match && fmt_match {
+                        self.gpu_sampled_efb_addrs.insert(addr);
+                        self.hits += 1;
+                        return Some(ResolvedTexture::GpuEfb(rec.key));
+                    }
+                } else {
+                    self.efb_copies.remove(&addr);
+                    self.gpu_sampled_efb_addrs.remove(&addr);
+                    self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
                 }
-                self.efb_copies.remove(&addr);
-                self.gpu_sampled_efb_addrs.remove(&addr);
-                self.efb_gen = self.efb_gen.wrapping_add(1).max(1);
             }
         }
         // O(1) zero-hash fast path when already validated in the current epoch.
@@ -1329,4 +1372,20 @@ fn mem1_sentinel_hash(mem1: &[u8], addr: u32) -> u64 {
     let start = (addr as usize) % mem1.len();
     let end = start.saturating_add(64).min(mem1.len());
     fast_hash64(&mem1[start..end])
+}
+
+/// Returns true if a GPU-resident EFB-to-Texture copy encoded with `EfbCopyFormat`
+/// `efb_fmt` is compatible with a texture unit sampling `TextureFormat` `tex_fmt`.
+#[inline]
+const fn efb_copy_format_matches_tex(efb_fmt: u8, tex_fmt: u8) -> bool {
+    match efb_fmt {
+        0 => tex_fmt == 0,                  // R4 -> I4
+        1 | 7 | 8 | 9 | 10 => tex_fmt == 1, // R8 / A8 / R8Alt / G8 / B8 -> I8
+        2 => tex_fmt == 2,                  // Ra4 -> IA4
+        3 | 11 | 12 => tex_fmt == 3,        // Ra8 / Rg8(Z16) / Gb8(Z16L) -> IA8
+        4 => tex_fmt == 4,                  // Rgb565 -> RGB565
+        5 => tex_fmt == 5,                  // Rgb5A3 -> RGB5A3
+        6 => tex_fmt == 6,                  // Rgba8 -> RGBA8
+        _ => false,
+    }
 }

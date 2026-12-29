@@ -20,11 +20,11 @@ use gc_types::TextureFilter;
 use crate::cache::{PipelineKey, load_pipeline_cache_bytes, save_pipeline_cache_bytes};
 use crate::shaders::{
     build_deinterlace_blit_spirv, build_efb_copy_tex_spirv, build_fxaa_compute_spirv,
-    build_specialized_fragment_spirv_with_caps, build_specialized_vertex_spirv,
-    build_uber_fragment_spirv, build_uber_vertex_spirv,
+    build_specialized_fragment_spirv_with_caps, build_specialized_vertex_spirv_with_caps,
+    build_uber_fragment_spirv, build_uber_vertex_spirv_with_caps,
 };
 
-/// Dynamic UBO stride in bytes (aligned to 256 bytes, exceeding `sizeof(TevUniforms)` = 1056).
+/// Dynamic UBO stride in bytes (aligned to 256 bytes, exceeding `sizeof(TevUniforms)` = 1072).
 pub const UBO_SLOT_STRIDE: u64 = 1280;
 
 /// Physical Vulkan device classification.
@@ -400,6 +400,8 @@ pub struct VkContext {
     pub max_anisotropy: f32,
     /// Whether physical device supports `depthClamp`.
     pub supports_depth_clamp: bool,
+    /// Whether physical device supports `shaderClipDistance` (required alongside `depthClamp`).
+    pub supports_clip_distance: bool,
     /// Whether physical device supports `logicOp`.
     pub supports_logic_op: bool,
     /// Whether physical device supports `dualSrcBlend`.
@@ -686,6 +688,10 @@ impl VkContext {
         if supports_depth_clamp {
             enabled_feats.depth_clamp = vk::TRUE;
         }
+        let supports_clip_distance = feats.shader_clip_distance != 0;
+        if supports_clip_distance {
+            enabled_feats.shader_clip_distance = vk::TRUE;
+        }
         let supports_logic_op = feats.logic_op != 0;
         if supports_logic_op {
             enabled_feats.logic_op = vk::TRUE;
@@ -767,7 +773,10 @@ impl VkContext {
         let render_pass = create_efb_render_pass(&device, vk::AttachmentLoadOp::LOAD)?;
         let render_pass_clear = create_efb_render_pass(&device, vk::AttachmentLoadOp::CLEAR)?;
         let (ds_layout_gfx, pipe_layout_gfx) = create_gfx_layouts(&device)?;
-        let vert_uber_mod = create_shader_module(&device, &build_uber_vertex_spirv())?;
+        let vert_uber_mod = create_shader_module(
+            &device,
+            &build_uber_vertex_spirv_with_caps(supports_depth_clamp && supports_clip_distance),
+        )?;
         let frag_uber_mod = create_shader_module(&device, &build_uber_fragment_spirv())?;
         let cp_deint = create_compute_pipeline(
             &device,
@@ -796,6 +805,7 @@ impl VkContext {
             mem_props,
             max_anisotropy,
             supports_depth_clamp,
+            supports_clip_distance,
             supports_logic_op,
             supports_dual_src_blend,
             device_info,
@@ -1757,6 +1767,7 @@ pub(crate) struct PipelineCompileCtx {
     pub(crate) pipe_layout_gfx: vk::PipelineLayout,
     pub(crate) render_pass: vk::RenderPass,
     pub(crate) supports_depth_clamp: bool,
+    pub(crate) supports_clip_distance: bool,
     pub(crate) supports_logic_op: bool,
     pub(crate) supports_dual_src_blend: bool,
 }
@@ -1769,10 +1780,14 @@ impl PipelineCompileCtx {
         key: &PipelineKey,
     ) -> Result<vk::Pipeline, String> {
         let use_dual_src = !key.is_uber && self.supports_dual_src_blend && key.uses_dual_src();
+        let use_clip_dist = self.supports_depth_clamp && self.supports_clip_distance;
         let spec_vert = if key.is_uber {
             None
         } else {
-            Some(create_shader_module(&self.device, &build_specialized_vertex_spirv(key))?)
+            Some(create_shader_module(
+                &self.device,
+                &build_specialized_vertex_spirv_with_caps(key, use_clip_dist),
+            )?)
         };
         let spec_frag = if key.is_uber {
             None
@@ -1819,7 +1834,7 @@ impl PipelineCompileCtx {
             _ => vk::CullModeFlags::NONE,
         };
         let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(self.supports_depth_clamp)
+            .depth_clamp_enable(use_clip_dist)
             .polygon_mode(vk::PolygonMode::FILL)
             .cull_mode(cull)
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
@@ -2005,6 +2020,7 @@ impl VkContext {
             pipe_layout_gfx: self.pipe_layout_gfx,
             render_pass: self.render_pass,
             supports_depth_clamp: self.supports_depth_clamp,
+            supports_clip_distance: self.supports_clip_distance,
             supports_logic_op: self.supports_logic_op,
             supports_dual_src_blend: self.supports_dual_src_blend,
         }
@@ -2059,7 +2075,7 @@ impl VkContext {
             };
             rasters.push(
                 vk::PipelineRasterizationStateCreateInfo::default()
-                    .depth_clamp_enable(self.supports_depth_clamp)
+                    .depth_clamp_enable(self.supports_depth_clamp && self.supports_clip_distance)
                     .polygon_mode(vk::PolygonMode::FILL)
                     .cull_mode(cull)
                     .front_face(vk::FrontFace::COUNTER_CLOCKWISE)

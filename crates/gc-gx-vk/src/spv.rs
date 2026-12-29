@@ -194,6 +194,8 @@ pub mod op {
 pub mod enums {
     /// Capability `Shader` (`1`).
     pub const CAP_SHADER: u32 = 1;
+    /// Capability `ClipDistance` (`32`).
+    pub const CAP_CLIP_DISTANCE: u32 = 32;
     /// AddressingModel `Logical` (`0`).
     pub const ADDR_LOGICAL: u32 = 0;
     /// MemoryModel `GLSL450` (`1`).
@@ -253,6 +255,8 @@ pub mod enums {
 
     /// BuiltIn `Position` (`0`).
     pub const BUILTIN_POSITION: u32 = 0;
+    /// BuiltIn `ClipDistance` (`3`).
+    pub const BUILTIN_CLIP_DISTANCE: u32 = 3;
     /// BuiltIn `FragCoord` (`15`).
     pub const BUILTIN_FRAG_COORD: u32 = 15;
     /// BuiltIn `FragDepth` (`22`).
@@ -363,6 +367,11 @@ impl SpvBuilder {
             &[enums::ADDR_LOGICAL, enums::MEM_GLSL450],
         );
         b
+    }
+
+    /// Declares an additional SPIR-V capability (e.g. `CAP_CLIP_DISTANCE`).
+    pub fn capability(&mut self, cap: u32) {
+        push_inst(&mut self.capabilities, op::CAPABILITY, &[cap]);
     }
 
     /// Allocates a fresh SPIR-V SSA ID.

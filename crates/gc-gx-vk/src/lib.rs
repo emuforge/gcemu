@@ -116,6 +116,7 @@ struct XfUniformCache {
     post_mtx_gen: u64,
     lights_gen: u64,
     regs_gen: u64,
+    viewport_gen: u64,
     bp_tc_gen: u64,
 }
 
@@ -155,6 +156,7 @@ impl XfUniformCache {
             && self.post_mtx_gen == xf.post_mtx_gen
             && self.lights_gen == xf.lights_gen
             && self.regs_gen == xf.regs_gen
+            && self.viewport_gen == xf.viewport_gen
             && self.bp_tc_gen == bp.tex_coord_gen
         {
             return self.last_hdr_off;
@@ -169,7 +171,8 @@ impl XfUniformCache {
         let norm_dirty = need_norm && (!self.norm_valid || self.norm_mtx_gen != xf.norm_mtx_gen);
         let post_dirty = need_post && (!self.post_valid || self.post_mtx_gen != xf.post_mtx_gen);
         let lights_dirty = need_lights && (!self.lights_valid || self.lights_gen != xf.lights_gen);
-        let regs_dirty = fresh || self.regs_gen != xf.regs_gen;
+        let regs_dirty =
+            fresh || self.regs_gen != xf.regs_gen || self.viewport_gen != xf.viewport_gen;
         let tc_dirty = fresh || self.bp_tc_gen != bp.tex_coord_gen;
 
         if !(pos_dirty || norm_dirty || post_dirty || lights_dirty || regs_dirty || tc_dirty) {
@@ -238,6 +241,7 @@ impl XfUniformCache {
             }
         }
         self.regs_gen = xf.regs_gen;
+        self.viewport_gen = xf.viewport_gen;
         self.bp_tc_gen = bp.tex_coord_gen;
 
         let hdr_off = (base_len + cursor) as u32;
@@ -264,11 +268,12 @@ impl XfUniformCache {
                 | (u32::from(xf.need_norm0()) << 1)
                 | (u32::from(xf.need_ntb()) << 2)
                 | (u32::from(xf.post_skip_mask()) << 8);
+            let x_flip: f32 = if xf.viewport.wd < 0.0 { -1.0 } else { 1.0 };
             hdr[3] = [
                 (xf.num_chan as usize).min(2) as u32,
                 (xf.num_tex_gen as usize).min(8) as u32,
                 flags,
-                0,
+                x_flip.to_bits(),
             ];
             // 4..5: amb_color[0..2]
             for (i, amb) in xf.amb_color.iter().enumerate() {
@@ -360,6 +365,8 @@ pub struct VulkanGxBackend {
     force_efb_copy_to_ram: bool,
     has_presented_xfb: bool,
     tex_invalidated_this_frame: bool,
+    /// Persistent Z-freeze reference plane `[dz_dx, dz_dy, z_origin]` in normalized `[0, 1]` depth per EFB pixel.
+    zfreeze_ref: [f32; 3],
 }
 
 impl std::fmt::Debug for VulkanGxBackend {
@@ -421,6 +428,7 @@ impl VulkanGxBackend {
             force_efb_copy_to_ram: false,
             has_presented_xfb: false,
             tex_invalidated_this_frame: false,
+            zfreeze_ref: [0.0, 0.0, 1.0],
         })
     }
 
@@ -508,6 +516,7 @@ impl VulkanGxBackend {
             force_efb_copy_to_ram: self.force_efb_copy_to_ram,
             has_presented_xfb: &mut self.has_presented_xfb,
             tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
+            zfreeze_ref: &mut self.zfreeze_ref,
         };
         self.frontend.submit_fifo_to(bytes, mem1, &mut collector);
     }
@@ -537,6 +546,7 @@ impl VulkanGxBackend {
             force_efb_copy_to_ram: self.force_efb_copy_to_ram,
             has_presented_xfb: &mut self.has_presented_xfb,
             tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
+            zfreeze_ref: &mut self.zfreeze_ref,
         };
         self.frontend.process_gp_fifo_to(mem1, &mut collector);
     }
@@ -910,6 +920,7 @@ impl GxBackend for VulkanGxBackend {
         self.efb_gpu_depth_dirty = false;
         self.has_presented_xfb = false;
         self.tex_invalidated_this_frame = false;
+        self.zfreeze_ref = [0.0, 0.0, 1.0];
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
             let _ = rx.recv();
@@ -941,6 +952,7 @@ struct VkBatchCollector<'a> {
     force_efb_copy_to_ram: bool,
     has_presented_xfb: &'a mut bool,
     tex_invalidated_this_frame: &'a mut bool,
+    zfreeze_ref: &'a mut [f32; 3],
 }
 
 impl VkBatchCollector<'_> {
@@ -995,6 +1007,20 @@ impl VkBatchCollector<'_> {
         if index_count == 0 {
             return;
         }
+        if !bp.zfreeze() && index_count >= 3 {
+            let tri_start = (first_index + index_count - 3) as usize;
+            let idxs = self.batch.indices.as_slice();
+            if let (Some(&i0), Some(&i1), Some(&i2)) =
+                (idxs.get(tri_start), idxs.get(tri_start + 1), idxs.get(tri_start + 2))
+            {
+                let verts = self.batch.vertices.as_slice();
+                if let (Some(v0), Some(v1), Some(v2)) =
+                    (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize))
+                {
+                    update_zfreeze_plane(v0, v1, v2, xf, bp, self.zfreeze_ref);
+                }
+            }
+        }
 
         // Fast ~3 ns draw-coalescing path via O(1) generation counters: when BP/viewport/epoch
         // match the immediately preceding draw, extend its index range directly even if XF
@@ -1038,8 +1064,15 @@ impl VkBatchCollector<'_> {
             }
         }
 
-        let key = PipelineKey::from_bp_with_prim(bp, primitive, !self.use_specialized);
-        let uniforms = build_tev_uniforms(xf, bp, &bound_textures, self.render_scale);
+        let flip_cull = (xf.viewport.wd < 0.0) ^ (xf.viewport.ht > 0.0);
+        let key = PipelineKey::from_bp_with_prim_and_flip(
+            bp,
+            primitive,
+            !self.use_specialized,
+            flip_cull,
+        );
+        let uniforms =
+            build_tev_uniforms(xf, bp, &bound_textures, self.render_scale, *self.zfreeze_ref);
 
         let (x_off, y_off) = bp.scissor_offset();
         let vp_w = xf.viewport.wd.abs() * 2.0;
@@ -1492,6 +1525,51 @@ fn raw_vertex_clip_pos(v: &RawGpuVertex, xf: &XfState, bp: &BpState) -> [f32; 4]
     [cx, cy, cz, cw]
 }
 
+/// Computes the Flipper Z-freeze reference depth plane `[dz_dx, dz_dy, z_origin]`
+/// (normalized to `[0.0, 1.0]` per native 1x EFB pixel) from the last non-zfreeze triangle.
+fn update_zfreeze_plane(
+    v0: &GpuVertex,
+    v1: &GpuVertex,
+    v2: &GpuVertex,
+    xf: &XfState,
+    bp: &BpState,
+    out_plane: &mut [f32; 3],
+) {
+    let (x_off, y_off) = bp.scissor_offset();
+    let vp = &xf.viewport;
+    let x_orig = vp.x_orig - x_off as f32;
+    let y_orig = vp.y_orig - y_off as f32;
+    let to_screen = |v: &GpuVertex| -> Option<[f32; 3]> {
+        let c = raw_vertex_clip_pos(v, xf, bp);
+        if c[3].abs() < 1e-12 {
+            return None;
+        }
+        let inv_w = 1.0 / c[3];
+        let sx = x_orig + (c[0] * inv_w) * vp.wd;
+        let sy = y_orig + (c[1] * inv_w) * vp.ht;
+        let sz = (vp.far_z + (c[2] * inv_w) * vp.z_range) / 16_777_215.0;
+        Some([sx, sy, sz])
+    };
+    let (Some(p0), Some(p1), Some(p2)) = (to_screen(v0), to_screen(v1), to_screen(v2)) else {
+        return;
+    };
+    let dx1 = p1[0] - p0[0];
+    let dy1 = p1[1] - p0[1];
+    let dx2 = p2[0] - p0[0];
+    let dy2 = p2[1] - p0[1];
+    let det = dx1 * dy2 - dx2 * dy1;
+    if det.abs() < 1e-6 {
+        return;
+    }
+    let inv_det = 1.0 / det;
+    let dz1 = p1[2] - p0[2];
+    let dz2 = p2[2] - p0[2];
+    let dz_dx = (dz1 * dy2 - dz2 * dy1) * inv_det;
+    let dz_dy = (dx1 * dz2 - dx2 * dz1) * inv_det;
+    let z_orig = p0[2] - dz_dx * p0[0] - dz_dy * p0[1];
+    *out_plane = [dz_dx, dz_dy, z_orig];
+}
+
 /// Updates Flipper `PE_BBOX` `[left, right, top, bottom]` for a draw submitted while
 /// `pe.bbox_active` is enabled (zero cost on draws when `bbox_active == false`).
 #[cold]
@@ -1936,6 +2014,7 @@ fn build_tev_uniforms(
     bp: &BpState,
     bound_textures: &[BoundTexSlot; 8],
     render_scale: u32,
+    zfreeze_ref: [f32; 3],
 ) -> TevUniforms {
     let mut u = TevUniforms::default();
     let num_tev = bp.num_tev_stages().clamp(1, 16);
@@ -2019,6 +2098,9 @@ fn build_tev_uniforms(
                 (0, 0, 0)
             };
             u.ind_stages[s] = [bp.regs[reg::IND_CMD as usize + s], i_map, i_tc, i_sc];
+        } else {
+            let wrap_only = bp.regs[reg::IND_CMD as usize + s] & 0x0017_E000;
+            u.ind_stages[s] = [wrap_only, 0, 0, 0];
         }
     }
     if num_ind > num_tev {
@@ -2091,6 +2173,11 @@ fn build_tev_uniforms(
         (0, 0, 0)
     };
     u.fog_params_b = [b_mag, b_shift, range_word, u32::from(dst_alpha_en)];
+    u.zfreeze_plane = if bp.zfreeze() {
+        [zfreeze_ref[0], zfreeze_ref[1], zfreeze_ref[2], 1.0 / (render_scale.max(1) as f32)]
+    } else {
+        [0.0, 0.0, 1.0, 0.0]
+    };
     u
 }
 
@@ -2119,7 +2206,7 @@ fn build_clear_cmd(req: &EfbCopyRequest, bp: &BpState) -> EfbClearCmd {
             clear_alpha,
         ],
         depth: (clear_z as f32) / 16_777_215.0,
-        clear_color: ((blend >> 3) & 1) != 0 || ((blend >> 4) & 1) != 0,
+        clear_color: ((blend >> 3) & 1) != 0,
         clear_depth: bp.z_update_enable(),
     }
 }
@@ -4180,7 +4267,7 @@ mod tests {
                 0.0f32.to_bits(),
                 1.0f32.to_bits(),
                 0.0f32.to_bits(),
-                (-1.0f32).to_bits(),
+                1.0f32.to_bits(),
                 0.0f32.to_bits(),
                 1,
             ],
@@ -4579,7 +4666,7 @@ mod tests {
         push_bp(&mut fifo, bp::reg::EFB_WH, 319 | (479 << 10));
         push_bp(&mut fifo, bp::reg::EFB_ADDR, 0x0010_0000 >> 5);
         push_bp(&mut fifo, bp::reg::EFB_STRIDE, (160 * 2) >> 5);
-        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (4 << 4) | (1 << 10)); // Rgb565 + half_scale
+        push_bp(&mut fifo, bp::reg::TRIGGER_EFB_COPY, (4 << 4) | (1 << 9)); // Rgb565 + half_scale
         // Bind that half_scale GPU EFB texture on unit 0 and draw it on the right half (x: 0..1).
         push_bp(&mut fifo, bp::reg::SU_SSIZE, 159);
         push_bp(&mut fifo, bp::reg::SU_SSIZE + 1, 239);
