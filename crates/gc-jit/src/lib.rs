@@ -515,11 +515,11 @@ pub struct GekkoJit {
     blocks: HashMap<u64, BlockMeta>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     incoming: HashMap<u64, Vec<IncomingLink>>,
-    /// Non-IBAT (paged virtual memory) block keys bucketed by 6-bit PowerPC TLB set
-    /// `((pc >> 12) & 0x3F)` so `tlbie` evicts only the affected TLB set instead of
-    /// wiping the entire JIT code cache.
+    /// Non-IBAT (paged virtual memory) block entries `(key, page_va, page_phys)` bucketed by
+    /// 6-bit PowerPC TLB set `((pc >> 12) & 0x3F)` so `tlbie` only evicts blocks whose
+    /// virtual-to-physical mapping actually changed instead of flushing unaffected pages.
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
-    paged_blocks_by_tlb_set: Box<[Vec<u64>; 64]>,
+    paged_blocks_by_tlb_set: Box<[Vec<(u64, u32, u32)>; 64]>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     smc: SmcBitmap,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
@@ -1756,6 +1756,34 @@ impl GekkoJit {
         }
     }
 
+    fn evict_stale_paged_tlb_set(&mut self, cpu: &Gekko, mem1: &[u8], set: usize) {
+        if self.paged_blocks_by_tlb_set[set].is_empty() {
+            return;
+        }
+        let mut entries = core::mem::take(&mut self.paged_blocks_by_tlb_set[set]);
+        let mut kept = Vec::with_capacity(entries.len());
+        let mut last_va = u32::MAX;
+        let mut last_phys: Option<u32> = None;
+        for (key, page_va, page_phys) in entries.drain(..) {
+            if !self.blocks.contains_key(&key) {
+                continue;
+            }
+            let cur_phys = if page_va == last_va {
+                last_phys
+            } else {
+                last_va = page_va;
+                last_phys = cpu.peek_exec_page_phys(mem1, page_va);
+                last_phys
+            };
+            if cur_phys == Some(page_phys) {
+                kept.push((key, page_va, page_phys));
+            } else {
+                self.evict_block_key(key, None);
+            }
+        }
+        self.paged_blocks_by_tlb_set[set] = kept;
+    }
+
     #[inline]
     fn apply_cpu_invalidations<B: Bus>(
         &mut self,
@@ -1777,27 +1805,19 @@ impl GekkoJit {
             return;
         }
         if inv.paged_all {
+            let mem1 = bus.mem1();
             for set in 0..64 {
-                let mut keys = core::mem::take(&mut self.paged_blocks_by_tlb_set[set]);
-                for key in keys.drain(..) {
-                    self.evict_block_key(key, None);
-                }
-                self.paged_blocks_by_tlb_set[set] = keys;
+                self.evict_stale_paged_tlb_set(cpu, mem1, set);
             }
             self.clear_dtlb();
         } else if inv.tlb_sets != 0 {
+            let mem1 = bus.mem1();
             let mut mask = inv.tlb_sets;
             while mask != 0 {
                 let set = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 self.invalidate_dtlb_tlb_set(set);
-                if !self.paged_blocks_by_tlb_set[set].is_empty() {
-                    let mut keys = core::mem::take(&mut self.paged_blocks_by_tlb_set[set]);
-                    for key in keys.drain(..) {
-                        self.evict_block_key(key, None);
-                    }
-                    self.paged_blocks_by_tlb_set[set] = keys;
-                }
+                self.evict_stale_paged_tlb_set(cpu, mem1, set);
             }
         }
         if inv.clear_dtlb {
@@ -1927,7 +1947,11 @@ impl GekkoJit {
         }
         if !cpu.is_ibat_mapped(start_pc) {
             let tlb_set = ((start_pc >> 12) & 0x3F) as usize;
-            self.paged_blocks_by_tlb_set[tlb_set].push(key);
+            self.paged_blocks_by_tlb_set[tlb_set].push((
+                key,
+                start_pc & !0xFFF,
+                start_phys & !0xFFF,
+            ));
         }
 
         if self.active_fastmem_base != 0 && compiled.insn_count > 0 {

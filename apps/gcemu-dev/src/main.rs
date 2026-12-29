@@ -735,11 +735,14 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             frame_stats.over_16_67ms,
         );
         println!(
-            "Counters (/frame): wgp_bursts={:.1} gx_drains={:.1} dsp_mmio={:.1} jit(new_blks={}, entries/f={:.1}, smc={}, interp/f={:.1}, wait_skips/f={:.1}) vk_tex_cache={}",
+            "Counters (/frame): wgp_bursts={:.1} gx_drains={:.1} dsp_mmio={:.1} jit(new_blks={}, parts_ev={}, blks_ev={}, range_inv={}, entries/f={:.1}, smc={}, interp/f={:.1}, wait_skips/f={:.1}) vk_tex_cache={}",
             total_profile.wgp_bursts as f64 / nf,
             total_profile.gx_fifo_drains as f64 / nf,
             total_profile.dsp_mmio_ops as f64 / nf,
             d_blocks,
+            j_after.parts_evicted.saturating_sub(jit_before.parts_evicted),
+            j_after.blocks_evicted.saturating_sub(jit_before.blocks_evicted),
+            j_after.range_invalidations.saturating_sub(jit_before.range_invalidations),
             d_entries as f64 / nf,
             d_smc,
             d_interp as f64 / nf,

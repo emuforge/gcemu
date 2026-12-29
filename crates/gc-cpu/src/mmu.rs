@@ -507,6 +507,49 @@ impl Gekko {
         self.exceptions |= exc_bits::ALIGNMENT;
     }
 
+    /// Side-effect-free read-only lookup of the physical 4 KiB page currently mapped
+    /// for instruction fetch at `ea_page` (via `SR` + `SDR1` Hashed Page Table in `mem1`),
+    /// without mutating TLB entries or PTE `R`/`C` bits.
+    #[must_use]
+    pub fn peek_exec_page_phys(&self, mem1: &[u8], ea_page: u32) -> Option<u32> {
+        let user_mode = (self.msr & msr_bits::PR) != 0;
+        let sr = self.sr[(ea_page >> 28) as usize];
+        if (sr >> 31) != 0 || ((sr >> 28) & 1) != 0 {
+            return None;
+        }
+        let vsid = sr & 0x00FF_FFFF;
+        let page_index = (ea_page >> 12) & 0xFFFF;
+        let api = (ea_page >> 22) & 0x3F;
+        let mut hash = vsid ^ page_index;
+        let mut target_pte_lo = (1u32 << 31) | (vsid << 7) | api;
+
+        for pass in 0..2 {
+            if pass == 1 {
+                hash = !hash;
+                target_pte_lo |= 1 << 6;
+            }
+            let mut pteg_addr = ((hash << 6) & self.pagetable_mask) | self.pagetable_base;
+            for _ in 0..8 {
+                let p = pteg_addr as usize;
+                if p + 8 > mem1.len() {
+                    break;
+                }
+                let pte_lo = u32::from_be_bytes([mem1[p], mem1[p + 1], mem1[p + 2], mem1[p + 3]]);
+                if pte_lo == target_pte_lo {
+                    let pte_hi =
+                        u32::from_be_bytes([mem1[p + 4], mem1[p + 5], mem1[p + 6], mem1[p + 7]]);
+                    let pp = pte_hi & 0x3;
+                    if !pte_pp_allows(sr, pp, user_mode, AccessKind::Execute) {
+                        return None;
+                    }
+                    return Some(pte_hi & !HW_PAGE_MASK);
+                }
+                pteg_addr = pteg_addr.wrapping_add(8);
+            }
+        }
+        None
+    }
+
     /// Translates `ea` for data access, raising `DSI` on fault and returning `None`.
     #[inline]
     fn translate_data<B: Bus>(&mut self, bus: &mut B, ea: u32, write: bool) -> Option<(u32, bool)> {
