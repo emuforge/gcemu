@@ -31,14 +31,15 @@ usage:
   gcemu-lab identify GAME|FOLDER...
       identify GameCube discs (.rvz/.wia/.iso/.gcm/.ciso/.gcz) and .dol/.elf binaries
   gcemu-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR]
+      [--cpu auto|jit|interpreter] [--gpu auto|vulkan|software] [--dsp lle|hle]
       run each title in its own subprocess with a wall-clock timeout, writing
-      sweep.json and up to 2 JPEG pictures per release
+      sweep.json and up to 2 JPEG pictures per release (plus last.jpg)
   gcemu-lab summary [--out DIR]
       group sweep outcomes and failure causes by normalized signature
   gcemu-lab pack FOLDER --database DIR [--out DIR]
       validate runs against DIR/titles.json and write a publishable batch JSON
       and pictures tar to new FOLDER (refuses -dirty builds)
-  gcemu-lab serve GAME [--out DIR]
+  gcemu-lab serve GAME [--out DIR] [--cpu auto|jit|interpreter] [--gpu auto|vulkan|software] [--dsp lle|hle]
       open GAME read-only and accept interactive commands on OUT/socket
   gcemu-lab ask SOCKET COMMAND...
       send semicolon-separated forge-lab commands to a running serve socket
@@ -98,6 +99,34 @@ impl ParsedArgs {
             _ => Err("exactly one path is required".into()),
         }
     }
+
+    fn session_config(&self) -> Result<session::SessionConfig, String> {
+        let mut cfg = session::SessionConfig::default();
+        if let Some(raw) = self.options.get("cpu") {
+            cfg.cpu = match raw.to_ascii_lowercase().as_str() {
+                "auto" | "automatic" => gc_types::CpuMode::Automatic,
+                "jit" => gc_types::CpuMode::Jit,
+                "interpreter" | "interp" => gc_types::CpuMode::Interpreter,
+                _ => return Err(format!("--cpu must be auto, jit, or interpreter (got '{raw}')")),
+            };
+        }
+        if let Some(raw) = self.options.get("gpu") {
+            cfg.gpu = match raw.to_ascii_lowercase().as_str() {
+                "auto" | "automatic" => gc_types::GpuMode::Automatic,
+                "vulkan" | "vk" => gc_types::GpuMode::Vulkan,
+                "software" | "sw" => gc_types::GpuMode::Software,
+                _ => return Err(format!("--gpu must be auto, vulkan, or software (got '{raw}')")),
+            };
+        }
+        if let Some(raw) = self.options.get("dsp") {
+            cfg.dsp = match raw.to_ascii_lowercase().as_str() {
+                "lle" => gc_types::DspMode::Lle,
+                "hle" => gc_types::DspMode::Hle,
+                _ => return Err(format!("--dsp must be lle or hle (got '{raw}')")),
+            };
+        }
+        Ok(cfg)
+    }
 }
 
 fn cmd_identify(args: &[String]) -> Result<(), String> {
@@ -127,13 +156,18 @@ fn cmd_identify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_sweep(args: &[String]) -> Result<(), String> {
-    let parsed = ParsedArgs::parse(args, &["jobs", "seconds", "again", "out"], &["run-one"])?;
+    let parsed = ParsedArgs::parse(
+        args,
+        &["jobs", "seconds", "again", "out", "cpu", "gpu", "dsp"],
+        &["run-one"],
+    )?;
     let seconds = parsed.number("seconds", 60, 1, LONGEST_SECONDS)?;
     let out = parsed.out(DEFAULT_OUT);
+    let config = parsed.session_config()?;
 
     if parsed.flags.contains("run-one") {
         let game = parsed.one_path()?;
-        let _ = sweep::run_one_with_commit(game, seconds, &out, sweep::COMMIT)?;
+        let _ = sweep::run_one_with_commit(game, seconds, &out, sweep::COMMIT, config)?;
         return Ok(());
     }
 
@@ -148,7 +182,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
                 .ok_or_else(|| format!("unknown outcome '{name}'"))
         })
         .transpose()?;
-    sweep::sweep(&parsed.plain, jobs, seconds, again, &out)
+    sweep::sweep(&parsed.plain, jobs, seconds, again, &out, config)
 }
 
 fn cmd_summary(args: &[String]) -> Result<(), String> {
@@ -170,10 +204,11 @@ fn cmd_pack(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_serve(args: &[String]) -> Result<(), String> {
-    let parsed = ParsedArgs::parse(args, &["out"], &[])?;
+    let parsed = ParsedArgs::parse(args, &["out", "cpu", "gpu", "dsp"], &[])?;
     let game = parsed.one_path()?;
     let out = parsed.out(DEFAULT_SERVE_OUT);
-    server::serve(game, &out)
+    let config = parsed.session_config()?;
+    server::serve(game, &out, config)
 }
 
 fn cmd_ask(args: &[String]) -> Result<(), String> {

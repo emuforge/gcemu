@@ -279,10 +279,14 @@ mod unix_ipc {
 
     /// Opens `game` read-only and serves interactive commands over a Unix socket
     /// at `out/socket`.
-    pub(crate) fn serve(game: &Path, out: &Path) -> Result<(), String> {
+    pub(crate) fn serve(
+        game: &Path,
+        out: &Path,
+        config: crate::session::SessionConfig,
+    ) -> Result<(), String> {
         let ident = identify::identify_path(game)?;
         check_not_blocked(SYSTEM_ID, &ident.id)?;
-        let session = GcSession::open(game, ident)?;
+        let session = GcSession::open(game, ident, config)?;
         let mut interactive = InteractiveSession::new(session, out.to_path_buf())?;
 
         let socket_path = out.join("socket");
@@ -334,7 +338,11 @@ pub(crate) use unix_ipc::serve_listener;
 pub(crate) use unix_ipc::{ask, serve};
 
 #[cfg(not(unix))]
-pub(crate) fn serve(_game: &std::path::Path, _out: &std::path::Path) -> Result<(), String> {
+pub(crate) fn serve(
+    _game: &std::path::Path,
+    _out: &std::path::Path,
+    _config: crate::session::SessionConfig,
+) -> Result<(), String> {
     Err("serve requires Unix domain sockets (unsupported on this platform)".into())
 }
 

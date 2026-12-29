@@ -12,7 +12,7 @@ use gc_types::{Region, pad_buttons};
 
 use crate::identify::{self, TitleIdentity};
 use crate::server::{DispatchOutcome, InteractiveSession};
-use crate::session::{GcSession, pad_input_for_buttons};
+use crate::session::{GcSession, SessionConfig, pad_input_for_buttons};
 use crate::sweep::{
     EMULATOR_ID, Record, SYSTEM_ID, check_not_blocked, pack_with_commit, reload,
     run_one_with_commit, summarize_records, unattended_buttons,
@@ -174,8 +174,9 @@ fn pad_button_mapping_and_unattended_schedule() {
     assert!(unattended_buttons(0, false).is_empty());
     assert_eq!(unattended_buttons(240, false), vec!["start"]);
     assert_eq!(unattended_buttons(340, false), vec!["a"]);
-    assert_eq!(unattended_buttons(240, true), vec!["right", "a"]);
-    assert_eq!(unattended_buttons(295, true), vec!["right", "b"]);
+    assert_eq!(unattended_buttons(240, true), vec!["start"]);
+    assert_eq!(unattended_buttons(265, true), vec!["stick_right"]);
+    assert_eq!(unattended_buttons(340, true), vec!["a"]);
 }
 
 #[test]
@@ -189,7 +190,14 @@ fn sweep_summary_pack_and_dirty_rejection_end_to_end() {
     let run_folder = out_dir.join(format!("{}-{}", ident.id, ident.release));
 
     let clean_commit = "0123456789ab";
-    let record = run_one_with_commit(&dol_path, 1, &run_folder, clean_commit).expect("run_one");
+    let record = run_one_with_commit(
+        &dol_path,
+        1,
+        &run_folder,
+        clean_commit,
+        SessionConfig::deterministic(),
+    )
+    .expect("run_one");
     assert_eq!(record.outcome, Outcome::Running);
     assert_eq!(record.id, ident.id);
     assert!(record.seconds >= 0.9);

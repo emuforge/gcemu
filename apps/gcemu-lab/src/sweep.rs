@@ -6,7 +6,7 @@ use std::collections::btree_map::Entry;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use forge_lab::batch::{self, Found, tenths};
 use forge_lab::data::{self, Batch, Movie, Run, SHOWN};
@@ -16,12 +16,12 @@ use forge_lab::report::{Outcome, Stage, Who, signature, today};
 use serde::{Deserialize, Serialize};
 
 use crate::identify::{self, TitleIdentity};
-use crate::session::{GcSession, JPEG_QUALITY};
+use crate::session::{GcSession, JPEG_QUALITY, SessionConfig};
 
 /// Emulator id registered in `gcemu-compatibility/emulator.json`.
 pub(crate) const EMULATOR_ID: &str = "gcemu";
 /// Console system id registered in `gcemu-compatibility/emulator.json`.
-pub(crate) const SYSTEM_ID: &str = "gc";
+pub(crate) const SYSTEM_ID: &str = "gamecube";
 /// Compatibility database repository (`owner/name`).
 pub(crate) const COMPAT_REPO: &str = "emuforge/gcemu-compatibility";
 /// Build commit stamped by `build.rs` (12 lowercase hex chars, or `...-dirty`).
@@ -78,6 +78,42 @@ pub(crate) struct Record {
     /// Kept in local sweep records and never published in batches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_peak: Option<u16>,
+    /// Active CPU+GPU backend string (e.g. `jit-vulkan` or `interpreter-software`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    /// Wall-clock seconds taken by the sweep run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_seconds: Option<f64>,
+    /// Average host emulation speed in emulated frames per wall-clock second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_fps: Option<f64>,
+    /// 95th-percentile frame wall-clock duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_frame_ms: Option<f64>,
+    /// Maximum single frame wall-clock duration in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_frame_ms: Option<f64>,
+    /// Total Gekko JIT block entries executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jit_entries: Option<u64>,
+    /// Total Gekko JIT interpreter fallback steps executed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jit_interp_steps: Option<u64>,
+    /// Final Gekko virtual PC at end of run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_pc: Option<String>,
+    /// Emulated seconds of the last non-blank picture seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_picture: Option<f64>,
+    /// True if a non-blank picture was shown earlier but the final frame was blank.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub went_black: bool,
+    /// Trailing emulated seconds during which the framebuffer hash never changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail_static_seconds: Option<f64>,
+    /// Captured Apploader + EXI UART `OSReport` lines (truncated to 32).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub osreport: Vec<String>,
 }
 
 impl Record {
@@ -99,6 +135,18 @@ impl Record {
             vouched: None,
             movie: None,
             audio_peak: None,
+            backend: None,
+            wall_seconds: None,
+            avg_fps: None,
+            p95_frame_ms: None,
+            max_frame_ms: None,
+            jit_entries: None,
+            jit_interp_steps: None,
+            final_pc: None,
+            last_picture: None,
+            went_black: false,
+            tail_static_seconds: None,
+            osreport: Vec::new(),
         }
     }
 
@@ -139,7 +187,7 @@ impl Record {
         Run {
             title: self.id.clone(),
             release: self.release.clone(),
-            backend: "interpreter".into(),
+            backend: self.backend.clone().unwrap_or_else(|| "interpreter".into()),
             method: Who::Unattended,
             stage,
             outcome: self.outcome,
@@ -192,7 +240,9 @@ pub(crate) fn all_records(out: &Path) -> Vec<(PathBuf, Record)> {
     records
 }
 
-/// Unattended GameCube button schedule mirroring `ps2emu-lab` / `forge-sweep`.
+/// Unattended GameCube button schedule using Start and A presses to drive
+/// titles past logos, prompts, and menus into gameplay without pressing B
+/// (which backs out of Nintendo menus).
 pub(crate) fn unattended_buttons(since_first: u32, second_half: bool) -> Vec<String> {
     let Some(time) = since_first.checked_sub(FIRST_PRESS) else {
         return Vec::new();
@@ -200,11 +250,15 @@ pub(crate) fn unattended_buttons(since_first: u32, second_half: bool) -> Vec<Str
     let (turn, at) = (time / 100, time % 100);
     let mut out = Vec::new();
     if second_half {
-        out.push("right".to_owned());
+        if (20..60).contains(&at) {
+            out.push("stick_right".to_owned());
+        }
         if at < 10 {
-            out.push("a".to_owned());
-        } else if (50..60).contains(&at) {
-            out.push("b".to_owned());
+            if turn.is_multiple_of(3) {
+                out.push("start".to_owned());
+            } else {
+                out.push("a".to_owned());
+            }
         }
     } else if at < 10 {
         if turn.is_multiple_of(2) {
@@ -218,12 +272,13 @@ pub(crate) fn unattended_buttons(since_first: u32, second_half: bool) -> Vec<Str
 
 /// Runs a single title inside the current process (`sweep --run-one`), writing
 /// its `sweep.json` record and up to 2 JPEG pictures (`forge_lab::data::chosen`)
-/// into `folder`.
+/// plus `last.jpg` into `folder`.
 pub(crate) fn run_one_with_commit(
     game: &Path,
     seconds: u64,
     folder: &Path,
     commit: &str,
+    config: SessionConfig,
 ) -> Result<Record, String> {
     let ident = identify::identify_path(game)?;
     check_not_blocked(SYSTEM_ID, &ident.id)?;
@@ -231,9 +286,13 @@ pub(crate) fn run_one_with_commit(
     for old in scene_files(folder) {
         std::fs::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
+    let last_jpg_path = folder.join("last.jpg");
+    if last_jpg_path.is_file() {
+        let _ = std::fs::remove_file(&last_jpg_path);
+    }
 
     let mut record = Record::new(commit, &ident);
-    let mut session = match GcSession::open(game, ident) {
+    let mut session = match GcSession::open(game, ident, config) {
         Ok(session) => session,
         Err(why) => {
             record.outcome = Outcome::BootError;
@@ -244,12 +303,18 @@ pub(crate) fn run_one_with_commit(
         }
     };
 
+    record.backend = Some(session.backend_label());
     let rate = session.rate();
     let total_frames = ((seconds as f64) * rate).round().max(1.0) as u32;
     let mut seen: Vec<Print> = Vec::new();
     let mut scene_jpegs: Vec<Vec<u8>> = Vec::new();
     let mut first_frame: Option<u32> = None;
+    let mut last_non_blank_frame: Option<u32> = None;
+    let mut last_hash: Option<u64> = None;
+    let mut static_frames: u32 = 0;
+    let mut frame_ms_list: Vec<f64> = Vec::with_capacity(total_frames as usize);
 
+    let wall_start = Instant::now();
     for frame in 1..=total_frames {
         let since = first_frame.map_or(0, |f| frame.saturating_sub(f));
         let held = unattended_buttons(since, frame > total_frames / 2);
@@ -258,8 +323,18 @@ pub(crate) fn run_one_with_commit(
         } else {
             let _ = session.set_buttons(&held);
         }
+        let f_start = Instant::now();
         session.step_frame();
+        frame_ms_list.push(f_start.elapsed().as_secs_f64() * 1000.0);
         record.seconds = f64::from(frame) / rate;
+
+        let pic_hash = session.picture_hash();
+        if last_hash == Some(pic_hash) {
+            static_frames = static_frames.saturating_add(1);
+        } else {
+            last_hash = Some(pic_hash);
+            static_frames = 0;
+        }
 
         if (frame.is_multiple_of(LOOK_EVERY) || frame == total_frames)
             && let Some(print) = session.print().filter(|p| !p.is_blank())
@@ -268,6 +343,7 @@ pub(crate) fn run_one_with_commit(
                 first_frame = Some(frame);
                 record.first_picture = Some(record.seconds);
             }
+            last_non_blank_frame = Some(frame);
             if seen.iter().all(|other| other.distance(&print) > NEW_SCENE) {
                 if scene_jpegs.len() < SCENES_KEPT
                     && let Ok(jpg) = session.encode_jpeg(JPEG_QUALITY)
@@ -278,18 +354,41 @@ pub(crate) fn run_one_with_commit(
             }
         }
     }
+    let wall_s = wall_start.elapsed().as_secs_f64().max(1e-6);
 
-    // Write up to `SHOWN` (2) JPEG pictures selected from the middle via `forge_lab::data::chosen`.
+    // Write up to `SHOWN` (2) JPEG pictures selected from the middle via `forge_lab::data::chosen`,
+    // plus `last.jpg` for post-sweep visual inspection.
     let chosen_range = data::chosen(scene_jpegs.len());
     for (idx, jpg) in scene_jpegs[chosen_range].iter().enumerate() {
         let path = folder.join(format!("scene{idx:02}.jpg"));
         std::fs::write(&path, jpg).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+    if let Ok(jpg) = session.encode_jpeg(JPEG_QUALITY) {
+        let _ = std::fs::write(&last_jpg_path, jpg);
+    }
+
+    frame_ms_list.sort_by(f64::total_cmp);
+    let p95_idx = ((frame_ms_list.len() * 95) / 100).min(frame_ms_list.len().saturating_sub(1));
+    let p95_ms = frame_ms_list.get(p95_idx).copied().unwrap_or(0.0);
+    let max_ms = frame_ms_list.last().copied().unwrap_or(0.0);
+    let (_, jit_entries, jit_interp_steps) = session.jit_counts();
+    let final_blank = session.print().is_none_or(|p| p.is_blank());
 
     record.outcome = Outcome::Running;
     record.why.clear();
     record.scenes = u32::try_from(seen.len()).unwrap_or(u32::MAX);
     record.audio_peak = Some(session.audio_peak());
+    record.wall_seconds = Some((wall_s * 100.0).round() / 100.0);
+    record.avg_fps = Some(((f64::from(total_frames) / wall_s) * 10.0).round() / 10.0);
+    record.p95_frame_ms = Some((p95_ms * 100.0).round() / 100.0);
+    record.max_frame_ms = Some((max_ms * 100.0).round() / 100.0);
+    record.jit_entries = Some(jit_entries);
+    record.jit_interp_steps = Some(jit_interp_steps);
+    record.final_pc = Some(format!("0x{:08X}", session.pc()));
+    record.last_picture = last_non_blank_frame.map(|f| f64::from(f) / rate);
+    record.went_black = first_frame.is_some() && final_blank;
+    record.tail_static_seconds = Some(((f64::from(static_frames) / rate) * 10.0).round() / 10.0);
+    record.osreport = session.osreport_lines().into_iter().take(32).collect();
     record.write(folder)?;
     Ok(record)
 }
@@ -301,6 +400,7 @@ fn sweep_subprocess(
     record: &Record,
     folder: &Path,
     seconds: u64,
+    config: SessionConfig,
 ) -> Result<Record, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     for old in scene_files(folder) {
@@ -312,7 +412,17 @@ fn sweep_subprocess(
     command
         .args(["sweep", "--run-one"])
         .arg(game)
-        .args(["--seconds", &seconds.to_string(), "--out"])
+        .args([
+            "--seconds",
+            &seconds.to_string(),
+            "--cpu",
+            config.cpu_arg(),
+            "--gpu",
+            config.gpu_arg(),
+            "--dsp",
+            config.dsp_arg(),
+            "--out",
+        ])
         .arg(folder)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -338,6 +448,7 @@ pub(crate) fn sweep(
     seconds: u64,
     again: Option<Outcome>,
     out: &Path,
+    config: SessionConfig,
 ) -> Result<(), String> {
     let files = identify::find_games(paths)?;
     println!("{} files to inspect", files.len());
@@ -387,19 +498,30 @@ pub(crate) fn sweep(
 
     queue::each(work.into_iter().collect(), jobs, |(folder, (path, record))| {
         let idx = done.fetch_add(1, Ordering::Relaxed) + 1;
-        match sweep_subprocess(&program, &path, &record, &folder, seconds) {
+        match sweep_subprocess(&program, &path, &record, &folder, seconds, config) {
             Ok(done_rec) => {
-                let silent =
-                    if done_rec.outcome == Outcome::Running && done_rec.audio_peak == Some(0) {
-                        " [silent audio]"
-                    } else {
-                        ""
-                    };
+                let mut flags = Vec::new();
+                if done_rec.outcome == Outcome::Running && done_rec.audio_peak == Some(0) {
+                    flags.push("silent");
+                }
+                if done_rec.went_black {
+                    flags.push("WENT-BLACK");
+                }
+                if done_rec.tail_static_seconds.is_some_and(|s| s >= 8.0) {
+                    flags.push("STATIC-TAIL");
+                }
+                let fps = done_rec.avg_fps.map_or_else(String::new, |f| format!(" {f:.1}fps"));
+                let tag = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(","))
+                };
                 println!(
-                    "[{idx}/{to_run}] {} ({}): {} {}{silent}",
+                    "[{idx}/{to_run}] {} ({}): {} scenes={}{fps} {}{tag}",
                     done_rec.name,
                     done_rec.release,
                     done_rec.outcome.name(),
+                    done_rec.scenes,
                     done_rec.why
                 );
             }
@@ -591,8 +713,8 @@ pub(crate) fn reload(
 ) -> Result<u32, String> {
     let ident = identify::identify_path(game)?;
     check_not_blocked(SYSTEM_ID, &ident.id)?;
-    let mut first = GcSession::open(game, ident.clone())?;
-    let mut second = GcSession::open(game, ident)?;
+    let mut first = GcSession::open(game, ident.clone(), SessionConfig::deterministic())?;
+    let mut second = GcSession::open(game, ident, SessionConfig::deterministic())?;
 
     let rate = first.rate();
     let total_frames =

@@ -139,6 +139,57 @@ pub(crate) fn encode_jpeg_rgba(
     Ok(data)
 }
 
+/// Backend configuration for a [`GcSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SessionConfig {
+    /// CPU execution engine (`Automatic`, `Jit`, or `Interpreter`).
+    pub cpu: CpuMode,
+    /// GX rendering backend (`Automatic`, `Vulkan`, or `Software`).
+    pub gpu: GpuMode,
+    /// DSP execution mode (`Lle` default or `Hle`).
+    pub dsp: DspMode,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self { cpu: CpuMode::Automatic, gpu: GpuMode::Automatic, dsp: DspMode::Lle }
+    }
+}
+
+impl SessionConfig {
+    /// Deterministic reference configuration (`Interpreter` + `Software` + `Lle`)
+    /// used for savestate reload verification.
+    pub(crate) const fn deterministic() -> Self {
+        Self { cpu: CpuMode::Interpreter, gpu: GpuMode::Software, dsp: DspMode::Lle }
+    }
+
+    /// CLI token for `--cpu`.
+    pub(crate) const fn cpu_arg(self) -> &'static str {
+        match self.cpu {
+            CpuMode::Automatic => "auto",
+            CpuMode::Jit => "jit",
+            CpuMode::Interpreter => "interpreter",
+        }
+    }
+
+    /// CLI token for `--gpu`.
+    pub(crate) const fn gpu_arg(self) -> &'static str {
+        match self.gpu {
+            GpuMode::Automatic => "auto",
+            GpuMode::Vulkan => "vulkan",
+            GpuMode::Software => "software",
+        }
+    }
+
+    /// CLI token for `--dsp`.
+    pub(crate) const fn dsp_arg(self) -> &'static str {
+        match self.dsp {
+            DspMode::Lle => "lle",
+            DspMode::Hle => "hle",
+        }
+    }
+}
+
 /// A live headless GameCube console running one title with zero extras enabled.
 pub(crate) struct GcSession {
     machine: Machine,
@@ -155,8 +206,12 @@ pub(crate) struct GcSession {
 impl GcSession {
     /// Opens a GameCube disc image or executable strictly read-only and boots
     /// it in a headless [`Machine`] with base hardware settings (no extras).
-    pub(crate) fn open(path: &Path, identity: TitleIdentity) -> Result<Self, String> {
-        let mut machine = Self::new_base_machine(&identity);
+    pub(crate) fn open(
+        path: &Path,
+        identity: TitleIdentity,
+        config: SessionConfig,
+    ) -> Result<Self, String> {
+        let mut machine = Self::new_base_machine(&identity, config)?;
         machine.load_path(path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(Self::finish(machine, identity))
     }
@@ -164,25 +219,27 @@ impl GcSession {
     /// Creates a headless session directly from an in-memory disc/DOL/ELF image.
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: Vec<u8>, identity: TitleIdentity) -> Result<Self, String> {
-        let mut machine = Self::new_base_machine(&identity);
+        let mut machine = Self::new_base_machine(&identity, SessionConfig::deterministic())?;
         machine.load_bytes(bytes).map_err(|e| e.to_string())?;
         Ok(Self::finish(machine, identity))
     }
 
-    fn new_base_machine(identity: &TitleIdentity) -> Machine {
+    fn new_base_machine(
+        identity: &TitleIdentity,
+        config: SessionConfig,
+    ) -> Result<Machine, String> {
         let power_on = PowerOn { region: identity.gc_region, ..PowerOn::default() };
         let video = if identity.gc_region == gc_types::Region::Pal && !power_on.pal60 {
             VideoStandard::Pal
         } else {
             VideoStandard::Ntsc
         };
-        let mut machine = Machine::new(power_on, video, DspMode::default());
-        machine.set_cpu_mode(CpuMode::Interpreter);
-        machine.set_gpu_mode(GpuMode::Software);
+        let mut machine = Machine::new(power_on, video, config.dsp);
+        machine.set_cpu_mode(config.cpu);
+        machine.init_gpu(config.gpu, GxRenderConfig::default(), None)?;
         machine.set_disc_speed(DiscSpeed::Console);
-        machine.set_gx_config(GxRenderConfig::default());
         machine.insert_formatted_memcard(0);
-        machine
+        Ok(machine)
     }
 
     fn finish(
@@ -235,6 +292,40 @@ impl GcSession {
     #[must_use]
     pub(crate) const fn audio_peak(&self) -> u16 {
         self.audio_peak
+    }
+
+    /// Short backend descriptor string for `sweep.json` and `forge-lab` runs.
+    #[must_use]
+    pub(crate) fn backend_label(&self) -> String {
+        let cpu = if self.machine.using_jit() { "jit" } else { "interpreter" };
+        let gpu = if self.machine.using_vulkan() { "vulkan" } else { "software" };
+        format!("{cpu}-{gpu}")
+    }
+
+    /// Current Gekko virtual PC (`0x8000_0000+`).
+    #[must_use]
+    pub(crate) const fn pc(&self) -> u32 {
+        self.machine.cpu.pc
+    }
+
+    /// Gekko JIT execution telemetry (`blocks`, `entries`, `interp_steps`).
+    #[must_use]
+    pub(crate) const fn jit_counts(&self) -> (u64, u64, u64) {
+        let s = self.machine.jit_stats();
+        (s.blocks_compiled, s.entries, s.interp_steps)
+    }
+
+    /// Captured Apploader + EXI UART `OSReport` lines.
+    #[must_use]
+    pub(crate) fn osreport_lines(&self) -> Vec<String> {
+        self.machine.osreport_lines()
+    }
+
+    /// Fast 64-bit hash of the current RGBA framebuffer bytes.
+    #[must_use]
+    pub(crate) fn picture_hash(&self) -> u64 {
+        let (_, _, rgba) = self.readout();
+        hash_bytes(1, rgba)
     }
 
     /// Applies GameCube controller button state on port 0.
