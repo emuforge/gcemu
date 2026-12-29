@@ -756,6 +756,8 @@ pub struct CompileConfig {
     pub has_fma: bool,
     /// `true` when the host `x86_64` CPU supports `MOVBE` big-endian load/store instructions.
     pub has_movbe: bool,
+    /// `true` when the host `x86_64` CPU supports SSE4.1 (`roundsd`) instructions.
+    pub has_sse41: bool,
 }
 
 /// Deferred out-of-line slow exit site (`EXIT_INTERP_STEP` or `EXIT_SMC`).
@@ -1079,6 +1081,7 @@ pub fn compile_block_x64(
         fpr: FprCache::new(),
         cur_idx: 0,
         deferred_fprf: None,
+        rn_mode_dirty: false,
         entry_label,
         slow_exits: Vec::new(),
         smc_l2_checks: Vec::new(),
@@ -1245,6 +1248,10 @@ pub(crate) struct BlockCompiler {
     pub(crate) fpr: FprCache,
     pub(crate) cur_idx: usize,
     pub(crate) deferred_fprf: Option<(u8, bool)>,
+    /// `true` when an earlier inline `mtfsfi`/`mtfsf` in this block changed `FPSCR.RN`
+    /// across the `fp_arith_fast` boundary (`RN == 0` vs `RN != 0`), disabling fast-RN0
+    /// FP arithmetic lowering and direct block chaining until restored.
+    pub(crate) rn_mode_dirty: bool,
     pub(crate) entry_label: Label,
     pub(crate) slow_exits: Vec<SlowExit>,
     pub(crate) smc_l2_checks: Vec<SmcL2Check>,
@@ -1267,6 +1274,11 @@ pub(crate) struct BlockCompiler {
 }
 
 impl BlockCompiler {
+    #[inline]
+    pub(crate) const fn fp_arith_fast_now(&self) -> bool {
+        self.cfg.fp_arith_fast && !self.rn_mode_dirty
+    }
+
     #[inline]
     pub(crate) fn gpr_next_use(&self) -> &[u8; 32] {
         &self.analysis.gpr_next_use[self.cur_idx]
@@ -1454,6 +1466,11 @@ impl BlockCompiler {
         self.a.sub64_ri(Reg::R14, block_cycles as i32);
         self.a.jcc(Cc::Le, limit_lbl);
 
+        if self.rn_mode_dirty {
+            self.a.jmp(uncomp_lbl);
+            return;
+        }
+
         // Pack 64-bit `(mode << 32) | pc` tag once into `rcx`.
         self.a.mov64_ri(Reg::Rcx, u64::from(self.cfg.mode) << 32);
         self.a.or64_rr(Reg::Rcx, Reg::Rax);
@@ -1488,6 +1505,13 @@ impl BlockCompiler {
         self.limit_exits.push((limit_lbl, target_pc));
         self.a.jcc(Cc::Le, limit_lbl);
 
+        if self.rn_mode_dirty {
+            let uncomp_target = self.a.label();
+            self.uncompiled_exits.push(UncompiledExit { label: uncomp_target, target_pc });
+            self.a.jmp(uncomp_target);
+            return;
+        }
+
         let plain_jmp_lbl = self.a.label();
         self.a.cmp64_rm(Reg::Rsp, Reg::Rbp, offset_of!(JitContext, min_rsp) as i32);
         self.a.jcc(Cc::Be, plain_jmp_lbl);
@@ -1521,6 +1545,13 @@ impl BlockCompiler {
         let limit_lbl = self.a.label();
         self.limit_exits.push((limit_lbl, target_pc));
         self.a.jcc(Cc::Le, limit_lbl);
+
+        if self.rn_mode_dirty {
+            let uncomp_lbl = self.a.label();
+            self.uncompiled_exits.push(UncompiledExit { label: uncomp_lbl, target_pc });
+            self.a.jmp(uncomp_lbl);
+            return;
+        }
 
         if target_pc == self.start_pc {
             self.a.jmp(self.entry_label);

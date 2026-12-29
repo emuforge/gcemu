@@ -540,6 +540,8 @@ pub struct GekkoJit {
     has_fma: bool,
     #[cfg(target_arch = "x86_64")]
     has_movbe: bool,
+    #[cfg(target_arch = "x86_64")]
+    has_sse41: bool,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     fastmem_faults: Vec<Vec<FastmemFaultEntry>>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
@@ -628,6 +630,8 @@ impl GekkoJit {
                 has_fma: std::is_x86_feature_detected!("fma"),
                 #[cfg(target_arch = "x86_64")]
                 has_movbe: std::is_x86_feature_detected!("movbe"),
+                #[cfg(target_arch = "x86_64")]
+                has_sse41: std::is_x86_feature_detected!("sse4.1"),
                 fastmem_faults: (0..part_count.min(MAX_FASTMEM_PARTS))
                     .map(|_| Vec::new())
                     .collect(),
@@ -1164,6 +1168,7 @@ impl GekkoJit {
                 xer_so_zero: flags.xer_so_zero,
                 has_fma: self.has_fma,
                 has_movbe: self.has_movbe,
+                has_sse41: self.has_sse41,
             };
             let c = compile_block_x64(start_pc, insts, cfg)?;
             let mut patches = Vec::with_capacity(c.branch_patches.len());

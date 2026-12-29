@@ -1090,7 +1090,7 @@ impl BlockCompiler {
         let fpr_nu = *self.fpr_next_use();
 
         match decode::subop5(inst) {
-            10 | 11 if self.cfg.fp_arith_fast => {
+            10 | 11 if self.fp_arith_fast_now() => {
                 // ps_sum0 (10): [a.ps0 + b.ps1, c.ps1], FPRF from ps0
                 // ps_sum1 (11): [c.ps0, a.ps0 + b.ps1], FPRF from ps1
                 let is_sum1 = decode::subop5(inst) == 11;
@@ -1139,7 +1139,7 @@ impl BlockCompiler {
                 self.finish_fprf(fd, is_sum1);
                 return LowerOutcome::Continue;
             }
-            18 if self.cfg.fp_arith_fast => {
+            18 if self.fp_arith_fast_now() => {
                 // ps_div
                 let xa = self.fpr.lock_read(&mut self.a, fa, &fpr_nu, Reg::Rdx);
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
@@ -1176,7 +1176,7 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 return LowerOutcome::Continue;
             }
-            24 | 26 if self.cfg.fp_arith_fast => {
+            24 | 26 if self.fp_arith_fast_now() => {
                 // ps_res (24) / ps_rsqrte (26)
                 let is_rsqrte = decode::subop5(inst) == 26;
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
@@ -1226,7 +1226,7 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 return LowerOutcome::Continue;
             }
-            20 | 21 | 25 | 12 | 13 if self.cfg.fp_arith_fast => {
+            20 | 21 | 25 | 12 | 13 if self.fp_arith_fast_now() => {
                 let op5 = decode::subop5(inst);
                 let xa = self.fpr.lock_read(&mut self.a, fa, &fpr_nu, Reg::Rdx);
                 let x_rhs = if matches!(op5, 20 | 21) {
@@ -1304,7 +1304,7 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 return LowerOutcome::Continue;
             }
-            14 | 15 | 28..=31 if self.cfg.fp_arith_fast && self.cfg.has_fma => {
+            14 | 15 | 28..=31 if self.fp_arith_fast_now() && self.cfg.has_fma => {
                 let op5 = decode::subop5(inst);
                 let xa = self.fpr.lock_read(&mut self.a, fa, &fpr_nu, Reg::Rdx);
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
@@ -1670,7 +1670,7 @@ impl BlockCompiler {
     }
 
     pub(crate) fn lower_table59(&mut self, pc: u32, inst: u32, prior_cycles: u32) -> LowerOutcome {
-        if !self.cfg.fp_arith_fast || decode::rc(inst) {
+        if !self.fp_arith_fast_now() || decode::rc(inst) {
             return LowerOutcome::Fallback;
         }
         let op5 = decode::subop5(inst);
@@ -1918,7 +1918,7 @@ impl BlockCompiler {
         let fpr_nu = *self.fpr_next_use();
 
         match decode::subop5(inst) {
-            18 | 20 | 21 | 25 if self.cfg.fp_arith_fast => {
+            18 | 20 | 21 | 25 if self.fp_arith_fast_now() => {
                 let op5 = decode::subop5(inst);
                 let xa = self.fpr.lock_read(&mut self.a, fa, &fpr_nu, Reg::Rdx);
                 let x_rhs = if op5 == 25 {
@@ -1967,7 +1967,7 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 return LowerOutcome::Continue;
             }
-            28..=31 if self.cfg.fp_arith_fast && self.cfg.has_fma => {
+            28..=31 if self.fp_arith_fast_now() && self.cfg.has_fma => {
                 let op5 = decode::subop5(inst);
                 let xa = self.fpr.lock_read(&mut self.a, fa, &fpr_nu, Reg::Rdx);
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
@@ -2005,7 +2005,7 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 return LowerOutcome::Continue;
             }
-            26 if self.cfg.fp_arith_fast => {
+            26 if self.fp_arith_fast_now() => {
                 // frsqrte
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
@@ -2039,7 +2039,7 @@ impl BlockCompiler {
         }
 
         match decode::subop10(inst) {
-            12 if self.cfg.fp_arith_fast => {
+            12 if self.fp_arith_fast_now() => {
                 // frsp (duplicates rounded result into both ps0 & ps1!)
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
@@ -2094,8 +2094,13 @@ impl BlockCompiler {
                 self.finish_fprf(fd, false);
                 LowerOutcome::Continue
             }
-            14 | 15 if self.cfg.fp_arith_fast => {
-                // fctiw (RN == 0 round-ties-even) / fctiwz (truncate toward zero), preserves fd.ps1!
+            14 | 15
+                if self.fp_arith_fast_now()
+                    || (self.cfg.fp_enabled
+                        && (decode::subop10(inst) == 15 || self.cfg.has_sse41)) =>
+            {
+                // fctiw (all 4 FPSCR.RN modes via SSE4.1 `roundsd` when needed) / fctiwz (trunc),
+                // preserving fd.ps1!
                 let is_trunc = decode::subop10(inst) == 15;
                 self.before_non_fprf_write(fd);
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
@@ -2103,8 +2108,34 @@ impl BlockCompiler {
                 self.a.movsd_rr(Xmm::Xmm0, xb);
                 if is_trunc {
                     self.a.cvttsd2si32(Reg::Rax, Xmm::Xmm0);
-                } else {
+                } else if self.fp_arith_fast_now() {
                     self.a.cvtsd2si32(Reg::Rax, Xmm::Xmm0);
+                } else {
+                    // Dynamic `FPSCR.RN` (`0`=nearest, `1`=trunc, `2`=ceil/+Inf, `3`=floor/-Inf).
+                    self.a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                    self.a.and32_ri(Reg::Rcx, fpscr_bits::RN_MASK);
+                    let floor_lbl = self.a.label();
+                    let ceil_lbl = self.a.label();
+                    let trunc_lbl = self.a.label();
+                    let rounded_lbl = self.a.label();
+                    self.a.cmp32_ri(Reg::Rcx, 3);
+                    self.a.jcc(Cc::E, floor_lbl);
+                    self.a.cmp32_ri(Reg::Rcx, 2);
+                    self.a.jcc(Cc::E, ceil_lbl);
+                    self.a.cmp32_ri(Reg::Rcx, 1);
+                    self.a.jcc(Cc::E, trunc_lbl);
+                    self.a.roundsd(Xmm::Xmm1, Xmm::Xmm0, 0x08);
+                    self.a.jmp(rounded_lbl);
+                    self.a.bind(floor_lbl);
+                    self.a.roundsd(Xmm::Xmm1, Xmm::Xmm0, 0x09);
+                    self.a.jmp(rounded_lbl);
+                    self.a.bind(ceil_lbl);
+                    self.a.roundsd(Xmm::Xmm1, Xmm::Xmm0, 0x0A);
+                    self.a.jmp(rounded_lbl);
+                    self.a.bind(trunc_lbl);
+                    self.a.roundsd(Xmm::Xmm1, Xmm::Xmm0, 0x0B);
+                    self.a.bind(rounded_lbl);
+                    self.a.cvttsd2si32(Reg::Rax, Xmm::Xmm1);
                 }
                 self.a.cmp32_ri(Reg::Rax, i32::MIN);
                 self.a.jcc(Cc::E, slow_lbl);
@@ -2170,15 +2201,27 @@ impl BlockCompiler {
                 LowerOutcome::Continue
             }
             134 => {
-                // mtfsfi: inline fast paths for field 7 (no-op when nibble unchanged) and field 4 (FPRF).
+                // mtfsfi: inline fast paths for field 7 (RN updates when NI/XE unchanged) and field 4 (FPRF).
                 let field = decode::crfd(inst);
                 let imm = decode::mtfsfi_imm(inst);
                 if field == 7 {
                     let slow_lbl = self.make_slow_exit(pc, prior_cycles);
                     self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
-                    self.a.and32_ri(Reg::Rax, 0xF);
-                    self.a.cmp32_ri(Reg::Rax, imm as i32);
+                    self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+                    self.a.xor32_ri(Reg::Rdx, imm);
+                    // Fall back if `XE` (bit 3) or `NI` (bit 2) changed.
+                    self.a.test32_ri(Reg::Rdx, fpscr_bits::XE | fpscr_bits::NI);
                     self.a.jcc(Cc::Ne, slow_lbl);
+                    self.a.and32_ri(Reg::Rax, !0xF);
+                    if imm != 0 {
+                        self.a.or32_ri(Reg::Rax, imm);
+                    }
+                    self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rax);
+                    self.rn_mode_dirty = if (imm & fpscr_bits::RN_MASK) == 0 {
+                        !self.cfg.fp_arith_fast
+                    } else {
+                        self.cfg.fp_arith_fast
+                    };
                     LowerOutcome::Continue
                 } else if field == 4 {
                     self.flush_deferred_fprf();
@@ -2192,6 +2235,58 @@ impl BlockCompiler {
                 } else {
                     LowerOutcome::Fallback
                 }
+            }
+            711 => {
+                // mtfsf FM, fB: inline FPSCR restore when exception enables and NI stay unchanged.
+                let fm = decode::fm(inst);
+                let mut mask = 0u32;
+                for i in 0..8 {
+                    if (fm & (1 << i)) != 0 {
+                        mask |= 0xFu32 << (i * 4);
+                    }
+                }
+                self.flush_deferred_fprf();
+                let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
+                let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                self.a.movd_rx(Reg::Rax, xb);
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                // `ecx = ((edx & !mask) | (eax & mask)) & WRITE_MASK`
+                self.a.mov32_rr(Reg::Rcx, Reg::Rdx);
+                if mask != 0xFFFF_FFFF {
+                    self.a.and32_ri(Reg::Rcx, !mask);
+                    self.a.and32_ri(Reg::Rax, mask);
+                    self.a.or32_rr(Reg::Rcx, Reg::Rax);
+                } else {
+                    self.a.mov32_rr(Reg::Rcx, Reg::Rax);
+                }
+                self.a.and32_ri(Reg::Rcx, fpscr_bits::WRITE_MASK);
+                // Fall back if `NI` or any exception enable (`ANY_E`) changed or is enabled.
+                self.a.mov32_rr(Reg::Rax, Reg::Rdx);
+                self.a.xor32_rr(Reg::Rax, Reg::Rcx);
+                self.a.test32_ri(Reg::Rax, fpscr_bits::ANY_E | fpscr_bits::NI);
+                self.a.jcc(Cc::Ne, slow_lbl);
+                self.a.test32_ri(Reg::Rcx, fpscr_bits::ANY_E);
+                self.a.jcc(Cc::Ne, slow_lbl);
+                if (fm & 1) != 0 {
+                    if self.cfg.fp_arith_fast {
+                        // Restore `rn_mode_dirty = false` once we confirm `RN == 0`, allowing
+                        // `blr` at the end of `floor()`/`ceil()` to chain via hardware RSB!
+                        self.a.test32_ri(Reg::Rcx, fpscr_bits::RN_MASK);
+                        self.a.jcc(Cc::Ne, slow_lbl);
+                        self.rn_mode_dirty = false;
+                    } else {
+                        self.rn_mode_dirty = true;
+                    }
+                }
+                // Recompute `VX` summary bit (`FEX` is guaranteed `0` because `ANY_E == 0`).
+                self.a.and32_ri(Reg::Rcx, !(fpscr_bits::FEX | fpscr_bits::VX));
+                self.a.test32_ri(Reg::Rcx, fpscr_bits::VX_ANY);
+                let no_vx = self.a.label();
+                self.a.jcc(Cc::E, no_vx);
+                self.a.or32_ri(Reg::Rcx, fpscr_bits::VX);
+                self.a.bind(no_vx);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rcx);
+                LowerOutcome::Continue
             }
             0 | 32 => {
                 // fcmpu / fcmpo

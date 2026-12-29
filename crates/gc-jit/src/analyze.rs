@@ -694,8 +694,8 @@ fn classify_table63(inst: u32, m: &mut InsnInfo) {
             m.writes_fprf = true;
             m.can_slow_exit = true;
         }
-        15 => {
-            // fctiwz writes ps0 only, preserves ps1
+        14 | 15 => {
+            // fctiw / fctiwz write ps0 only, preserve ps1
             m.fpr_read = fb | fd;
             m.fpr_write = fd;
             m.can_slow_exit = true;
@@ -703,6 +703,23 @@ fn classify_table63(inst: u32, m: &mut InsnInfo) {
         40 | 72 | 136 | 264 => {
             m.fpr_read = fb | fd;
             m.fpr_write = fd;
+        }
+        134 => {
+            // mtfsfi
+            m.reads_fprf = true;
+            m.can_slow_exit = true;
+        }
+        583 => {
+            // mffs writes ps0 only, preserves ps1, reads FPSCR including FPRF
+            m.fpr_read = fd;
+            m.fpr_write = fd;
+            m.reads_fprf = true;
+        }
+        711 => {
+            // mtfsf
+            m.fpr_read = fb;
+            m.reads_fprf = true;
+            m.can_slow_exit = true;
         }
         _ => {
             m.cr_read = 0xFF;

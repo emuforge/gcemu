@@ -1348,6 +1348,18 @@ impl Asm {
         self.modrm_rr(dst.lo(), src.lo());
     }
 
+    /// `roundsd xmm, xmm, imm8` (SSE4.1 scalar f64 round with explicit mode:
+    /// `0x08` nearest-even, `0x09` floor, `0x0A` ceil, `0x0B` trunc; suppresses MXCSR PE).
+    pub fn roundsd(&mut self, dst: Xmm, src: Xmm, imm: u8) {
+        self.push(0x66);
+        self.rex(0, dst.hi(), 0, src.hi());
+        self.push(0x0F);
+        self.push(0x3A);
+        self.push(0x0B);
+        self.modrm_rr(dst.lo(), src.lo());
+        self.push(imm);
+    }
+
     /// Helper: emits 3-byte VEX-128 (`0F`, `L=0, W=0`) reg-reg instruction.
     fn vex128_rr(&mut self, pp: u8, op: u8, dst: Xmm, src1: Option<Xmm>, src2: Xmm) {
         let vvvv = src1.map_or(0xF, |s| (!(s as u8)) & 0xF);

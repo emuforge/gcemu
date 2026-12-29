@@ -2699,3 +2699,70 @@ fn fctiw_mffs_mtfsfi_and_paged_psq_match_interpreter() {
     assert_eq!(cpu.fpr[18].ps0_f64(), 42.0);
     assert_eq!(cpu.fpr[18].ps1_f64(), 9.0);
 }
+
+#[test]
+fn differential_mtfsfi_fctiw_all_rn_and_mtfsf_match_interpreter() {
+    let mut cpu = Gekko::new();
+    let mut bus = JitTestBus::new(0x0040_0000);
+    cpu.msr = msr_bits::FP | msr_bits::IR | msr_bits::DR;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.rebuild_bats();
+
+    cpu.fpr[1].ps0 = 3.25_f64.to_bits();
+    cpu.fpr[2].ps0 = (-3.25_f64).to_bits();
+    cpu.fpr[3].ps0 = (-0.25_f64).to_bits();
+    cpu.fpr[4].ps0 = (-0.0_f64).to_bits();
+    cpu.fpr[5].ps0 = 7.0_f64.to_bits();
+
+    let mtfsfi =
+        |crfd: u32, imm: u32| -> u32 { (63 << 26) | (crfd << 23) | (imm << 12) | (134 << 1) };
+    let mtfsf = |fm: u32, fb: u32| -> u32 { (63 << 26) | (fm << 17) | (fb << 11) | (711 << 1) };
+
+    let prog = [
+        // Save FPSCR in f20, switch to floor (RN=3), test positive/negative/exact/-0.0
+        x_form(63, 20, 0, 0, 583, false), // mffs f20
+        mtfsfi(7, 3),                     // mtfsfi 7, 3 (floor / -Inf)
+        x_form(63, 10, 0, 1, 14, false),  // fctiw f10, f1 (floor(3.25) = 3)
+        x_form(63, 11, 0, 2, 14, false),  // fctiw f11, f2 (floor(-3.25) = -4, FR=1)
+        x_form(63, 12, 0, 4, 14, false),  // fctiw f12, f4 (floor(-0.0) = -0, exact)
+        x_form(63, 13, 0, 5, 14, false),  // fctiw f13, f5 (floor(7.0) = 7, exact)
+        // Switch to ceil (RN=2)
+        mtfsfi(7, 2),                    // mtfsfi 7, 2 (ceil / +Inf)
+        x_form(63, 14, 0, 1, 14, false), // fctiw f14, f1 (ceil(3.25) = 4, FR=1)
+        x_form(63, 15, 0, 3, 14, false), // fctiw f15, f3 (ceil(-0.25) = -0, FR=0)
+        // Switch to trunc (RN=1)
+        mtfsfi(7, 1),                    // mtfsfi 7, 1 (trunc)
+        x_form(63, 16, 0, 2, 14, false), // fctiw f16, f2 (trunc(-3.25) = -3, FR=0)
+        // Restore FPSCR via mtfsf 0xFF, f20 -> back to RN=0!
+        mtfsf(0xFF, 20),
+        // Subsequent fadd should run in fast RN=0 mode seamlessly
+        (63 << 26) | (17 << 21) | (1 << 16) | (5 << 11) | (21 << 1), // fadd f17, f1, f5
+        i_form(0, false, false),
+    ];
+    bus.write_code(0x1000, &prog);
+    cpu.pc = 0x8000_1000;
+
+    let mut jit = GekkoJit::new();
+    jit.run_checked(&mut cpu, &mut bus, 120)
+        .expect("mtfsfi, all-RN fctiw, and mtfsf must match interpreter bit-for-bit");
+    assert_eq!(cpu.fpr[10].ps0, 0xFFF8_0000_0000_0003);
+    assert_eq!(cpu.fpr[11].ps0, 0xFFF8_0000_FFFF_FFFC);
+    assert_eq!(cpu.fpr[12].ps0, 0xFFF8_0001_0000_0000);
+    assert_eq!(cpu.fpr[13].ps0, 0xFFF8_0000_0000_0007);
+    assert_eq!(cpu.fpr[14].ps0, 0xFFF8_0000_0000_0004);
+    assert_eq!(cpu.fpr[15].ps0, 0xFFF8_0001_0000_0000);
+    assert_eq!(cpu.fpr[16].ps0, 0xFFF8_0000_FFFF_FFFD);
+    assert_eq!(cpu.fpr[17].ps0_f64(), 10.25);
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.1") {
+        assert_eq!(
+            jit.stats().interp_steps,
+            0,
+            "mffs/mtfsfi/fctiw/mtfsf sequence must execute with zero interpreter fallbacks"
+        );
+    }
+}
