@@ -117,6 +117,13 @@ pub trait DmaMemory {
     fn read_aram(&self, addr: u32, dst: &mut [u8]);
     /// Writes bytes from `src` to ARAM offset `addr`.
     fn write_aram(&mut self, addr: u32, src: &[u8]);
+
+    /// Optional direct read-only slice of 16 MiB ARAM for zero-vtable DSP
+    /// accelerator sample fetches (`None` falls back to [`Self::read_aram`]).
+    #[inline]
+    fn aram_slice(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Stereo PCM audio sample sink (interleaved signed 16-bit left/right frames).

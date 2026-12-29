@@ -208,65 +208,36 @@ impl DspLle {
     /// dispatch overhead and avoids copying all 16 predictor coefficients per sample.
     #[inline]
     pub fn read_ifx_hot(&mut self, addr: u16, dma: &dyn DmaMemory) -> u16 {
+        self.read_ifx_hot_aram(addr, dma.aram_slice(), dma)
+    }
+
+    /// Hot-path IFX read with a pre-fetched ARAM slice (`Some(&[u8; 16 MiB])`) cached across
+    /// an entire DSP JIT slice so ADPCM/raw accelerator reads incur zero virtual dispatch.
+    #[inline]
+    pub fn read_ifx_hot_aram(
+        &mut self,
+        addr: u16,
+        aram: Option<&[u8]>,
+        dma: &dyn DmaMemory,
+    ) -> u16 {
         let reg = usize::from(addr & 0xff);
-        if reg == IFX_ACDRAW {
-            let acc = &mut self.accelerator;
-            let fmt = acc.sample_format & 0x3;
-            let val = match fmt {
-                0 => {
-                    let mut b = [0u8; 1];
-                    dma.read_aram((acc.current_address >> 1) & 0x00ff_ffff, &mut b);
-                    if (acc.current_address & 1) != 0 {
-                        u16::from(b[0] & 0x0f)
-                    } else {
-                        u16::from(b[0] >> 4)
-                    }
-                }
-                1 => {
-                    let mut b = [0u8; 1];
-                    dma.read_aram(acc.current_address & 0x00ff_ffff, &mut b);
-                    u16::from(b[0])
-                }
-                2 => {
-                    let base = acc.current_address.wrapping_mul(2) & 0x00ff_ffff;
-                    if base < 0x00ff_ffff {
-                        let mut b = [0u8; 2];
-                        dma.read_aram(base, &mut b);
-                        u16::from_be_bytes(b)
-                    } else {
-                        let mut hi = [0u8; 1];
-                        let mut lo = [0u8; 1];
-                        dma.read_aram(base, &mut hi);
-                        dma.read_aram(0, &mut lo);
-                        u16::from_be_bytes([hi[0], lo[0]])
-                    }
-                }
-                _ => 0,
-            };
-            if fmt != 3 {
-                acc.current_address = acc.current_address.wrapping_add(1);
-            } else {
-                acc.current_address =
-                    (acc.current_address & !3) | (acc.current_address.wrapping_add(1) & 3);
-            }
-            let wrapped = acc.current_address.wrapping_sub(1) == acc.end_address;
-            if wrapped {
-                acc.current_address = acc.start_address;
-            }
-            acc.set_current_address(acc.current_address);
-            if wrapped {
-                self.set_exception(ExceptionType::AccelRawReadOverflow);
-            }
-            return val;
-        }
+        let aram_len = aram.map_or(0, <[u8]>::len);
         if reg == IFX_ACDSAMP
             && !self.accelerator.reads_stopped
             && (self.accelerator.sample_format & 0x0f) == 0
         {
             let acc = &mut self.accelerator;
-            let mut b = [0u8; 1];
-            dma.read_aram((acc.current_address >> 1) & 0x00ff_ffff, &mut b);
-            let raw_nibble = if (acc.current_address & 1) != 0 { b[0] & 0x0f } else { b[0] >> 4 };
+            let byte_off = ((acc.current_address >> 1) & 0x00ff_ffff) as usize;
+            let byte = if let Some(buf) = aram
+                && byte_off < aram_len
+            {
+                buf[byte_off]
+            } else {
+                let mut b = [0u8; 1];
+                dma.read_aram(byte_off as u32, &mut b);
+                b[0]
+            };
+            let raw_nibble = if (acc.current_address & 1) != 0 { byte & 0x0f } else { byte >> 4 };
             let mut nibble = i32::from(raw_nibble);
             if nibble >= 8 {
                 nibble -= 16;
@@ -290,8 +261,17 @@ impl DspLle {
             {
                 acc.current_address = acc.start_address;
             } else if (acc.current_address & 15) == 0 {
-                dma.read_aram(((acc.current_address & !15) >> 1) & 0x00ff_ffff, &mut b);
-                acc.pred_scale = u16::from(b[0]);
+                let hdr_off = (((acc.current_address & !15) >> 1) & 0x00ff_ffff) as usize;
+                let hdr_byte = if let Some(buf) = aram
+                    && hdr_off < aram_len
+                {
+                    buf[hdr_off]
+                } else {
+                    let mut b = [0u8; 1];
+                    dma.read_aram(hdr_off as u32, &mut b);
+                    b[0]
+                };
+                acc.pred_scale = u16::from(hdr_byte);
                 acc.current_address = acc.current_address.wrapping_add(2);
                 step_size += 2;
             }
@@ -307,6 +287,76 @@ impl DspLle {
                 self.set_exception(ExceptionType::AccelSampleReadOverflow);
             }
             return sample as u16;
+        }
+        if reg == IFX_ACDRAW {
+            let acc = &mut self.accelerator;
+            let fmt = acc.sample_format & 0x3;
+            let val = match fmt {
+                0 => {
+                    let byte_off = ((acc.current_address >> 1) & 0x00ff_ffff) as usize;
+                    let byte = if let Some(buf) = aram
+                        && byte_off < aram_len
+                    {
+                        buf[byte_off]
+                    } else {
+                        let mut b = [0u8; 1];
+                        dma.read_aram(byte_off as u32, &mut b);
+                        b[0]
+                    };
+                    if (acc.current_address & 1) != 0 {
+                        u16::from(byte & 0x0f)
+                    } else {
+                        u16::from(byte >> 4)
+                    }
+                }
+                1 => {
+                    let byte_off = (acc.current_address & 0x00ff_ffff) as usize;
+                    let byte = if let Some(buf) = aram
+                        && byte_off < aram_len
+                    {
+                        buf[byte_off]
+                    } else {
+                        let mut b = [0u8; 1];
+                        dma.read_aram(byte_off as u32, &mut b);
+                        b[0]
+                    };
+                    u16::from(byte)
+                }
+                2 => {
+                    let base = (acc.current_address.wrapping_mul(2) & 0x00ff_ffff) as usize;
+                    if let Some(buf) = aram
+                        && base + 1 < aram_len
+                    {
+                        u16::from_be_bytes([buf[base], buf[base + 1]])
+                    } else if base < 0x00ff_ffff {
+                        let mut b = [0u8; 2];
+                        dma.read_aram(base as u32, &mut b);
+                        u16::from_be_bytes(b)
+                    } else {
+                        let mut hi = [0u8; 1];
+                        let mut lo = [0u8; 1];
+                        dma.read_aram(base as u32, &mut hi);
+                        dma.read_aram(0, &mut lo);
+                        u16::from_be_bytes([hi[0], lo[0]])
+                    }
+                }
+                _ => 0,
+            };
+            if fmt != 3 {
+                acc.current_address = acc.current_address.wrapping_add(1);
+            } else {
+                acc.current_address =
+                    (acc.current_address & !3) | (acc.current_address.wrapping_add(1) & 3);
+            }
+            let wrapped = acc.current_address.wrapping_sub(1) == acc.end_address;
+            if wrapped {
+                acc.current_address = acc.start_address;
+            }
+            acc.set_current_address(acc.current_address);
+            if wrapped {
+                self.set_exception(ExceptionType::AccelRawReadOverflow);
+            }
+            return val;
         }
         self.read_ifx(addr, dma)
     }

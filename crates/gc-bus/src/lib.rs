@@ -445,6 +445,11 @@ impl DmaMemory for MemoryBacking {
             self.aram[..rem].copy_from_slice(&src[first..first + rem]);
         }
     }
+
+    #[inline]
+    fn aram_slice(&self) -> Option<&[u8]> {
+        Some(self.aram.as_slice())
+    }
 }
 
 /// Unified Nintendo GameCube system bus owning MEM1, ARAM, the 486 MHz event
@@ -984,6 +989,11 @@ impl DmaMemory for SystemBus {
     #[inline]
     fn write_aram(&mut self, addr: u32, src: &[u8]) {
         self.mem.write_aram(addr, src);
+    }
+
+    #[inline]
+    fn aram_slice(&self) -> Option<&[u8]> {
+        self.mem.aram_slice()
     }
 }
 

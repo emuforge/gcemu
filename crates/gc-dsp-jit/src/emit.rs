@@ -18,11 +18,11 @@ use gc_dsp::lle::{
 };
 
 use crate::context::{
-    EXIT_COMPILE, EXIT_DONE, EXIT_EVENT, EXIT_FALLBACK, EXIT_SHORT_SLICE, EXIT_WAIT_CHECK, OFF_AC,
-    OFF_AR, OFF_AX_H, OFF_AX_L, OFF_BLOCKS_PTR, OFF_COEF_PTR, OFF_CONTROL_REG, OFF_CR,
-    OFF_CYCLES_LEFT, OFF_DRAM_PTR, OFF_EXCEPTIONS, OFF_EXIT_REASON, OFF_IFX_EVENT, OFF_IX, OFF_PC,
-    OFF_PROD, OFF_PROD_CLRP, OFF_PROD_DIRTY, OFF_READ_IFX_FN, OFF_REG_STACK_PTRS,
-    OFF_REG_STACKS_PTR, OFF_SR, OFF_ST, OFF_WR, OFF_WRITE_IFX_FN,
+    EXIT_COMPILE, EXIT_DONE, EXIT_EVENT, EXIT_FALLBACK, EXIT_SHORT_SLICE, EXIT_VARIANT,
+    EXIT_WAIT_CHECK, OFF_AC, OFF_AR, OFF_AX_H, OFF_AX_L, OFF_BLOCKS_PTR, OFF_COEF_PTR,
+    OFF_CONTROL_REG, OFF_CR, OFF_CYCLES_LEFT, OFF_DRAM_PTR, OFF_EXCEPTIONS, OFF_EXIT_REASON,
+    OFF_IFX_EVENT, OFF_IX, OFF_PC, OFF_PROD, OFF_PROD_CLRP, OFF_PROD_DIRTY, OFF_READ_IFX_FN,
+    OFF_REG_STACK_PTRS, OFF_REG_STACKS_PTR, OFF_SR, OFF_ST, OFF_WR, OFF_WRITE_IFX_FN,
 };
 use crate::x64::{Asm, Cc, Label, Reg};
 
@@ -38,6 +38,7 @@ pub struct Trampolines {
     pub exit_fallback: usize,
     pub exit_wait_check: usize,
     pub exit_event: usize,
+    pub exit_variant: usize,
     pub compile_exit_stub: usize,
     // Shared micro-helpers (custom register ABI, zero Rust call overhead).
     pub h_update_sr64: usize,
@@ -62,6 +63,7 @@ pub fn emit_trampolines(code_mem: &mut CodeMemory) -> Trampolines {
     let l_exit_fallback = a.new_label();
     let l_exit_wait = a.new_label();
     let l_exit_event = a.new_label();
+    let l_exit_variant = a.new_label();
     let l_exit_tramp = a.new_label();
     let l_compile_stub = a.new_label();
 
@@ -167,6 +169,11 @@ pub fn emit_trampolines(code_mem: &mut CodeMemory) -> Trampolines {
     let exit_event = a.len();
     a.bind(l_exit_event);
     a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_EVENT);
+    a.jmp(l_exit_tramp);
+
+    let exit_variant = a.len();
+    a.bind(l_exit_variant);
+    a.mov_mi32(Reg::Rbp, OFF_EXIT_REASON, EXIT_VARIANT);
     a.jmp(l_exit_tramp);
 
     a.bind(l_exit_done);
@@ -536,6 +543,7 @@ pub fn emit_trampolines(code_mem: &mut CodeMemory) -> Trampolines {
         exit_fallback: base_off + exit_fallback,
         exit_wait_check: base_off + exit_wait_check,
         exit_event: base_off + exit_event,
+        exit_variant: base_off + exit_variant,
         compile_exit_stub: base_off + compile_exit_stub,
         h_update_sr64: base_off + h_update_sr64,
         h_update_sr16: base_off + h_update_sr16,
@@ -548,6 +556,15 @@ pub fn emit_trampolines(code_mem: &mut CodeMemory) -> Trampolines {
         h_read_dmem_slow: base_off + h_read_dmem_slow,
         h_write_dmem_slow: base_off + h_write_dmem_slow,
     }
+}
+
+/// Result of compiling one native `x86_64` block variant.
+pub struct Compiled {
+    /// Entry pointer inside `CodeMemory`.
+    pub ptr: *const u8,
+    /// Byte offset from `CodeMemory` base to the 4-byte `rel32` displacement of the
+    /// guard-miss `jmp rel32` (`None` for the generic variant, which ends the chain).
+    pub miss_site: Option<usize>,
 }
 
 /// Records a 4-byte `rel32` jump displacement inside `CodeMemory` that initially
@@ -1234,8 +1251,12 @@ struct EventStub {
     prod_state: EmitState,
 }
 
-/// Compiles a single native `x86_64` basic block starting at `start_pc` into `code_mem`.
-/// Returns `Some(entry_ptr)` on success, or `None` if `code_mem` is full (caller resets cache).
+/// Compiles a single native `x86_64` basic block variant starting at `start_pc` into `code_mem`.
+///
+/// Specialized variants (`generic == false`) snapshot the active `SR` arithmetic mode
+/// (`SR & 0xE000`) and whether all `WR == 0xFFFF`, emitting a compact entry guard whose
+/// miss branch is a patchable `jmp rel32` returned as `miss_site`.
+/// Returns `Some(Compiled)` on success, or `None` if `code_mem` is full (caller resets cache).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn compile_block(
     dsp: &DspLle,
@@ -1247,7 +1268,8 @@ pub fn compile_block(
     compile_stub_ptr: *const u8,
     code_mem: &mut CodeMemory,
     out_patches: &mut Vec<PatchSite>,
-) -> Option<*const u8> {
+    generic: bool,
+) -> Option<Compiled> {
     let base = start_pc & 0xf000;
     let first_inst = dsp.decoded_inst(start_pc);
 
@@ -1257,7 +1279,8 @@ pub fn compile_block(
         let mut a = Asm::with_capacity(32);
         a.mov_mi16(Reg::Rbp, OFF_PC, start_pc);
         a.jmp_buf_offset(tramp.exit_fallback);
-        return push_block(code_mem, a, &[], out_patches);
+        let ptr = push_block(code_mem, a, &[], out_patches)?;
+        return Some(Compiled { ptr, miss_site: None });
     }
 
     // Collect basic block instructions (`1..=MAX_BLOCK_INSTS`).
@@ -1343,40 +1366,17 @@ pub fn compile_block(
         }
     }
 
-    let fast_plan = if ends_on_loop_end && !ends_on_branch && !ends_on_sr_write {
+    let fast_plan = if !generic && ends_on_loop_end && !ends_on_branch && !ends_on_sr_write {
         analyze_fast_loop(&insts, count)
     } else {
         None
     };
-    let fast_mode_loop = fast_plan.is_none()
+    let fast_mode_loop = !generic
+        && fast_plan.is_none()
         && ends_on_loop_end
         && !ends_on_branch
         && !ends_on_sr_write
-        && insts[..count].iter().all(|&(_, inst)| inst.main != MainOp::Srbith)
-        && insts[..count].iter().any(|&(_, inst)| {
-            matches!(
-                inst.main,
-                MainOp::Madd
-                    | MainOp::Msub
-                    | MainOp::Maddc
-                    | MainOp::Msubc
-                    | MainOp::Maddx
-                    | MainOp::Msubx
-                    | MainOp::Mul
-                    | MainOp::Mulaxh
-                    | MainOp::Mulc
-                    | MainOp::Mulx
-                    | MainOp::Mulmvz
-                    | MainOp::Mulac
-                    | MainOp::Mulmv
-                    | MainOp::Mulcmvz
-                    | MainOp::Mulcac
-                    | MainOp::Mulcmv
-                    | MainOp::Mulxmvz
-                    | MainOp::Mulxac
-                    | MainOp::Mulxmv
-            )
-        });
+        && insts[..count].iter().all(|&(_, inst)| inst.main != MainOp::Srbith);
 
     let mut a = Asm::with_capacity(count * 72 + 256);
     let mut event_stubs: Vec<EventStub> = Vec::new();
@@ -1395,6 +1395,25 @@ pub fn compile_block(
             a.jmp_buf_offset(tramp.dispatch_pc);
             local_patches.push((a.len() - 4, slot));
         }
+    };
+
+    // --- Variant guard (`SR & 0xE000` + `WR == [0xFFFF; 4]`) for specialized variants ---
+    let expected_sr_bits = dsp.sr & SrMode::MASK;
+    let expected_sr_mode = SrMode::from_sr(expected_sr_bits);
+    let all_wr_ffff = dsp.wr == [0xffff; 4];
+    let l_variant_miss = if !generic {
+        let l_miss = a.new_label();
+        a.movzx_r32_m16(Reg::Rax, Reg::Rbp, OFF_SR);
+        a.and_ri32(Reg::Rax, i32::from(SrMode::MASK));
+        a.cmp_ri32(Reg::Rax, i32::from(expected_sr_bits));
+        a.jcc(Cc::Ne, l_miss);
+        if all_wr_ffff {
+            a.cmp_mi64(Reg::Rbp, OFF_WR, -1);
+            a.jcc(Cc::Ne, l_miss);
+        }
+        Some(l_miss)
+    } else {
+        None
     };
 
     // --- Dynamic `ST2` mid-block guard (ONLY if `count > 1`) ---
@@ -1420,8 +1439,6 @@ pub fn compile_block(
     // ========================================================================
     // Optional Verified Fast Self-Loop Kernel (`BLOOP`/`BLOOPI`)
     // ========================================================================
-    let expected_sr_bits = dsp.sr & SrMode::MASK;
-    let expected_sr_mode = SrMode::from_sr(expected_sr_bits);
 
     if let Some(ref plan) = fast_plan {
         let l_fast_top = a.new_label();
@@ -1924,11 +1941,15 @@ pub fn compile_block(
     }
 
     // ========================================================================
-    // General 100%-Exact Basic Block Body
+    // General 100%-Exact Basic Block Body (specialized on SR mode + WR==0xFFFF
+    // when `!generic`, degrading cleanly after any mid-block SR-mode or WR write)
     // ========================================================================
     a.bind(l_general_top);
 
-    let mut gen_st = EmitState::new(false, None);
+    let mut gen_st = EmitState::new(false, if generic { None } else { Some(expected_sr_mode) });
+    if !generic && all_wr_ffff {
+        gen_st.wr_ffff = [true; 4];
+    }
     for idx in 0..count {
         let (pc, inst) = insts[idx];
         let next_pc = pc.wrapping_add(u16::from(inst.size));
@@ -1944,6 +1965,27 @@ pub fn compile_block(
         // 3. Commit deferred extended opcode writeback from R10/R11.
         if inst.ext != ExtOp::NopExt {
             emit_ext_post(&mut a, inst.ext, inst.opc, &gen_st);
+        }
+
+        // Conservatively drop compile-time SR-mode / WR specialization after any
+        // mid-block instruction that modifies SR mode bits or WR0..3.
+        if matches!(inst.main, MainOp::Sbclr | MainOp::Sbset | MainOp::Srbith) {
+            gen_st.sr_mode = None;
+        }
+        match inst.main {
+            MainOp::Lri | MainOp::Lr | MainOp::Lrr | MainOp::Lrrd | MainOp::Lrri | MainOp::Lrrn => {
+                let dreg = usize::from(inst.opc & 0x1f);
+                if (8..12).contains(&dreg) {
+                    gen_st.wr_ffff[dreg - 8] = false;
+                }
+            }
+            MainOp::Mrr => {
+                let dreg = usize::from((inst.opc >> 5) & 0x1f);
+                if (8..12).contains(&dreg) {
+                    gen_st.wr_ffff[dreg - 8] = false;
+                }
+            }
+            _ => {}
         }
 
         // 4. If this mid-block instruction could touch IFX (`>= 0xF000`), check whether
@@ -2126,7 +2168,24 @@ pub fn compile_block(
         a.jmp_buf_offset(tramp.exit_event);
     }
 
-    push_block(code_mem, a, &local_patches, out_patches)
+    // --- Emit cold variant guard-miss stub (patchable 5-byte `jmp rel32` to next variant) ---
+    let local_miss = if let Some(l_miss) = l_variant_miss {
+        let l_miss_exit = a.new_label();
+        a.bind(l_miss);
+        a.jmp(l_miss_exit);
+        let disp_local_off = a.len() - 4;
+        a.bind(l_miss_exit);
+        a.mov_mi16(Reg::Rbp, OFF_PC, start_pc);
+        a.jmp_buf_offset(tramp.exit_variant);
+        Some(disp_local_off)
+    } else {
+        None
+    };
+
+    code_mem.align(16);
+    let base_off = code_mem.used();
+    let ptr = push_block_at(code_mem, base_off, a, &local_patches, out_patches)?;
+    Some(Compiled { ptr, miss_site: local_miss.map(|m| base_off + m) })
 }
 
 fn push_block(
@@ -2137,6 +2196,16 @@ fn push_block(
 ) -> Option<*const u8> {
     code_mem.align(16);
     let base_off = code_mem.used();
+    push_block_at(code_mem, base_off, a, local_patches, out_patches)
+}
+
+fn push_block_at(
+    code_mem: &mut CodeMemory,
+    base_off: usize,
+    a: Asm,
+    local_patches: &[(usize, usize)],
+    out_patches: &mut Vec<PatchSite>,
+) -> Option<*const u8> {
     let bytes = a.finish(base_off);
     let ptr = code_mem.push(&bytes)?;
     for &(disp_local_off, target_slot) in local_patches {

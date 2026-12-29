@@ -48,15 +48,10 @@ mod backend {
     use forge_jit_memory::CodeMemory;
     use gc_dsp::lle::DspLle;
 
-    pub use crate::emit::{Trampolines, analyze_loop_ends, emit_trampolines};
+    pub use crate::emit::{Compiled, Trampolines, analyze_loop_ends, emit_trampolines};
 
     /// Maximum specialized variants per block before a generic one ends the chain.
-    pub const MAX_VARIANTS: usize = 1;
-
-    pub struct Compiled {
-        pub ptr: *const u8,
-        pub miss_site: Option<usize>,
-    }
+    pub const MAX_VARIANTS: usize = 4;
 
     pub struct Patch {
         pub site: usize,
@@ -74,14 +69,14 @@ mod backend {
         stub: *const u8,
         code_mem: &mut CodeMemory,
         out: &mut Vec<Patch>,
-        _generic: bool,
+        generic: bool,
     ) -> Option<Compiled> {
         let mut p = Vec::new();
-        let ptr = crate::emit::compile_block(
-            dsp, pc, loop_ends, tramp, blocks, code_base, stub, code_mem, &mut p,
+        let r = crate::emit::compile_block(
+            dsp, pc, loop_ends, tramp, blocks, code_base, stub, code_mem, &mut p, generic,
         )?;
         out.extend(p.into_iter().map(|s| Patch { site: s.disp_buf_off, slot: s.target_slot }));
-        Some(Compiled { ptr, miss_site: None })
+        Some(r)
     }
 
     /// Bytes re-linking the `jmp rel32` displacement at `site` to `target`.
@@ -163,6 +158,8 @@ mod native {
     struct JitHost<'a> {
         dsp: &'a mut DspLle,
         dma: &'a mut dyn DmaMemory,
+        aram_ptr: *const u8,
+        aram_len: usize,
     }
 
     extern "C" fn jit_read_ifx(ctx: *mut JitContext, addr: u16) -> u32 {
@@ -172,8 +169,15 @@ mod native {
         // SAFETY: `ctx.host_ptr` points to the live stack-scoped `JitHost` for the entire
         // duration of `enter_dispatcher`, and no Rust reference to `dsp.dram`/`dsp.coef` is held.
         let host = unsafe { &mut *ctx.host_ptr.cast::<JitHost<'_>>() };
+        let aram = if host.aram_ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `aram_ptr`/`aram_len` were derived from `host.dma.aram_slice()` for the
+            // duration of this synchronous `run_cycles` slice; `jit_read_ifx` never mutates ARAM.
+            Some(unsafe { std::slice::from_raw_parts(host.aram_ptr, host.aram_len) })
+        };
         let old_exc = host.dsp.exceptions;
-        let val = host.dsp.read_ifx_hot(addr, host.dma);
+        let val = host.dsp.read_ifx_hot_aram(addr, aram, host.dma);
         let new_exc = host.dsp.exceptions;
         if new_exc != old_exc {
             ctx.exceptions = new_exc;
@@ -447,7 +451,9 @@ mod native {
 
                 // Sync state into flat C context and run native dispatcher!
                 let blocks_ptr = self.blocks.as_ptr();
-                let mut host = JitHost { dsp, dma };
+                let (aram_ptr, aram_len) =
+                    dma.aram_slice().map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+                let mut host = JitHost { dsp, dma, aram_ptr, aram_len };
                 let host_ptr = (&raw mut host).cast::<()>();
                 self.ctx.sync_from_lle(host.dsp, cycles, blocks_ptr, host_ptr);
 
