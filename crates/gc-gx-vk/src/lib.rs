@@ -399,6 +399,8 @@ pub struct VulkanGxBackend {
     snapshot_dirty: bool,
     efb_gpu_color_dirty: bool,
     efb_gpu_depth_dirty: bool,
+    efb_color_valid_tiles: [u64; 2],
+    efb_depth_valid_tiles: [u64; 2],
     force_efb_copy_to_ram: bool,
     has_presented_xfb: bool,
     tex_invalidated_this_frame: bool,
@@ -464,6 +466,8 @@ impl VulkanGxBackend {
             snapshot_dirty: false,
             efb_gpu_color_dirty: false,
             efb_gpu_depth_dirty: false,
+            efb_color_valid_tiles: [0; 2],
+            efb_depth_valid_tiles: [0; 2],
             force_efb_copy_to_ram: false,
             has_presented_xfb: false,
             tex_invalidated_this_frame: false,
@@ -636,74 +640,98 @@ impl VulkanGxBackend {
         self.frontend.state.pe.write_mmio16(offset, value);
     }
 
-    /// Synchronizes the GPU EFB color or depth plane into `frontend.state.pe` on demand.
-    fn sync_efb_plane_to_cpu(&mut self, is_depth: bool) {
+    /// Synchronizes only the 64x64 EFB color or depth tile containing `addr` into
+    /// `frontend.state.pe` on demand (matching Dolphin's `FramebufferManager` EFB peek
+    /// tile cache: 16 KiB / 4,096 px per tile instead of 1.35 MiB / 337,920 px full-EFB).
+    fn sync_efb_tile_to_cpu(&mut self, addr: u32, is_depth: bool) {
+        const TILE: u16 = 64;
+        const TILES_X: usize = (EFB_WIDTH as usize).div_ceil(TILE as usize);
+        let x = ((addr >> 2) & 0x3FF) as u16;
+        let y = ((addr >> 12) & 0x3FF) as u16;
+        if x >= EFB_WIDTH || y >= EFB_HEIGHT {
+            return;
+        }
+        if is_depth {
+            if self.efb_gpu_depth_dirty {
+                self.efb_depth_valid_tiles = [0; 2];
+                self.efb_gpu_depth_dirty = false;
+            }
+        } else if self.efb_gpu_color_dirty {
+            self.efb_color_valid_tiles = [0; 2];
+            self.efb_gpu_color_dirty = false;
+        }
+        let tx = usize::from(x / TILE);
+        let ty = usize::from(y / TILE);
+        let bit = ty * TILES_X + tx;
+        let word = bit >> 6;
+        let mask = 1u64 << (bit & 63);
+        let valid_tiles = if is_depth {
+            &mut self.efb_depth_valid_tiles
+        } else {
+            &mut self.efb_color_valid_tiles
+        };
+        if (valid_tiles[word] & mask) != 0 {
+            return;
+        }
+        let src_left = (tx as u16) * TILE;
+        let src_top = (ty as u16) * TILE;
+        let src_width = TILE.min(EFB_WIDTH - src_left);
+        let src_height = TILE.min(EFB_HEIGHT - src_top);
         let Some(batch) = self.take_active_batch() else {
             return;
         };
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx_ch, rx_ch) = mpsc::sync_channel(1);
         if self
             .cmd_tx
             .send(GxCmd::SyncEfbRectToCpu {
                 batch,
-                src_left: 0,
-                src_top: 0,
-                src_width: EFB_WIDTH,
-                src_height: EFB_HEIGHT,
+                src_left,
+                src_top,
+                src_width,
+                src_height,
                 is_depth,
                 post_clear: None,
-                reply: tx,
+                reply: tx_ch,
             })
             .is_ok()
-            && let Ok(Ok(bytes)) = rx.recv()
+            && let Ok(Ok(bytes)) = rx_ch.recv()
         {
             let fmt = self.frontend.state.bp.pixel_format();
             apply_efb_rect_to_pe(
                 &mut self.frontend.state.pe,
-                0,
-                0,
-                EFB_WIDTH,
-                EFB_HEIGHT,
+                src_left,
+                src_top,
+                src_width,
+                src_height,
                 is_depth,
                 fmt,
                 &bytes,
             );
-            if is_depth {
-                self.efb_gpu_depth_dirty = false;
+            let valid_tiles = if is_depth {
+                &mut self.efb_depth_valid_tiles
             } else {
-                self.efb_gpu_color_dirty = false;
-            }
+                &mut self.efb_color_valid_tiles
+            };
+            valid_tiles[word] |= mask;
         }
     }
 
     /// Performs a 32-bit EFB CPU peek (`0x0800_0000` / `0xC800_0000` color or
-    /// `0x0840_0000` / `0xC840_0000` Z24 depth), syncing from Vulkan VRAM on demand
-    /// only when the requested EFB plane has dirty GPU draws or clears.
+    /// `0x0840_0000` / `0xC840_0000` Z24 depth), syncing only the 64x64 tile
+    /// containing `(x, y)` from Vulkan VRAM on demand when dirty.
     #[must_use]
     pub fn read_efb32(&mut self, addr: u32) -> u32 {
         let is_depth = (addr & 0x0040_0000) != 0;
-        if is_depth {
-            if self.efb_gpu_depth_dirty {
-                self.sync_efb_plane_to_cpu(true);
-            }
-        } else if self.efb_gpu_color_dirty {
-            self.sync_efb_plane_to_cpu(false);
-        }
+        self.sync_efb_tile_to_cpu(addr, is_depth);
         let state = &self.frontend.state;
         state.pe.read_efb32(addr, &state.bp)
     }
 
     /// Performs a 32-bit EFB CPU poke (`0x0800_0000` / `0xC800_0000`), syncing any
-    /// dirty GPU plane first so subsequent peeks see both prior GPU draws and the poke.
+    /// dirty GPU tile first so subsequent peeks see both prior GPU draws and the poke.
     pub fn write_efb32(&mut self, addr: u32, value: u32) {
         let is_depth = (addr & 0x0040_0000) != 0;
-        if is_depth {
-            if self.efb_gpu_depth_dirty {
-                self.sync_efb_plane_to_cpu(true);
-            }
-        } else if self.efb_gpu_color_dirty {
-            self.sync_efb_plane_to_cpu(false);
-        }
+        self.sync_efb_tile_to_cpu(addr, is_depth);
         let state = &mut self.frontend.state;
         state.pe.write_efb32(addr, value, &state.bp);
     }
@@ -974,6 +1002,8 @@ impl GxBackend for VulkanGxBackend {
         self.snapshot_dirty = false;
         self.efb_gpu_color_dirty = false;
         self.efb_gpu_depth_dirty = false;
+        self.efb_color_valid_tiles = [0; 2];
+        self.efb_depth_valid_tiles = [0; 2];
         self.has_presented_xfb = false;
         self.tex_invalidated_this_frame = false;
         self.zfreeze_ref = [0.0, 0.0, 1.0];
@@ -1585,7 +1615,7 @@ fn apply_efb_rect_to_pe(
                     bytes[off + 2],
                     bytes[off + 3],
                 ]);
-                let z24 = (d.clamp(0.0, 1.0) * 16_777_215.0).round() as u32;
+                let z24 = (d.clamp(0.0, 1.0) * 16_777_215.0 + 0.5) as u32;
                 pe.set_depth(x, y, z24.min(0x00FF_FFFF), fmt);
             } else {
                 pe.write_color_rgba(
