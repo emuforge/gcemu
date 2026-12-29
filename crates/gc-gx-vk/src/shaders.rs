@@ -699,14 +699,18 @@ fn build_vertex_spirv_inner(spec: Option<&PipelineKey>, emit_clip_distance: bool
     let p_uv01 = b.access_chain(ptr_ssbo_vec4, vtx_ssbo, &[c0_i, idx, c8_i]);
     let uv01 = b.load(vec4_ty, p_uv01);
 
-    // Conditionally fetch extended vertex attributes (`nrm1`, `nrm2`, `uv2..7`) from XfPool
+    // Conditionally fetch extended vertex attributes (`nrm1`, `nrm2`, and optionally `uv2..7`) from XfPool.
+    // Bit 31 (`0x8000_0000`) marks presence of `uv2..7` (5 words); when clear, only 2 words (`nrm1`, `nrm2`) exist.
     let has_ext = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[ext_off, c0_u]);
     let l_ext = b.id();
     let l_ext_end = b.id();
     b.branch_if(has_ext, l_ext, l_ext_end, l_ext_end);
     b.label(l_ext);
     {
-        let ext_base = b.emit_res(op::I_SUB, u32_ty, &[ext_off, c1_u]);
+        let ext_mask = b.const_u32(0x7FFF_FFFF);
+        let ext_hi_bit = b.const_u32(0x8000_0000);
+        let ext_word = b.emit_res(op::BITWISE_AND, u32_ty, &[ext_off, ext_mask]);
+        let ext_base = b.emit_res(op::I_SUB, u32_ty, &[ext_word, c1_u]);
         let e0 = load_pool_vec4(&mut b, xf_pool, ext_base);
         let e0x = b.extract(f32_ty, e0, 0);
         let e0y = b.extract(f32_ty, e0, 1);
@@ -722,17 +726,27 @@ fn build_vertex_spirv_inner(spec: Option<&PipelineKey>, emit_clip_distance: bool
         let e1_v3 = b.construct(vec3_ty, &[e1x, e1y, e1z]);
         b.store(raw_n2_var, e1_v3);
 
-        let ext_2 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c2_u]);
-        let e2 = load_pool_vec4(&mut b, xf_pool, ext_2);
-        b.store(uv1_var, e2);
+        let has_uv_hi_u = b.emit_res(op::BITWISE_AND, u32_ty, &[ext_off, ext_hi_bit]);
+        let has_uv_hi = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[has_uv_hi_u, c0_u]);
+        let l_ext_uv = b.id();
+        let l_ext_uv_end = b.id();
+        b.branch_if(has_uv_hi, l_ext_uv, l_ext_uv_end, l_ext_uv_end);
+        b.label(l_ext_uv);
+        {
+            let ext_2 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c2_u]);
+            let e2 = load_pool_vec4(&mut b, xf_pool, ext_2);
+            b.store(uv1_var, e2);
 
-        let ext_3 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c3_u]);
-        let e3 = load_pool_vec4(&mut b, xf_pool, ext_3);
-        b.store(uv2_var, e3);
+            let ext_3 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c3_u]);
+            let e3 = load_pool_vec4(&mut b, xf_pool, ext_3);
+            b.store(uv2_var, e3);
 
-        let ext_4 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c4_u]);
-        let e4 = load_pool_vec4(&mut b, xf_pool, ext_4);
-        b.store(uv3_var, e4);
+            let ext_4 = b.emit_res(op::I_ADD, u32_ty, &[ext_base, c4_u]);
+            let e4 = load_pool_vec4(&mut b, xf_pool, ext_4);
+            b.store(uv3_var, e4);
+            b.emit(op::BRANCH, &[l_ext_uv_end]);
+        }
+        b.label(l_ext_uv_end);
         b.emit(op::BRANCH, &[l_ext_end]);
     }
     b.label(l_ext_end);

@@ -1280,9 +1280,9 @@ impl TextureCache {
         };
 
         let tlut_slice = &bp.tmem[(tlut_off as usize).min(bp.tmem.len())..];
-        let mut hash = fast_hash64(src_slice);
+        let mut hash = fast_hash64_sampled(src_slice);
         if is_split_rgba8 {
-            hash = fast_hash64_extend(hash, src_gb_slice);
+            hash = fast_hash64_sampled_extend(hash, src_gb_slice);
         }
         if key.tlut_hash != 0 {
             hash ^= key.tlut_hash.rotate_left(17);
@@ -1441,50 +1441,126 @@ fn fnv1a64_extend(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Sample count for large texture cache content hashing, matching Dolphin's
+/// default `GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES = 128`. Textures `<= 1024`
+/// bytes (`<= 128` 8-byte words) are hashed completely with `step == 1`.
+const TEX_HASH_SAMPLES: usize = 128;
+
 /// Fast 64-bit word-at-a-time content hash (8 bytes per iteration).
 #[inline]
 fn fast_hash64(bytes: &[u8]) -> u64 {
-    fast_hash64_extend(0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64), bytes)
+    fast_hash64_extend_strided(0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64), bytes, 0)
+}
+
+/// Fast Dolphin-style sampled 64-bit texture hash (`128` strided 8-byte samples
+/// across large textures, full hash for `<= 1024` bytes, plus tail bytes).
+#[inline]
+fn fast_hash64_sampled(bytes: &[u8]) -> u64 {
+    fast_hash64_extend_strided(
+        0x9E37_79B9_7F4A_7C15 ^ (bytes.len() as u64),
+        bytes,
+        TEX_HASH_SAMPLES,
+    )
+}
+
+/// Extends a sampled 64-bit texture hash with another buffer (e.g. split RGBA8 GB bank).
+#[inline]
+fn fast_hash64_sampled_extend(h: u64, bytes: &[u8]) -> u64 {
+    fast_hash64_extend_strided(h ^ (bytes.len() as u64), bytes, TEX_HASH_SAMPLES)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.2")]
-unsafe fn fast_hash64_extend_sse42(mut h: u64, bytes: &[u8]) -> u64 {
+unsafe fn fast_hash64_extend_sse42(mut h: u64, bytes: &[u8], samples: usize) -> u64 {
     use std::arch::x86_64::_mm_crc32_u64;
     const MUL0: u64 = 0x517C_C1B7_2722_0A95;
     const MUL1: u64 = 0x9E37_79B1_85EB_CA87;
     const MUL2: u64 = 0xC2B2_AE3D_27D4_EB4F;
     const MUL3: u64 = 0x1656_67B1_9E37_79F9;
 
-    // 4-way parallel hardware CRC32C (32 bytes per iteration -> ~40-60 GB/s on modern x86-64).
-    let (blocks, tail32) = bytes.as_chunks::<32>();
-    if !blocks.is_empty() {
+    let words = bytes.len() / 8;
+    let step = if samples == 0 || words <= samples { 1 } else { words / samples };
+    if step == 1 {
+        // 4-way parallel hardware CRC32C (32 bytes per iteration).
+        let (blocks, tail32) = bytes.as_chunks::<32>();
+        if !blocks.is_empty() {
+            let mut h0 = h;
+            let mut h1 = h ^ MUL1;
+            let mut h2 = h ^ MUL2;
+            let mut h3 = h ^ MUL3;
+            for b in blocks {
+                let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+                let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
+                let w2 =
+                    u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
+                let w3 =
+                    u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+                h0 = _mm_crc32_u64(h0, w0);
+                h1 = _mm_crc32_u64(h1, w1);
+                h2 = _mm_crc32_u64(h2, w2);
+                h3 = _mm_crc32_u64(h3, w3);
+            }
+            h = (h0 ^ (h1 << 32)).wrapping_mul(MUL0).wrapping_add(h2 ^ (h3 << 32));
+        }
+        let (chunks, rem) = tail32.as_chunks::<8>();
+        for &c in chunks {
+            h = _mm_crc32_u64(h, u64::from_le_bytes(c));
+        }
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h = _mm_crc32_u64(h, tail);
+        }
+    } else {
+        // Dolphin-style strided 4-way hardware CRC32C (`step` 8-byte words between samples).
+        let stride = step * 8;
+        let stride4 = stride * 4;
+        let end = words * 8;
         let mut h0 = h;
         let mut h1 = h ^ MUL1;
         let mut h2 = h ^ MUL2;
         let mut h3 = h ^ MUL3;
-        for b in blocks {
-            let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-            let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
-            let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
+        let mut off = 0usize;
+        while off + stride4 <= end {
+            // SAFETY: `off + stride * 3 + 8 <= off + stride4 <= end <= bytes.len()`.
+            let (w0, w1, w2, w3) = unsafe {
+                let p = bytes.as_ptr();
+                (
+                    p.add(off).cast::<u64>().read_unaligned(),
+                    p.add(off + stride).cast::<u64>().read_unaligned(),
+                    p.add(off + stride * 2).cast::<u64>().read_unaligned(),
+                    p.add(off + stride * 3).cast::<u64>().read_unaligned(),
+                )
+            };
             h0 = _mm_crc32_u64(h0, w0);
             h1 = _mm_crc32_u64(h1, w1);
             h2 = _mm_crc32_u64(h2, w2);
             h3 = _mm_crc32_u64(h3, w3);
+            off += stride4;
+        }
+        while off < end {
+            // SAFETY: `off + 8 <= end <= bytes.len()`.
+            let w = unsafe { bytes.as_ptr().add(off).cast::<u64>().read_unaligned() };
+            h0 = _mm_crc32_u64(h0, w);
+            off += stride;
+        }
+        // Always include the final 8 bytes + any remainder so tail edits are detected too.
+        if end >= 8 {
+            // SAFETY: `end >= 8` and `end <= bytes.len()`.
+            let last_w = unsafe { bytes.as_ptr().add(end - 8).cast::<u64>().read_unaligned() };
+            h1 = _mm_crc32_u64(h1, last_w);
+        }
+        let rem = &bytes[end..];
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h2 = _mm_crc32_u64(h2, tail);
         }
         h = (h0 ^ (h1 << 32)).wrapping_mul(MUL0).wrapping_add(h2 ^ (h3 << 32));
-    }
-    let (chunks, rem) = tail32.as_chunks::<8>();
-    for &c in chunks {
-        h = _mm_crc32_u64(h, u64::from_le_bytes(c));
-    }
-    if !rem.is_empty() {
-        let mut tail = 0u64;
-        for (i, &b) in rem.iter().enumerate() {
-            tail |= u64::from(b) << (i * 8);
-        }
-        h = _mm_crc32_u64(h, tail);
     }
     h ^= h >> 33;
     h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -1493,7 +1569,7 @@ unsafe fn fast_hash64_extend_sse42(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn fast_hash64_extend(mut h: u64, bytes: &[u8]) -> u64 {
+fn fast_hash64_extend_strided(mut h: u64, bytes: &[u8], samples: usize) -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
         use std::sync::atomic::{AtomicU8, Ordering};
@@ -1505,13 +1581,47 @@ fn fast_hash64_extend(mut h: u64, bytes: &[u8]) -> u64 {
         }
         if flag == 2 {
             // SAFETY: Runtime feature check confirmed SSE4.2 support.
-            return unsafe { fast_hash64_extend_sse42(h, bytes) };
+            return unsafe { fast_hash64_extend_sse42(h, bytes, samples) };
         }
     }
     const MUL0: u64 = 0x517C_C1B7_2722_0A95;
     const MUL1: u64 = 0x9E37_79B1_85EB_CA87;
     const MUL2: u64 = 0xC2B2_AE3D_27D4_EB4F;
     const MUL3: u64 = 0x1656_67B1_9E37_79F9;
+
+    let words = bytes.len() / 8;
+    let step = if samples == 0 || words <= samples { 1 } else { words / samples };
+    if step > 1 {
+        let stride = step * 8;
+        let end = words * 8;
+        let mut h0 = h;
+        let mut h1 = h ^ MUL1;
+        let mut off = 0usize;
+        while off < end {
+            let b = &bytes[off..off + 8];
+            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            h0 = (h0 ^ w).wrapping_mul(MUL0);
+            off += stride;
+        }
+        if end >= 8 {
+            let b = &bytes[end - 8..end];
+            let w = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            h1 = (h1 ^ w).wrapping_mul(MUL2);
+        }
+        let rem = &bytes[end..];
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h0 = (h0 ^ tail).wrapping_mul(MUL3);
+        }
+        h = (h0 ^ h1.rotate_left(29)).wrapping_mul(MUL0);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+        h ^= h >> 33;
+        return h;
+    }
 
     // 4-way parallel 32-byte stride for high ILP on modern x86-64/ARM64 pipelines.
     let (blocks, tail32) = bytes.as_chunks::<32>();

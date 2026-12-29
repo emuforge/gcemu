@@ -1286,7 +1286,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             _ => num_verts,
         };
         let est_indices = num_verts.saturating_mul(6);
-        let est_ext_words = if cp.vat_needs_ext(vat) { num_verts.saturating_mul(5) } else { 0 };
+        let est_ext_words = num_verts.saturating_mul(cp.vat_ext_words(vat));
         if self.batch.draws.len() >= MAX_SLOT_DRAWS
             || self.batch.ubo_buf.len() >= MAX_SLOT_DRAWS
             || self.batch.xf_pool.len().saturating_add(256).saturating_add(est_ext_words)
@@ -1957,10 +1957,9 @@ fn pack_input_vertex(
         | (u32::from(v.tex_mtx[5] & 0x3F) << 6)
         | (u32::from(v.tex_mtx[6] & 0x3F) << 12)
         | (u32::from(v.tex_mtx[7] & 0x3F) << 18);
-    let has_ext = v.normal[1] != [0.0; 3]
-        || v.normal[2] != [0.0; 3]
-        || v.tex_coords[2..8].iter().any(|&t| t != [0.0; 2]);
-    let ext_off = if has_ext {
+    let has_uv_hi = v.tex_coords[2..8].iter().any(|&t| t != [0.0; 2]);
+    let has_nrm12 = v.normal[1] != [0.0; 3] || v.normal[2] != [0.0; 3];
+    let ext_off = if has_uv_hi {
         let base_word = xf_pool.len();
         let spare = xf_pool.spare_slice_mut();
         if spare.len() >= 5 {
@@ -1987,6 +1986,19 @@ fn pack_input_vertex(
                 v.tex_coords[7][1],
             ]);
             xf_pool.advance_len(5);
+            ((base_word as u32) + 1) | gc_gx::cp::EXT_OFF_HAS_UV_HI
+        } else {
+            0
+        }
+    } else if has_nrm12 {
+        let base_word = xf_pool.len();
+        let spare = xf_pool.spare_slice_mut();
+        if spare.len() >= 2 {
+            spare[0] =
+                [v.normal[1][0].to_bits(), v.normal[1][1].to_bits(), v.normal[1][2].to_bits(), 0];
+            spare[1] =
+                [v.normal[2][0].to_bits(), v.normal[2][1].to_bits(), v.normal[2][2].to_bits(), 0];
+            xf_pool.advance_len(2);
             (base_word as u32) + 1
         } else {
             0

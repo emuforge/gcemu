@@ -454,6 +454,11 @@ pub struct RawGpuVertex {
     pub uv01: [f32; 4],
 }
 
+/// Bit 31 of [`RawGpuVertex::ext_off`]: when set, the `XfPool` extended block
+/// holds 5 `uvec4` words (`nrm1`, `nrm2`, `uv23`, `uv45`, `uv67`); when clear
+/// (with `ext_off != 0`), it holds only 2 `uvec4` words (`nrm1`, `nrm2`).
+pub const EXT_OFF_HAS_UV_HI: u32 = 0x8000_0000;
+
 const _: () = assert!(std::mem::size_of::<RawGpuVertex>() == 64);
 
 /// Precompiled texture coordinate attribute descriptor for one active `VCD`
@@ -505,6 +510,7 @@ struct CompiledVat {
     col_mode: [VertexCompFormat; 2],
     col_fmt: [ColorFormat; 2],
     needs_ext: bool,
+    ext_words: u8,
     active_tex_count: u8,
     active_tex: [CompiledTexAttr; 8],
 }
@@ -617,7 +623,14 @@ impl CompiledVat {
             };
             active_tex_count += 1;
         }
-        let needs_ext = (norm_is_ntb && norm_mode != VertexCompFormat::NotPresent) || has_hi_tex;
+        let ext_words: u8 = if has_hi_tex {
+            5
+        } else if norm_is_ntb && norm_mode != VertexCompFormat::NotPresent {
+            2
+        } else {
+            0
+        };
+        let needs_ext = ext_words != 0;
 
         Self {
             vertex_size,
@@ -637,6 +650,7 @@ impl CompiledVat {
             col_mode,
             col_fmt,
             needs_ext,
+            ext_words,
             active_tex_count: active_tex_count as u8,
             active_tex,
         }
@@ -1121,12 +1135,19 @@ impl CpState {
     }
 
     /// Returns true if `vat_idx` uses extended per-vertex attributes (`NBT`
-    /// tangent/binormal or texture coordinates `2..7`) that spill 5 `uvec4`
-    /// words per vertex into the GPU `XfPool`.
+    /// tangent/binormal or texture coordinates `2..7`) that spill into the GPU `XfPool`.
     #[inline(always)]
     #[must_use]
     pub const fn vat_needs_ext(&self, vat_idx: u8) -> bool {
         self.compiled_vats[(vat_idx & 7) as usize].needs_ext
+    }
+
+    /// Returns the number of `uvec4` aux words spilled per vertex into `XfPool`
+    /// (`0` = none, `2` = NTB normals only, `5` = `tex2..7` present).
+    #[inline(always)]
+    #[must_use]
+    pub const fn vat_ext_words(&self, vat_idx: u8) -> usize {
+        self.compiled_vats[(vat_idx & 7) as usize].ext_words as usize
     }
 
     /// Returns the 9-bit matrix-index override bitmask for `vat_idx` (`0` = no per-vertex
@@ -1175,10 +1196,10 @@ impl CpState {
         }
         let start_v = out.len();
         out.resize(start_v + count, RawGpuVertex::default());
-        let needs_ext = self.vat_needs_ext(vat_idx);
+        let ext_words = self.vat_ext_words(vat_idx);
         let start_e = ext_pool.len();
-        if needs_ext {
-            ext_pool.resize(start_e + count * 5, [0; 4]);
+        if ext_words > 0 {
+            ext_pool.resize(start_e + count * ext_words, [0; 4]);
         }
         let mut ext_written = 0usize;
         let written = self.decode_vertices_raw_slice(
@@ -1762,7 +1783,16 @@ impl CpState {
             }
 
             let local_word = *ext_written;
-            if local_word + 5 <= ext_pool.len() {
+            if compiled.ext_words == 2 {
+                if local_word + 2 <= ext_pool.len() {
+                    ext_pool[local_word] =
+                        [nrm1[0].to_bits(), nrm1[1].to_bits(), nrm1[2].to_bits(), 0];
+                    ext_pool[local_word + 1] =
+                        [nrm2[0].to_bits(), nrm2[1].to_bits(), nrm2[2].to_bits(), 0];
+                    *ext_written = local_word + 2;
+                    v.ext_off = ext_base_word + (local_word as u32) + 1;
+                }
+            } else if local_word + 5 <= ext_pool.len() {
                 ext_pool[local_word] = [nrm1[0].to_bits(), nrm1[1].to_bits(), nrm1[2].to_bits(), 0];
                 ext_pool[local_word + 1] =
                     [nrm2[0].to_bits(), nrm2[1].to_bits(), nrm2[2].to_bits(), 0];
@@ -1785,7 +1815,7 @@ impl CpState {
                     uv_hi[2][3].to_bits(),
                 ];
                 *ext_written = local_word + 5;
-                v.ext_off = ext_base_word + (local_word as u32) + 1;
+                v.ext_off = (ext_base_word + (local_word as u32) + 1) | EXT_OFF_HAS_UV_HI;
             }
             out[written] = v;
             written += 1;
@@ -2061,8 +2091,17 @@ impl CpState {
             let color0 = match col0_mode {
                 VertexCompFormat::NotPresent => 0xFF00_0000,
                 VertexCompFormat::Direct => {
-                    let mut off = col0_off;
-                    u32::from_le_bytes(read_color(chunk, &mut off, col0_fmt))
+                    if col0_fmt == ColorFormat::Rgba8888 {
+                        u32::from_le_bytes([
+                            chunk[col0_off],
+                            chunk[col0_off + 1],
+                            chunk[col0_off + 2],
+                            chunk[col0_off + 3],
+                        ])
+                    } else {
+                        let mut off = col0_off;
+                        u32::from_le_bytes(read_color(chunk, &mut off, col0_fmt))
+                    }
                 }
                 VertexCompFormat::Index16 => {
                     let idx = u32::from(u16::from_be_bytes([chunk[col0_off], chunk[col0_off + 1]]));
@@ -2080,10 +2119,26 @@ impl CpState {
             if let Some(tc) = t0 {
                 let toff = usize::from(tc.byte_off);
                 let st = match tc.mode {
-                    VertexCompFormat::Direct => {
-                        let mut off = toff;
-                        read_vec2_scaled(chunk, &mut off, tc.fmt, tc.scale)
-                    }
+                    VertexCompFormat::Direct => match tc.fmt {
+                        ComponentFormat::Float => {
+                            let s = &chunk[toff..toff + 8];
+                            [
+                                f32::from_bits(u32::from_be_bytes([s[0], s[1], s[2], s[3]])),
+                                f32::from_bits(u32::from_be_bytes([s[4], s[5], s[6], s[7]])),
+                            ]
+                        }
+                        ComponentFormat::Short => {
+                            let s = &chunk[toff..toff + 4];
+                            [
+                                f32::from(i16::from_be_bytes([s[0], s[1]])) * tc.scale,
+                                f32::from(i16::from_be_bytes([s[2], s[3]])) * tc.scale,
+                            ]
+                        }
+                        _ => {
+                            let mut off = toff;
+                            read_vec2_scaled(chunk, &mut off, tc.fmt, tc.scale)
+                        }
+                    },
                     VertexCompFormat::Index16 => {
                         let idx = u32::from(u16::from_be_bytes([chunk[toff], chunk[toff + 1]]));
                         let mut off = t0_base.wrapping_add(idx.wrapping_mul(t0_stride)) as usize;
@@ -2103,10 +2158,26 @@ impl CpState {
             if let Some(tc) = t1 {
                 let toff = usize::from(tc.byte_off);
                 let st = match tc.mode {
-                    VertexCompFormat::Direct => {
-                        let mut off = toff;
-                        read_vec2_scaled(chunk, &mut off, tc.fmt, tc.scale)
-                    }
+                    VertexCompFormat::Direct => match tc.fmt {
+                        ComponentFormat::Float => {
+                            let s = &chunk[toff..toff + 8];
+                            [
+                                f32::from_bits(u32::from_be_bytes([s[0], s[1], s[2], s[3]])),
+                                f32::from_bits(u32::from_be_bytes([s[4], s[5], s[6], s[7]])),
+                            ]
+                        }
+                        ComponentFormat::Short => {
+                            let s = &chunk[toff..toff + 4];
+                            [
+                                f32::from(i16::from_be_bytes([s[0], s[1]])) * tc.scale,
+                                f32::from(i16::from_be_bytes([s[2], s[3]])) * tc.scale,
+                            ]
+                        }
+                        _ => {
+                            let mut off = toff;
+                            read_vec2_scaled(chunk, &mut off, tc.fmt, tc.scale)
+                        }
+                    },
                     VertexCompFormat::Index16 => {
                         let idx = u32::from(u16::from_be_bytes([chunk[toff], chunk[toff + 1]]));
                         let mut off = t1_base.wrapping_add(idx.wrapping_mul(t1_stride)) as usize;
@@ -2163,6 +2234,13 @@ impl CpState {
         let pos_stride = self.array_strides[CpArray::Position as usize];
 
         let norm_off = usize::from(compiled.norm_off);
+        let norm_mode = compiled.norm_mode;
+        let norm_fmt = compiled.norm_fmt;
+        let norm_scale = compiled.norm_scale;
+        let norm_index3 = compiled.norm_index3;
+        let norm_base = self.array_bases[CpArray::Normal as usize];
+        let norm_stride = self.array_strides[CpArray::Normal as usize];
+        let norm_elem = norm_fmt.byte_size() as usize;
         let col0_off = usize::from(compiled.col_off[0]);
         let col0_mode = compiled.col_mode[0];
         let col0_fmt = compiled.col_fmt[0];
@@ -2221,10 +2299,96 @@ impl CpState {
             let mut nrm0 = [0.0f32; 3];
             let mut nrm1 = [0.0f32; 3];
             let mut nrm2 = [0.0f32; 3];
-            let mut n_cur = norm_off;
-            self.decode_ntb_normal_raw(
-                chunk, &mut n_cur, compiled, mem1, &mut nrm0, &mut nrm1, &mut nrm2,
-            );
+            if norm_index3
+                && matches!(norm_mode, VertexCompFormat::Index8 | VertexCompFormat::Index16)
+            {
+                let (idx0, idx1, idx2) = if norm_mode == VertexCompFormat::Index16 {
+                    let s = &chunk[norm_off..norm_off + 6];
+                    (
+                        u32::from(u16::from_be_bytes([s[0], s[1]])),
+                        u32::from(u16::from_be_bytes([s[2], s[3]])),
+                        u32::from(u16::from_be_bytes([s[4], s[5]])),
+                    )
+                } else {
+                    let s = &chunk[norm_off..norm_off + 3];
+                    (u32::from(s[0]), u32::from(s[1]), u32::from(s[2]))
+                };
+                let mut off0 = norm_base.wrapping_add(idx0.wrapping_mul(norm_stride)) as usize;
+                let mut off1 = (norm_base.wrapping_add(idx1.wrapping_mul(norm_stride)) as usize)
+                    + 3 * norm_elem;
+                let mut off2 = (norm_base.wrapping_add(idx2.wrapping_mul(norm_stride)) as usize)
+                    + 6 * norm_elem;
+                match norm_fmt {
+                    ComponentFormat::Byte => {
+                        if let Some(s) = mem1.get(off0..off0 + 3) {
+                            nrm0 = [
+                                f32::from(s[0] as i8) * norm_scale,
+                                f32::from(s[1] as i8) * norm_scale,
+                                f32::from(s[2] as i8) * norm_scale,
+                            ];
+                        } else {
+                            nrm0 = read_vec3_scaled(mem1, &mut off0, norm_fmt, norm_scale);
+                        }
+                        if let Some(s) = mem1.get(off1..off1 + 3) {
+                            nrm1 = [
+                                f32::from(s[0] as i8) * norm_scale,
+                                f32::from(s[1] as i8) * norm_scale,
+                                f32::from(s[2] as i8) * norm_scale,
+                            ];
+                        } else {
+                            nrm1 = read_vec3_scaled(mem1, &mut off1, norm_fmt, norm_scale);
+                        }
+                        if let Some(s) = mem1.get(off2..off2 + 3) {
+                            nrm2 = [
+                                f32::from(s[0] as i8) * norm_scale,
+                                f32::from(s[1] as i8) * norm_scale,
+                                f32::from(s[2] as i8) * norm_scale,
+                            ];
+                        } else {
+                            nrm2 = read_vec3_scaled(mem1, &mut off2, norm_fmt, norm_scale);
+                        }
+                    }
+                    ComponentFormat::Short => {
+                        if let Some(s) = mem1.get(off0..off0 + 6) {
+                            nrm0 = [
+                                f32::from(i16::from_be_bytes([s[0], s[1]])) * norm_scale,
+                                f32::from(i16::from_be_bytes([s[2], s[3]])) * norm_scale,
+                                f32::from(i16::from_be_bytes([s[4], s[5]])) * norm_scale,
+                            ];
+                        } else {
+                            nrm0 = read_vec3_scaled(mem1, &mut off0, norm_fmt, norm_scale);
+                        }
+                        if let Some(s) = mem1.get(off1..off1 + 6) {
+                            nrm1 = [
+                                f32::from(i16::from_be_bytes([s[0], s[1]])) * norm_scale,
+                                f32::from(i16::from_be_bytes([s[2], s[3]])) * norm_scale,
+                                f32::from(i16::from_be_bytes([s[4], s[5]])) * norm_scale,
+                            ];
+                        } else {
+                            nrm1 = read_vec3_scaled(mem1, &mut off1, norm_fmt, norm_scale);
+                        }
+                        if let Some(s) = mem1.get(off2..off2 + 6) {
+                            nrm2 = [
+                                f32::from(i16::from_be_bytes([s[0], s[1]])) * norm_scale,
+                                f32::from(i16::from_be_bytes([s[2], s[3]])) * norm_scale,
+                                f32::from(i16::from_be_bytes([s[4], s[5]])) * norm_scale,
+                            ];
+                        } else {
+                            nrm2 = read_vec3_scaled(mem1, &mut off2, norm_fmt, norm_scale);
+                        }
+                    }
+                    _ => {
+                        nrm0 = read_vec3_scaled(mem1, &mut off0, norm_fmt, norm_scale);
+                        nrm1 = read_vec3_scaled(mem1, &mut off1, norm_fmt, norm_scale);
+                        nrm2 = read_vec3_scaled(mem1, &mut off2, norm_fmt, norm_scale);
+                    }
+                }
+            } else {
+                let mut n_cur = norm_off;
+                self.decode_ntb_normal_raw(
+                    chunk, &mut n_cur, compiled, mem1, &mut nrm0, &mut nrm1, &mut nrm2,
+                );
+            }
 
             let color0 = match col0_mode {
                 VertexCompFormat::NotPresent => 0xFF00_0000,
@@ -2293,14 +2457,11 @@ impl CpState {
             }
 
             let local_word = *ext_written;
-            let ext_off = if local_word + 5 <= ext_pool.len() {
+            let ext_off = if local_word + 2 <= ext_pool.len() {
                 ext_pool[local_word] = [nrm1[0].to_bits(), nrm1[1].to_bits(), nrm1[2].to_bits(), 0];
                 ext_pool[local_word + 1] =
                     [nrm2[0].to_bits(), nrm2[1].to_bits(), nrm2[2].to_bits(), 0];
-                ext_pool[local_word + 2] = [0; 4];
-                ext_pool[local_word + 3] = [0; 4];
-                ext_pool[local_word + 4] = [0; 4];
-                *ext_written = local_word + 5;
+                *ext_written = local_word + 2;
                 ext_base_word + (local_word as u32) + 1
             } else {
                 0

@@ -1555,7 +1555,7 @@ mod tests {
         assert_eq!(ext_w, 5);
         assert_eq!(ext_out[0].pos, [1.0, 2.0, 3.0]);
         assert_eq!(ext_out[0].nrm0, [0.0, 0.0, 1.0]);
-        assert_eq!(ext_out[0].ext_off, 51); // 50 + 0 + 1
+        assert_eq!(ext_out[0].ext_off, 51 | cp::EXT_OFF_HAS_UV_HI); // (50 + 0 + 1) | has_uv_hi
         assert_eq!(ext_buf[0], [1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0]);
         assert_eq!(ext_buf[1], [0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(), 0]);
         assert_eq!(
@@ -1649,8 +1649,8 @@ mod tests {
             &mut ntb_ext_w,
         );
         assert_eq!(written_ntb, 1);
-        assert_eq!(ntb_ext_w, 5);
-        assert_eq!(ntb_out[0].ext_off, 41); // ext_base_word (40) + local_word (0) + 1
+        assert_eq!(ntb_ext_w, 2);
+        assert_eq!(ntb_out[0].ext_off, 41); // ext_base_word (40) + local_word (0) + 1 (2-word NTB)
         assert_eq!(ntb_out[0].pos, ref_verts[0].position);
         assert_eq!(ntb_out[0].nrm0, ref_verts[0].normal[0]);
         assert_eq!(
