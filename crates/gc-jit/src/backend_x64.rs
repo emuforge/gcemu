@@ -52,11 +52,12 @@ pub struct CompiledX64Block {
 }
 
 /// Emits permanent `x86_64` ABI trampolines (`enter`, `exit`, `dispatch`, `uncompiled`,
-/// `mmio_read`, `mmio_write`, `l2_smc`).
+/// `mmio_read`, `mmio_write`, `l2_smc`, `l1_dma`).
 ///
 /// Supports both System V AMD64 (`rdi = ctx, rsi = block`) and Win64
 /// (`rcx = ctx, rdx = block`, preserving callee-saved `Xmm6..=Xmm15`).
-pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, usize) {
+#[allow(clippy::type_complexity)]
+pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, usize, usize) {
     let mut a = Asm::new();
 
     // --- enter(ctx, block_ptr) ---
@@ -719,8 +720,46 @@ pub fn emit_x64_trampolines() -> (Vec<u8>, usize, usize, usize, usize, usize, us
         a.ret();
     }
 
+    // --- permanent `mtspr DMA_L` Locked L1 Cache DMA trampoline ---
+    // Input: `eax = val`, `rbp = ctx`.
+    // Output: `edx == 0` -> OK (`R14` decremented by bus cost); `edx == 1` -> fallback to `slow_lbl`.
+    let l1_dma_off = a.len();
+    {
+        let trigger_lbl = a.label();
+        let slow_ret = a.label();
+        a.test32_ri(Reg::Rax, 2);
+        a.jcc(Cc::Ne, trigger_lbl);
+        a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
+        a.mov32_mr(Reg::Rdx, (spr::DMAL * 4) as i32, Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind(trigger_lbl);
+        a.xor32_rr(Reg::Rcx, Reg::Rcx);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        emit_c_abi_call(&mut a, offset_of!(JitContext, l1_dma_fn) as i32, false);
+        a.cmp64_ri(Reg::Rax, -1);
+        a.jcc(Cc::E, slow_ret);
+        a.sub64_rr(Reg::R14, Reg::Rax);
+        a.xor32_rr(Reg::Rdx, Reg::Rdx);
+        a.ret();
+
+        a.bind(slow_ret);
+        a.mov32_ri(Reg::Rdx, 1);
+        a.ret();
+    }
+
     let bytes = a.finish().to_vec();
-    (bytes, exit_off, dispatch_off, uncompiled_off, mmio_read_off, mmio_write_off, l2_smc_off)
+    (
+        bytes,
+        exit_off,
+        dispatch_off,
+        uncompiled_off,
+        mmio_read_off,
+        mmio_write_off,
+        l2_smc_off,
+        l1_dma_off,
+    )
 }
 
 /// Compilation context options derived from CPU mode registers (`MSR`, `HID2`, `FPSCR`).
@@ -2576,7 +2615,7 @@ impl BlockCompiler {
         LowerOutcome::Continue
     }
 
-    /// Lowers `lmw` (opcode 46) for aligned big-endian MEM1 ranges.
+    /// Lowers `lmw` (opcode 46) for aligned big-endian MEM1 ranges (BAT and paged `dtlb_r`).
     fn lower_lmw(&mut self, pc: u32, prior_cycles: u32, inst: u32) -> LowerOutcome {
         if !self.cfg.big_endian || self.cfg.fast_mem1_mode == 0 || self.cfg.mem1_len < 4096 {
             return LowerOutcome::Fallback;
@@ -2588,9 +2627,40 @@ impl BlockCompiler {
         let bytes = count * 4;
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
         self.emit_ea_into_eax(inst, false, false, None);
-        self.emit_soft_mem1_check(bytes, false, slow_lbl);
-        self.a.test32_ri(Reg::Rcx, 3);
+        self.a.test32_ri(Reg::Rax, 3);
         self.a.jcc(Cc::Ne, slow_lbl);
+        let phys_ready = self.a.label();
+        if self.cfg.fast_mem1_mode == 2 {
+            let dtlb_lbl = self.a.label();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::Ns, dtlb_lbl);
+            self.emit_soft_mem1_check(bytes, false, slow_lbl);
+            self.a.jmp(phys_ready);
+
+            self.a.bind(dtlb_lbl);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shr32_ri(Reg::Rdx, 12);
+            self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rcx,
+                Reg::Rbp,
+                Reg::Rdx,
+                offset_of!(JitContext, dtlb_r) as i32,
+            );
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp32_ri(Reg::Rcx, (4096 - bytes) as i32);
+            self.a.jcc(Cc::A, slow_lbl);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rdx,
+                Reg::Rbp,
+                Reg::Rdx,
+                (offset_of!(JitContext, dtlb_r) + 4) as i32,
+            );
+            self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+            self.a.bind(phys_ready);
+        } else {
+            self.emit_soft_mem1_check(bytes, false, slow_lbl);
+        }
 
         // Use canonical `mem1_ptr` in `rdx` so `lmw` works identically with or without fastmem.
         self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
@@ -2607,7 +2677,8 @@ impl BlockCompiler {
         LowerOutcome::Continue
     }
 
-    /// Lowers `stmw` (opcode 47) for aligned big-endian MEM1 ranges within one 4 KiB page.
+    /// Lowers `stmw` (opcode 47) for aligned big-endian MEM1 ranges within one 4 KiB page
+    /// (both BAT MEM1 and paged `dtlb_w` clean non-code stacks such as `0x7Fxx_xxxx`).
     fn lower_stmw(&mut self, pc: u32, prior_cycles: u32, inst: u32) -> LowerOutcome {
         if !self.cfg.big_endian || self.cfg.fast_mem1_mode == 0 || self.cfg.mem1_len < 4096 {
             return LowerOutcome::Fallback;
@@ -2618,9 +2689,40 @@ impl BlockCompiler {
         let bytes = count * 4;
         let slow_lbl = self.make_slow_exit(pc, prior_cycles);
         self.emit_ea_into_eax(inst, false, false, None);
-        self.emit_soft_mem1_check(bytes, false, slow_lbl);
-        self.a.test32_ri(Reg::Rcx, 3);
+        self.a.test32_ri(Reg::Rax, 3);
         self.a.jcc(Cc::Ne, slow_lbl);
+        let phys_clean = self.a.label();
+
+        if self.cfg.fast_mem1_mode == 2 {
+            let bat_lbl = self.a.label();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::S, bat_lbl);
+
+            // Paged `dtlb_w` lookup: entries guarantee valid clean non-code 4 KiB MEM1 pages.
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shr32_ri(Reg::Rdx, 12);
+            self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rcx,
+                Reg::Rbp,
+                Reg::Rdx,
+                offset_of!(JitContext, dtlb_w) as i32,
+            );
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp32_ri(Reg::Rcx, (4096 - bytes) as i32);
+            self.a.jcc(Cc::A, slow_lbl);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rdx,
+                Reg::Rbp,
+                Reg::Rdx,
+                (offset_of!(JitContext, dtlb_w) + 4) as i32,
+            );
+            self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+            self.a.jmp(phys_clean);
+            self.a.bind(bat_lbl);
+        }
+
+        self.emit_soft_mem1_check(bytes, false, slow_lbl);
 
         self.a.mov32_rr(Reg::Rdx, Reg::Rcx);
         self.a.and32_ri(Reg::Rdx, 0xFFF);
@@ -2634,6 +2736,7 @@ impl BlockCompiler {
         self.a.test32_rr(Reg::Rax, Reg::Rax);
         self.a.jcc(Cc::Ne, slow_lbl);
 
+        self.a.bind(phys_clean);
         self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
         for (i, reg) in (start_reg..32).enumerate() {
             let disp = (i as i32) * 4;
@@ -4207,6 +4310,14 @@ impl BlockCompiler {
                         self.a.mov32_mr(Reg::Rdx, (idx * 4) as i32, Reg::Rax);
                         LowerOutcome::Continue
                     }
+                    spr::DMAL if self.cfg.supervisor => {
+                        let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                        self.gpr.load_into_scratch(&mut self.a, Reg::Rax, rs);
+                        self.a.call_m(Reg::Rbp, offset_of!(JitContext, l1_dma_tramp) as i32);
+                        self.a.test32_rr(Reg::Rdx, Reg::Rdx);
+                        self.a.jcc(Cc::Ne, slow_lbl);
+                        LowerOutcome::Continue
+                    }
                     spr::GQR0..=spr::GQR7 if self.cfg.supervisor && idx != spr::GQR0 => {
                         self.gpr.load_into_scratch(&mut self.a, Reg::Rax, rs);
                         self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
@@ -4330,8 +4441,8 @@ impl BlockCompiler {
         let mem1_len = self.cfg.mem1_len;
         let has_movbe = self.cfg.has_movbe;
 
-        // 0. Hardware-fastmem integer load fault stubs (compact call to permanent
-        //    `mmio_read_tramp`, which handles MMIO, Locked L1, and polymorphic MEM1).
+        // 0. Hardware-fastmem integer load fault stubs (inline 10-insn `dtlb_r` hit for
+        //    paged `0x7Fxx_xxxx` loads, else compact call to `mmio_read_tramp`).
         for stub in core::mem::take(&mut self.fastmem_load_stubs) {
             self.a.bind(stub.stub_label);
             if let Some((r_a, simm)) = stub.base_disp {
@@ -4341,6 +4452,50 @@ impl BlockCompiler {
                     self.a.lea32_rm(Reg::Rax, r_a, simm);
                 }
             }
+            let not_paged_r = self.a.label();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::S, not_paged_r);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shr32_ri(Reg::Rdx, 12);
+            self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rcx,
+                Reg::Rbp,
+                Reg::Rdx,
+                offset_of!(JitContext, dtlb_r) as i32,
+            );
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp32_ri(Reg::Rcx, (4096 - stub.size) as i32);
+            self.a.jcc(Cc::A, not_paged_r);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rdx,
+                Reg::Rbp,
+                Reg::Rdx,
+                (offset_of!(JitContext, dtlb_r) + 4) as i32,
+            );
+            self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+            self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+            match stub.size {
+                1 => self.a.movzx8_rm_sib(stub.r_rd, Reg::Rdx, Reg::Rcx),
+                2 => {
+                    self.a.movzx16_rm_sib(stub.r_rd, Reg::Rdx, Reg::Rcx);
+                    self.a.rol16_8(stub.r_rd);
+                    if stub.signed_half {
+                        self.a.movsx16_rr(stub.r_rd, stub.r_rd);
+                    }
+                }
+                _ => {
+                    if has_movbe {
+                        self.a.movbe32_rm_sib_disp(stub.r_rd, Reg::Rdx, Reg::Rcx, 0);
+                    } else {
+                        self.a.mov32_rm_sib(stub.r_rd, Reg::Rdx, Reg::Rcx);
+                        self.a.bswap32(stub.r_rd);
+                    }
+                }
+            }
+            self.a.jmp(stub.resume_label);
+
+            self.a.bind(not_paged_r);
             let kind = if stub.size == 2 && stub.signed_half { 6 } else { stub.size };
             self.a.mov32_ri(Reg::Rcx, kind);
             if stub.prior_cycles == 0 {
@@ -4531,9 +4686,50 @@ impl BlockCompiler {
                 self.a.jmp_m(Reg::Rbp, offset_of!(JitContext, exit_trampoline) as i32);
             }
 
-            // Not WGP: check whether this fault was a write to a ReadOnly MEM1 code page.
+            // Not WGP: check inline `dtlb_w` fast path first for paged MEM1 stores
+            // (`0x7Fxx_xxxx`, covering integer, FP, and PS stores in 10 instructions).
             self.a.bind(not_wgp_lbl);
-            self.a.mov32_rm(Reg::Rcx, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+            self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+            let not_paged_w = self.a.label();
+            self.a.test32_rr(Reg::Rax, Reg::Rax);
+            self.a.jcc(Cc::S, not_paged_w);
+            self.a.mov32_rr(Reg::Rdx, Reg::Rax);
+            self.a.shr32_ri(Reg::Rdx, 12);
+            self.a.and32_ri(Reg::Rdx, DTLB_MASK);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rcx,
+                Reg::Rbp,
+                Reg::Rdx,
+                offset_of!(JitContext, dtlb_w) as i32,
+            );
+            self.a.xor32_rr(Reg::Rcx, Reg::Rax);
+            self.a.cmp32_ri(Reg::Rcx, (4096 - size) as i32);
+            self.a.jcc(Cc::A, not_paged_w);
+            self.a.mov32_rm_sib_scale8_disp(
+                Reg::Rdx,
+                Reg::Rbp,
+                Reg::Rdx,
+                (offset_of!(JitContext, dtlb_w) + 4) as i32,
+            );
+            self.a.or32_rr(Reg::Rcx, Reg::Rdx);
+            self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
+            emit_store_payload_to_mem1(
+                &mut self.a,
+                Reg::Rdx,
+                Reg::Rcx,
+                offset_of!(JitContext, mem1_ptr) as i32,
+                stub.kind,
+                stub.slow_label,
+                has_movbe,
+            );
+            if stub.update {
+                self.a.mov32_rm(Reg::Rax, Reg::Rbp, offset_of!(JitContext, smc_phys) as i32);
+            }
+            self.a.jmp(stub.resume_label);
+
+            // Not paged `dtlb_w`: check whether this fault was a write to a ReadOnly MEM1 code page.
+            self.a.bind(not_paged_w);
+            self.a.mov32_rr(Reg::Rcx, Reg::Rax);
             // Translate BAT (`fast_mem1_mode == 2`): 0x8000_0000 / 0xC000_0000 -> phys.
             self.a.and32_ri(Reg::Rcx, 0xBFFF_FFFF);
             self.a.add32_ri(Reg::Rcx, 0x8000_0000u32 as i32);

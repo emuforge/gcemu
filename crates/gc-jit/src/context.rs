@@ -282,8 +282,8 @@ pub static FP_CONSTS: FpConsts = FpConsts {
 };
 
 /// Target capacity (in bytes) of the inline Write Gather Pipe staging buffer
-/// (`128 x 32-byte` GX vertex bursts = 4 KiB) before flushing out to `Bus`.
-pub const WGP_STAGING_CAP: usize = 4096;
+/// (`512 x 32-byte` GX vertex bursts = 16 KiB) before flushing out to `Bus`.
+pub const WGP_STAGING_CAP: usize = 16384;
 /// Backing size of [`JitContext::wgp_buf`] (includes 32-byte tail headroom so an
 /// 8-byte store right below `wgp_limit` never overflows).
 pub const WGP_STAGING_BUF_LEN: usize = WGP_STAGING_CAP + 32;
@@ -309,8 +309,8 @@ impl DispatchEntry {
     }
 }
 
-/// Number of entries in the JIT's direct-mapped software DTLB caches (256 x 4 KiB = 1 MiB).
-pub const DTLB_LEN: usize = 256;
+/// Number of entries in the JIT's direct-mapped software DTLB caches (2048 x 4 KiB = 8 MiB).
+pub const DTLB_LEN: usize = 2048;
 /// Bitmask for indexing [`DTLB_LEN`].
 pub const DTLB_MASK: u32 = (DTLB_LEN as u32) - 1;
 /// Invalid virtual-page tag sentinel (`0xFFFF_FFFF`, never matches `ea & 0xFFFF_F000`).
@@ -427,6 +427,8 @@ pub struct JitContext {
     pub mmio_write_tramp: *const u8,
     /// Permanent helper trampoline performing Level-2 `word_bitmap` SMC check.
     pub l2_smc_tramp: *const u8,
+    /// Permanent ABI trampoline executing `mtspr DMA_L` Locked L1 DMA inline.
+    pub l1_dma_tramp: *const u8,
     /// Pointer to `Gekko::locked_l1[0]` (16 KiB) when `HID2.LCE == 1` and mapped, else null.
     pub locked_l1_ptr: *mut u8,
     /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMIO read helper.
@@ -437,6 +439,8 @@ pub struct JitContext {
     pub mmu_read_fn: *const (),
     /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` MMU write helper.
     pub mmu_write_fn: *const (),
+    /// Monomorphized `unsafe extern "C" fn(*mut JitContext, u32, u32, u64) -> u64` Locked L1 DMA helper.
+    pub l1_dma_fn: *const (),
     /// Embedded 16-byte aligned SSE2/AVX FP constant table directly addressable off `RBP`.
     pub fp_consts: FpConsts,
     /// Inline 4 KiB (+32B headroom) Write Gather Pipe staging buffer (drained into `Bus`).
@@ -504,11 +508,13 @@ impl Default for JitContext {
             mmio_read_tramp: core::ptr::null(),
             mmio_write_tramp: core::ptr::null(),
             l2_smc_tramp: core::ptr::null(),
+            l1_dma_tramp: core::ptr::null(),
             locked_l1_ptr: core::ptr::null_mut(),
             mmio_read_fn: core::ptr::null(),
             mmio_write_fn: core::ptr::null(),
             mmu_read_fn: core::ptr::null(),
             mmu_write_fn: core::ptr::null(),
+            l1_dma_fn: core::ptr::null(),
             fp_consts: FP_CONSTS,
             wgp_buf: [0; WGP_STAGING_BUF_LEN],
             dtlb_r: [[DTLB_INVALID, 0]; DTLB_LEN],

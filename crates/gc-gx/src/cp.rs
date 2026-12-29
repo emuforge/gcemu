@@ -993,6 +993,35 @@ impl CpState {
         self.refresh_watermarks();
     }
 
+    /// Advances the linked CP FIFO write pointer by `n_bursts` 32-byte WGP bursts
+    /// in O(1), refreshing watermarks once at the end.
+    pub fn notify_wgp_bursts(&mut self, n_bursts: usize) {
+        if n_bursts == 0 || (self.ctrl & ctrl_bits::GP_LINK_ENABLE) == 0 {
+            return;
+        }
+        let bytes = (n_bursts as u32).wrapping_mul(32);
+        if self.fifo_write_ptr <= self.fifo_end {
+            let avail_to_end = self.fifo_end.wrapping_sub(self.fifo_write_ptr);
+            if bytes <= avail_to_end {
+                self.fifo_write_ptr = self.fifo_write_ptr.wrapping_add(bytes) & CP_ADDR_MASK;
+            } else if bytes == avail_to_end.wrapping_add(32) {
+                self.fifo_write_ptr = self.fifo_base;
+            } else {
+                for _ in 0..n_bursts {
+                    if self.fifo_write_ptr == self.fifo_end {
+                        self.fifo_write_ptr = self.fifo_base;
+                    } else {
+                        self.fifo_write_ptr = self.fifo_write_ptr.wrapping_add(32) & CP_ADDR_MASK;
+                    }
+                }
+            }
+        } else {
+            self.fifo_write_ptr = self.fifo_write_ptr.wrapping_add(bytes) & CP_ADDR_MASK;
+        }
+        self.fifo_rw_distance = self.fifo_rw_distance.wrapping_add(bytes);
+        self.refresh_watermarks();
+    }
+
     /// Returns `PiIrq::CP` if `GP_READ_ENABLE` is set and any enabled CP
     /// interrupt condition is asserted.
     #[must_use]

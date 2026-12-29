@@ -1094,10 +1094,7 @@ impl Bus for CoreBus<'_, '_> {
 
             if linked {
                 let n_bursts = chunk / 32;
-                let cp = &mut self.gx.gx_state_mut().cp;
-                for _ in 0..n_bursts {
-                    cp.notify_wgp_burst();
-                }
+                self.gx.gx_state_mut().cp.notify_wgp_bursts(n_bursts);
             }
             offset += chunk;
         }

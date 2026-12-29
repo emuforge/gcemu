@@ -2006,11 +2006,43 @@ impl BlockCompiler {
                 return LowerOutcome::Continue;
             }
             26 if self.fp_arith_fast_now() => {
-                // frsqrte
+                // frsqrte: inline positive normals + `+0.0`/`-0.0` (when `FPSCR.ZE == 0`) + `+Inf`.
                 let xb = self.fpr.lock_read(&mut self.a, fb, &fpr_nu, Reg::Rdx);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                let special_lbl = self.a.label();
+                let done_lbl = self.a.label();
                 self.a.movq_rx(Reg::Rax, xb);
-                self.emit_approx_rsqrt_normal(slow_lbl);
+                self.emit_approx_rsqrt_normal(special_lbl);
+                self.a.jmp(done_lbl);
+
+                self.a.bind(special_lbl);
+                // Reload original bits (`emit_approx_rsqrt_normal` preserves `rax` on branch).
+                let check_inf_lbl = self.a.label();
+                self.a.mov64_rr(Reg::Rcx, Reg::Rax);
+                self.a.add64_rr(Reg::Rcx, Reg::Rcx); // clear sign bit
+                self.a.jcc(Cc::Ne, check_inf_lbl);
+                // `+0.0` -> `+Inf`, `-0.0` -> `-Inf` (sets `ZX | FX`, clears `FI | FR`).
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.test32_ri(Reg::Rdx, fpscr_bits::ZE);
+                self.a.jcc(Cc::Ne, slow_lbl);
+                self.a.and32_ri(Reg::Rdx, !(fpscr_bits::FI | fpscr_bits::FR));
+                self.a.or32_ri(Reg::Rdx, fpscr_bits::ZX | fpscr_bits::FX);
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rdx);
+                self.a.mov64_ri(Reg::Rcx, 0x7FF0_0000_0000_0000);
+                self.a.or64_rr(Reg::Rax, Reg::Rcx);
+                self.a.jmp(done_lbl);
+
+                self.a.bind(check_inf_lbl);
+                self.a.mov64_ri(Reg::Rcx, 0x7FF0_0000_0000_0000);
+                self.a.cmp64_rr(Reg::Rax, Reg::Rcx);
+                self.a.jcc(Cc::Ne, slow_lbl);
+                // `+Inf` -> `+0.0` (clears `FI | FR`).
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.and32_ri(Reg::Rdx, !(fpscr_bits::FI | fpscr_bits::FR));
+                self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, fpscr) as i32, Reg::Rdx);
+                self.a.xor32_rr(Reg::Rax, Reg::Rax);
+
+                self.a.bind(done_lbl);
                 self.a.movq_xr(Xmm::Xmm0, Reg::Rax);
                 let xd = self.fpr.lock_read_write(&mut self.a, fd, &fpr_nu, Reg::Rdx);
                 self.a.movsd_rr(xd, Xmm::Xmm0);

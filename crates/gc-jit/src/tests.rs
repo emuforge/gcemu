@@ -2766,3 +2766,91 @@ fn differential_mtfsfi_fctiw_all_rn_and_mtfsf_match_interpreter() {
         );
     }
 }
+
+#[test]
+fn differential_paged_stmw_lmw_l1_dma_and_frsqrte_specials_match_interpreter() {
+    let mut cpu = Gekko::new();
+    let mut bus = JitTestBus::new(0x0040_0000);
+    cpu.msr = msr_bits::FP | msr_bits::IR | msr_bits::DR;
+    cpu.spr[spr::HID2] = gc_cpu::regs::hid2_bits::LCE;
+    cpu.spr[spr::IBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::IBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT0U] = 0x8000_01FE;
+    cpu.spr[spr::DBAT0L] = 0x0000_0002;
+    cpu.spr[spr::DBAT2U] = 0xE000_0002;
+    cpu.spr[spr::DBAT2L] = 0xE000_0002;
+    cpu.rebuild_bats();
+
+    // Map 0x7FC0_0000 -> phys 0x0010_0000 (R/W) via SR7 + SDR1 page table.
+    let vsid = 7u32;
+    cpu.sr[7] = vsid;
+    cpu.spr[spr::SDR1] = 0x0002_0000;
+    cpu.update_sdr1();
+    let ea = 0x7FC0_0000u32;
+    let page_idx = (ea >> 12) & 0xFFFF;
+    let api = (ea >> 22) & 0x3F;
+    let hash = (vsid ^ page_idx) & 0x3FF;
+    let pte_addr = 0x0002_0000 + (hash << 6);
+    bus.write32(pte_addr, 0x8000_0000 | (vsid << 7) | api, 0);
+    bus.write32(pte_addr + 4, 0x0010_0000 | 0x182, 0);
+
+    // Seed MEM1 source block at 0x0012_0000 for L1 DMA round-trip.
+    for i in 0..8u32 {
+        bus.write32(0x0012_0000 + i * 4, 0x1122_3300 + i, 0);
+    }
+
+    cpu.gpr[3] = ea;
+    cpu.gpr[4] = 0x0012_0000; // DMA_U: mem_addr=0x0012_0000, len_u=0
+    cpu.gpr[5] = 0xE000_0000 | (1 << 4) | (1 << 2) | (1 << 1); // DMA_L: lc=0, load_to_lc=1, 1 block (32B), trigger=1
+    cpu.gpr[6] = 0x0012_0100; // DMA_U dest=0x0012_0100
+    cpu.gpr[7] = 0xE000_0000 | (1 << 2) | (1 << 1); // DMA_L: lc=0, store_to_mem, 1 block, trigger=1
+    cpu.gpr[28] = 0xDEAD_0028;
+    cpu.gpr[29] = 0xDEAD_0029;
+    cpu.gpr[30] = 0xDEAD_0030;
+    cpu.gpr[31] = 0xDEAD_0031;
+    cpu.fpr[1].ps0 = 0.0_f64.to_bits();
+    cpu.fpr[2].ps0 = (-0.0_f64).to_bits();
+    cpu.fpr[3].ps0 = f64::INFINITY.to_bits();
+    cpu.fpr[4].ps0 = 4.0_f64.to_bits();
+
+    let mtspr = |spr_idx: u32, rs: u32| -> u32 {
+        let enc = ((spr_idx & 0x1F) << 5) | ((spr_idx >> 5) & 0x1F);
+        (31 << 26) | (rs << 21) | (enc << 11) | (467 << 1)
+    };
+    let frsqrte = |fd: u32, fb: u32| -> u32 { (63 << 26) | (fd << 21) | (fb << 11) | (26 << 1) };
+
+    let prog = [
+        // Warm dtlb_r & dtlb_w on 0x7FC0_0000 then exercise paged stmw/lmw!
+        d_form(36, 28, 3, 0),    // stw r28, 0(r3)
+        d_form(47, 28, 3, 0x40), // stmw r28, 0x40(r3)
+        d_form(14, 28, 0, 0),    // li r28, 0
+        d_form(14, 29, 0, 0),    // li r29, 0
+        d_form(14, 30, 0, 0),    // li r30, 0
+        d_form(14, 31, 0, 0),    // li r31, 0
+        d_form(46, 28, 3, 0x40), // lmw r28, 0x40(r3)
+        // Inline mtspr DMA_L: MEM1 -> L1, then L1 -> MEM1!
+        mtspr(spr::DMAU as u32, 4),
+        mtspr(spr::DMAL as u32, 5),
+        mtspr(spr::DMAU as u32, 6),
+        mtspr(spr::DMAL as u32, 7),
+        // Inline frsqrte on +0.0, -0.0, +Inf, and normal 4.0
+        frsqrte(10, 1),
+        frsqrte(11, 2),
+        frsqrte(12, 3),
+        frsqrte(13, 4),
+        i_form(0, false, false),
+    ];
+    bus.write_code(0x1000, &prog);
+    cpu.pc = 0x8000_1000;
+
+    let mut jit = GekkoJit::new();
+    jit.run_checked(&mut cpu, &mut bus, 120)
+        .expect("paged stmw/lmw, inline DMA_L, and frsqrte specials must match interpreter");
+    assert_eq!(cpu.gpr[28], 0xDEAD_0028);
+    assert_eq!(cpu.gpr[31], 0xDEAD_0031);
+    assert_eq!(bus.read32(0x0012_0100, 0).0, 0x1122_3300);
+    assert_eq!(bus.read32(0x0012_011C, 0).0, 0x1122_3307);
+    assert!(cpu.fpr[10].ps0_f64().is_infinite() && cpu.fpr[10].ps0_f64().is_sign_positive());
+    assert!(cpu.fpr[11].ps0_f64().is_infinite() && cpu.fpr[11].ps0_f64().is_sign_negative());
+    assert_eq!(cpu.fpr[12].ps0, 0);
+}

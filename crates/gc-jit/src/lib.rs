@@ -395,23 +395,39 @@ unsafe extern "C" fn jit_mmu_read<B: Bus>(
         Translation::Mapped { phys, .. } => phys,
         _ => return u64::MAX,
     };
-    let mem1 = bus.mem1();
-    let p = phys as usize;
-    if p + size > mem1.len() {
-        return u64::MAX;
-    }
-    if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
-        && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1.len()
-    {
-        let idx = ((ea >> 12) & context::DTLB_MASK) as usize;
-        ctx.dtlb_r[idx] = [ea & 0xFFFF_F000, phys & 0xFFFF_F000];
-    }
-    let val = match kind {
-        1 => u32::from(mem1[p]),
-        2 => u32::from(u16::from_be_bytes([mem1[p], mem1[p + 1]])),
-        6 => u16::from_be_bytes([mem1[p], mem1[p + 1]]) as i16 as i32 as u32,
-        _ => u32::from_be_bytes([mem1[p], mem1[p + 1], mem1[p + 2], mem1[p + 3]]),
+    let (val, mem1_len) = {
+        let mem1 = bus.mem1();
+        let p = phys as usize;
+        if p + size > mem1.len() {
+            return u64::MAX;
+        }
+        let v = match kind {
+            1 => u32::from(mem1[p]),
+            2 => u32::from(u16::from_be_bytes([mem1[p], mem1[p + 1]])),
+            6 => u16::from_be_bytes([mem1[p], mem1[p + 1]]) as i16 as i32 as u32,
+            _ => u32::from_be_bytes([mem1[p], mem1[p + 1], mem1[p + 2], mem1[p + 3]]),
+        };
+        (v, mem1.len())
     };
+    if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+        && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1_len
+    {
+        let va_page = ea & 0xFFFF_F000;
+        let phys_page = phys & 0xFFFF_F000;
+        let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
+        ctx.dtlb_r[idx] = [va_page, phys_page];
+        let page = (phys_page >> 12) as usize;
+        // SAFETY: `ctx.code_pages_ptr` points to `SmcBitmap::code_pages` (`MEM1_PAGES` bytes).
+        let has_code = page < MEM1_PAGES && unsafe { *ctx.code_pages_ptr.add(page) } != 0;
+        if !has_code
+            && matches!(
+                cpu.translate(bus, ea, AccessKind::Write),
+                Translation::Mapped { phys: wp, .. } if (wp & 0xFFFF_F000) == phys_page
+            )
+        {
+            ctx.dtlb_w[idx] = [va_page, phys_page];
+        }
+    }
     u64::from(val)
 }
 
@@ -465,8 +481,11 @@ unsafe extern "C" fn jit_mmu_write<B: Bus>(
     if (ctx.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
         && ((phys & 0xFFFF_F000) as usize) + 4096 <= mem1.len()
     {
-        let idx = ((ea >> 12) & context::DTLB_MASK) as usize;
-        ctx.dtlb_w[idx] = [ea & 0xFFFF_F000, phys & 0xFFFF_F000];
+        let va_page = ea & 0xFFFF_F000;
+        let phys_page = phys & 0xFFFF_F000;
+        let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
+        ctx.dtlb_r[idx] = [va_page, phys_page];
+        ctx.dtlb_w[idx] = [va_page, phys_page];
     }
     let val = ctx.mmio_val;
     match sz {
@@ -482,6 +501,49 @@ unsafe extern "C" fn jit_mmu_write<B: Bus>(
         }
     }
     0
+}
+
+/// Direct C-ABI Locked L1 Cache DMA helper invoked from `mtspr DMA_L` (`l1_dma_tramp`).
+///
+/// If the DMA targets MEM1 (`L1 -> MEM1`) and overlaps any compiled JIT code page,
+/// returns `u64::MAX` without modifying state so the caller falls back cleanly for
+/// full SMC invalidation; otherwise executes the DMA inline and returns its bus cost.
+#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+unsafe extern "C" fn jit_l1_dma<B: Bus>(
+    ctx_ptr: *mut JitContext,
+    val: u32,
+    _unused: u32,
+    _now: u64,
+) -> u64 {
+    // SAFETY: `ctx_ptr`, `ctx.cpu_ptr`, and `ctx.bus_ptr` are valid and exclusively
+    // borrowed for the synchronous duration of `run_slice_native`.
+    let ctx = unsafe { &mut *ctx_ptr };
+    // SAFETY: `ctx.cpu_ptr` points to `&mut Gekko` for this slice.
+    let cpu = unsafe { &mut *ctx.cpu_ptr.cast::<Gekko>() };
+    // SAFETY: `ctx.bus_ptr` points to `&mut B` for this slice.
+    let bus = unsafe { &mut *ctx.bus_ptr.cast::<B>() };
+
+    let req = gc_cpu::regs::L1DmaRequest::from_regs(cpu.spr[spr::DMAU], val);
+    if !req.trigger {
+        cpu.spr[spr::DMAL] = val;
+        return 0;
+    }
+    let total_bytes = (req.num_blocks as usize) * 32;
+    if !req.load_to_lc {
+        // Check whether any destination MEM1 page carries compiled JIT code.
+        let phys_base = (req.mem_addr & 0x01FF_FFFF) as usize;
+        let start_page = phys_base >> 12;
+        let end_page = (phys_base + total_bytes.saturating_sub(1)) >> 12;
+        for p in start_page..=end_page {
+            // SAFETY: `ctx.code_pages_ptr` points to `SmcBitmap::code_pages` (`MEM1_PAGES` bytes).
+            if p < MEM1_PAGES && unsafe { *ctx.code_pages_ptr.add(p) } != 0 {
+                return u64::MAX;
+            }
+        }
+    }
+    cpu.spr[spr::DMAL] = val;
+    cpu.execute_l1_dma(bus);
+    u64::from(cpu.take_pending_bus_cost())
 }
 
 /// CPU execution mode flags governing native code generation for a basic block.
@@ -560,6 +622,8 @@ pub struct GekkoJit {
     pending_unprotect: Vec<usize>,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     need_unprotect_all: bool,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    last_mmu_mode: u32,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_cycle: u64,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
@@ -643,6 +707,7 @@ impl GekkoJit {
                 protected_pages: Box::new([false; MEM1_PAGES]),
                 pending_unprotect: Vec::new(),
                 need_unprotect_all: false,
+                last_mmu_mode: u32::MAX,
                 tb_anchor_cycle: u64::MAX,
                 tb_anchor_val: 0,
                 tb_anchor_valid: false,
@@ -659,6 +724,7 @@ impl GekkoJit {
                     mmio_read_off,
                     mmio_write_off,
                     l2_smc_off,
+                    l1_dma_off,
                 ) = emit_x64_trampolines();
                 #[cfg(target_arch = "aarch64")]
                 let (
@@ -669,9 +735,19 @@ impl GekkoJit {
                     mmio_read_off,
                     mmio_write_off,
                     l2_smc_off,
+                    l1_dma_off,
                 ) = {
                     let (b, o) = emit_a64_trampolines();
-                    (b, o.exit, o.dispatch, o.uncompiled, o.mmio_read, o.mmio_write, o.l2_smc)
+                    (
+                        b,
+                        o.exit,
+                        o.dispatch,
+                        o.uncompiled,
+                        o.mmio_read,
+                        o.mmio_write,
+                        o.l2_smc,
+                        0usize,
+                    )
                 };
 
                 if let Some(base) = parts.memory.push(&bytes) {
@@ -691,6 +767,7 @@ impl GekkoJit {
                     jit.ctx.mmio_read_tramp = base.wrapping_add(mmio_read_off);
                     jit.ctx.mmio_write_tramp = base.wrapping_add(mmio_write_off);
                     jit.ctx.l2_smc_tramp = base.wrapping_add(l2_smc_off);
+                    jit.ctx.l1_dma_tramp = base.wrapping_add(l1_dma_off);
                     jit.trampolines = Some(tramp);
                     jit.code = Some(parts);
                 }
@@ -1460,6 +1537,7 @@ impl GekkoJit {
         self.ctx.mmio_write_fn = jit_mmio_write::<B> as *const ();
         self.ctx.mmu_read_fn = jit_mmu_read::<B> as *const ();
         self.ctx.mmu_write_fn = jit_mmu_write::<B> as *const ();
+        self.ctx.l1_dma_fn = jit_l1_dma::<B> as *const ();
         self.sync_tb_anchor(cpu);
         let mem1 = bus.mem1_mut();
         let mem1_ptr = mem1.as_mut_ptr();
@@ -1565,10 +1643,11 @@ impl GekkoJit {
                 }
                 self.ctx.locked_l1_ptr =
                     if l1_enabled { locked_l1_base_ptr } else { core::ptr::null_mut() };
-                let prev_mode = self.ctx.mode;
                 self.ctx.fast_mem1_mode = f.fast_mem1_mode;
                 self.ctx.mode = m;
-                if m != prev_mode {
+                let mmu_mode = (cpu.msr & (msr_bits::DR | msr_bits::PR)) | (f.fast_mem1_mode << 16);
+                if mmu_mode != self.last_mmu_mode {
+                    self.last_mmu_mode = mmu_mode;
                     self.clear_dtlb();
                 }
                 (m, f)
@@ -1694,7 +1773,7 @@ impl GekkoJit {
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
                         self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
-                        self.warm_dtlb_from_cpu(cpu);
+                        self.warm_dtlb_from_cpu(cpu, bus);
                         cached_mode = None;
                         self.sync_tb_anchor(cpu);
                     }
@@ -1745,18 +1824,28 @@ impl GekkoJit {
     }
 
     #[inline]
-    fn warm_dtlb_from_cpu(&mut self, cpu: &mut Gekko) {
+    fn warm_dtlb_from_cpu<B: Bus>(&mut self, cpu: &mut Gekko, bus: &mut B) {
         if let Some((va_page, phys_page, is_write)) = cpu.take_last_paged_dtlb()
             && (cpu.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
         {
             let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
+            let page = (phys_page >> 12) as usize;
+            let has_code = page >= MEM1_PAGES || self.smc.code_pages[page] != 0;
             if is_write {
-                let page = (phys_page >> 12) as usize;
-                if page < MEM1_PAGES && self.smc.code_pages[page] == 0 {
+                if !has_code {
+                    self.ctx.dtlb_r[idx] = [va_page, phys_page];
                     self.ctx.dtlb_w[idx] = [va_page, phys_page];
                 }
             } else {
                 self.ctx.dtlb_r[idx] = [va_page, phys_page];
+                if !has_code
+                    && matches!(
+                        cpu.translate(bus, va_page, AccessKind::Write),
+                        Translation::Mapped { phys: wp, .. } if (wp & 0xFFFF_F000) == phys_page
+                    )
+                {
+                    self.ctx.dtlb_w[idx] = [va_page, phys_page];
+                }
             }
         }
     }

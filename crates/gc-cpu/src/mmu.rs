@@ -635,6 +635,41 @@ impl Gekko {
             return;
         }
         let total_bytes = (req.num_blocks as usize) * 32;
+        let lc_idx = (req.lc_addr as usize) & (LOCKED_L1_SIZE - 1);
+        let mem_off = req.mem_addr as usize;
+        if lc_idx + total_bytes <= LOCKED_L1_SIZE
+            && mem_off.checked_add(total_bytes).is_some_and(|e| e <= bus.mem1().len())
+        {
+            if req.load_to_lc {
+                if bus.fastmem_locked_l1().is_some() {
+                    let mut tmp = [0u8; 4096];
+                    tmp[..total_bytes].copy_from_slice(&bus.mem1()[mem_off..mem_off + total_bytes]);
+                    if let Some(l1_mut) = bus.fastmem_locked_l1_mut() {
+                        l1_mut[lc_idx..lc_idx + total_bytes].copy_from_slice(&tmp[..total_bytes]);
+                    }
+                } else {
+                    self.locked_l1[lc_idx..lc_idx + total_bytes]
+                        .copy_from_slice(&bus.mem1()[mem_off..mem_off + total_bytes]);
+                }
+            } else {
+                if bus.fastmem_locked_l1().is_some() {
+                    let mut tmp = [0u8; 4096];
+                    if let Some(l1) = bus.fastmem_locked_l1() {
+                        tmp[..total_bytes].copy_from_slice(&l1[lc_idx..lc_idx + total_bytes]);
+                    }
+                    bus.mem1_mut()[mem_off..mem_off + total_bytes]
+                        .copy_from_slice(&tmp[..total_bytes]);
+                } else {
+                    bus.mem1_mut()[mem_off..mem_off + total_bytes]
+                        .copy_from_slice(&self.locked_l1[lc_idx..lc_idx + total_bytes]);
+                }
+                let phys_base = req.mem_addr & 0x01FF_FFFF;
+                self.icache.invalidate_range(phys_base, total_bytes as u32);
+                self.record_jit_inval_range(phys_base, total_bytes as u32);
+            }
+            self.spr[spr::DMAL] &= !(1 << 1);
+            return;
+        }
         if req.load_to_lc {
             // Memory -> Locked L1
             let mut offset = 0usize;
@@ -642,7 +677,7 @@ impl Gekko {
                 let (word, cost) =
                     bus.read32(req.mem_addr.wrapping_add(offset as u32), self.cycles);
                 self.pending_bus_cost = self.pending_bus_cost.saturating_add(cost);
-                let lc_idx = ((req.lc_addr as usize).wrapping_add(offset)) & (LOCKED_L1_SIZE - 1);
+                let lc_off = ((req.lc_addr as usize).wrapping_add(offset)) & (LOCKED_L1_SIZE - 1);
                 let bytes = word.to_be_bytes();
                 let l1 = if let Some(l) = bus.fastmem_locked_l1_mut() {
                     l
@@ -650,7 +685,7 @@ impl Gekko {
                     &mut *self.locked_l1
                 };
                 for (i, &b) in bytes.iter().enumerate() {
-                    l1[(lc_idx + i) & (LOCKED_L1_SIZE - 1)] = b;
+                    l1[(lc_off + i) & (LOCKED_L1_SIZE - 1)] = b;
                 }
                 offset += 4;
             }
@@ -658,14 +693,14 @@ impl Gekko {
             // Locked L1 -> Memory
             let mut offset = 0usize;
             while offset < total_bytes {
-                let lc_idx = ((req.lc_addr as usize).wrapping_add(offset)) & (LOCKED_L1_SIZE - 1);
+                let lc_off = ((req.lc_addr as usize).wrapping_add(offset)) & (LOCKED_L1_SIZE - 1);
                 let word = {
                     let l1 = bus.fastmem_locked_l1().unwrap_or(&*self.locked_l1);
                     u32::from_be_bytes([
-                        l1[lc_idx],
-                        l1[(lc_idx + 1) & (LOCKED_L1_SIZE - 1)],
-                        l1[(lc_idx + 2) & (LOCKED_L1_SIZE - 1)],
-                        l1[(lc_idx + 3) & (LOCKED_L1_SIZE - 1)],
+                        l1[lc_off],
+                        l1[(lc_off + 1) & (LOCKED_L1_SIZE - 1)],
+                        l1[(lc_off + 2) & (LOCKED_L1_SIZE - 1)],
+                        l1[(lc_off + 3) & (LOCKED_L1_SIZE - 1)],
                     ])
                 };
                 let cost = bus.write32(req.mem_addr.wrapping_add(offset as u32), word, self.cycles);
@@ -678,6 +713,12 @@ impl Gekko {
         }
         // Clear trigger bit once transfer completes.
         self.spr[spr::DMAL] &= !(1 << 1);
+    }
+
+    /// Takes and resets the accumulated bus wait-state cost from inline JIT helpers.
+    #[inline]
+    pub fn take_pending_bus_cost(&mut self) -> Cost {
+        core::mem::take(&mut self.pending_bus_cost)
     }
 
     /// Fetches a 32-bit big-endian instruction word at effective address `ea`.
