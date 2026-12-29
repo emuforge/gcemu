@@ -1746,8 +1746,13 @@ impl BlockCompiler {
                 self.a.and32_const(X2, X2, !msr_bits::SRR1_MASK, X16);
                 self.a.orr32(X0, X0, X2);
                 self.a.and32_const(X0, X0, !msr_bits::POW, X16);
+                let fp_ok = self.a.label();
                 self.a.tst32_const(X0, msr_bits::FE0 | msr_bits::FE1, X16);
+                self.a.b_cond(Cond::Eq, fp_ok);
+                self.a.ldr32(X16, R_CTX, off!(fpscr));
+                self.a.tst32_const(X16, fpscr_bits::FEX, X17);
                 self.a.b_cond(Cond::Ne, slow_lbl);
+                self.a.bind(fp_ok);
                 self.a.str32(X0, R_CTX, off!(msr));
                 self.a.ldr32(X2, X1, (spr::SRR0 * 4) as u32);
                 self.a.and32_const(X2, X2, !3, X16);
@@ -2292,8 +2297,13 @@ impl BlockCompiler {
                 let mode_or_irq = self.a.label();
                 let store_lbl = self.a.label();
                 self.gpr.load_into_scratch(&mut self.a, X0, rs);
+                let fp_ok = self.a.label();
                 self.a.tst32_const(X0, msr_bits::FE0 | msr_bits::FE1, X16);
+                self.a.b_cond(Cond::Eq, fp_ok);
+                self.a.ldr32(X16, R_CTX, off!(fpscr));
+                self.a.tst32_const(X16, fpscr_bits::FEX, X17);
                 self.a.b_cond(Cond::Ne, slow_lbl);
+                self.a.bind(fp_ok);
                 self.a.ldr32(X1, R_CTX, off!(msr));
                 self.a.eor32(X1, X1, X0);
                 self.a.tst32_const(X1, !(msr_bits::EE | msr_bits::RI), X16);
@@ -2477,7 +2487,6 @@ impl BlockCompiler {
                 self.a.tbz(X16, hid0_bits::DCE.trailing_zeros(), slow_lbl);
                 self.emit_soft_mem1_check(32, slow_lbl);
                 self.a.and32_const(X1, X1, !31, X16);
-                self.emit_code_page_check(X1, slow_lbl);
                 self.a.ldr64(X2, R_CTX, off!(mem1_ptr));
                 self.a.add64_uxtw(X2, X2, X1, 0);
                 self.a.stp64(ZR, ZR, X2, 0);

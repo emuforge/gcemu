@@ -43,6 +43,8 @@ struct CliOptions {
     trace: bool,
     osreport: bool,
     state_roundtrip: bool,
+    auto_input: bool,
+    diagnose: bool,
     expect_pass: Option<String>,
     fail_pattern: Option<String>,
     json: bool,
@@ -67,6 +69,8 @@ impl Default for CliOptions {
             trace: false,
             osreport: false,
             state_roundtrip: false,
+            auto_input: false,
+            diagnose: false,
             expect_pass: None,
             fail_pattern: None,
             json: false,
@@ -255,6 +259,8 @@ fn parse_args(args: &[String]) -> Result<Option<CliOptions>, String> {
             "--trace" => opts.trace = true,
             "--osreport" => opts.osreport = true,
             "--state-roundtrip" => opts.state_roundtrip = true,
+            "--auto-input" => opts.auto_input = true,
+            "--diagnose" => opts.diagnose = true,
             "--json" => opts.json = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown option: {other}"));
@@ -466,8 +472,11 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
         }
     }
 
-    let pads =
+    let mut pads =
         [PadInput::connected(), PadInput::default(), PadInput::default(), PadInput::default()];
+    if opts.diagnose {
+        machine.jit.set_fallback_profiling(true);
+    }
     let roundtrip_frame =
         if opts.state_roundtrip && opts.frames > 0 { Some((opts.frames / 2).max(1)) } else { None };
 
@@ -490,6 +499,21 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
     let mut last_sample_rate = machine.dsp.sample_rate();
 
     for frame_idx in 1..=opts.frames {
+        if opts.auto_input {
+            pads[0] = PadInput::connected();
+            if let Some(first) = first_non_black_frame
+                && let Some(time) = frame_idx.checked_sub(first + 240)
+            {
+                let (turn, at) = (time / 100, time % 100);
+                if at < 10 {
+                    if turn.is_multiple_of(2) {
+                        pads[0].buttons |= gc_types::pad_buttons::START;
+                    } else {
+                        pads[0].buttons |= gc_types::pad_buttons::A;
+                    }
+                }
+            }
+        }
         let res = machine.step_frame(&pads);
         total_audio_samples += res.audio_samples;
         total_cycles += res.cycles;
@@ -739,6 +763,46 @@ fn run_session(opts: &CliOptions) -> Result<(), String> {
             println!("OSReport ({} lines):", reports.len());
             for line in &reports {
                 println!("  {line}");
+            }
+        }
+    }
+
+    if opts.diagnose && !opts.json {
+        println!(
+            "DIAG CPU: pc=0x{:08X} lr=0x{:08X} ctr=0x{:08X} cr=0x{:08X} msr=0x{:08X} srr0=0x{:08X} srr1=0x{:08X} dar=0x{:08X} dsisr=0x{:08X}",
+            machine.cpu.pc,
+            machine.cpu.spr[gc_core::boot::LR_SPR_INDEX],
+            machine.cpu.spr[9],
+            machine.cpu.cr,
+            machine.cpu.msr,
+            machine.cpu.spr[26],
+            machine.cpu.spr[27],
+            machine.cpu.spr[19],
+            machine.cpu.spr[18],
+        );
+        println!(
+            "DIAG PI: cause=0x{:08X} mask=0x{:08X} reset=0x{:08X} | VI: ctrl=0x{:04X} xfb=0x{:08X} | DSP: ctrl=0x{:04X} lle_pc=0x{:04X} lle_sr=0x{:04X} lle_cr=0x{:04X}",
+            machine.bus.pi.cause,
+            machine.bus.pi.mask,
+            machine.bus.pi.reset_code,
+            machine.bus.vi.control,
+            machine.bus.vi.xfb_top,
+            machine.dsp.dsp_control,
+            machine.dsp.lle.pc,
+            machine.dsp.lle.sr,
+            machine.dsp.lle.control_reg,
+        );
+        let top = machine.jit.top_fallbacks(15);
+        if !top.is_empty() {
+            println!(
+                "DIAG TOP JIT FALLBACKS (count, pc, word, op/sub, reason[0=irq,1=nocomp,2=interp,3=smc]):"
+            );
+            for (cnt, pc, word, kind) in top {
+                println!(
+                    "  {cnt:10}  0x{pc:08X}  0x{word:08X}  op={:2} sub={:4}  r={kind}",
+                    word >> 26,
+                    (word >> 1) & 0x3FF
+                );
             }
         }
     }

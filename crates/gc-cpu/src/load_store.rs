@@ -388,6 +388,18 @@ impl Gekko {
         self.clear_cache_line(bus, ea);
     }
 
+    pub(crate) fn op_icbi<B: Bus>(&mut self, bus: &mut B, inst: u32) {
+        self.wait_watch.mark_dirty();
+        let ea = self.effective_addr(inst, AddrMode::X);
+        if let crate::mmu::Translation::Mapped { phys, .. } =
+            self.translate(bus, ea, crate::mmu::AccessKind::Read)
+        {
+            let line = phys & !31;
+            self.icache.invalidate_set(line);
+            self.record_jit_inval_range(line, 32);
+        }
+    }
+
     pub(crate) fn op_tlbie(&mut self, inst: u32) {
         self.wait_watch.mark_dirty();
         if (self.msr & msr_bits::PR) != 0 {
@@ -396,6 +408,7 @@ impl Gekko {
         }
         let ea = self.gpr[decode::rb(inst)];
         self.invalidate_tlb_entry(ea);
+        self.jit_inval_all = true;
     }
 
     pub(crate) fn op_tlbsync(&mut self) {

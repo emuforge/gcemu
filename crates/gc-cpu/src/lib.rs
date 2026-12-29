@@ -21,7 +21,7 @@ use gc_types::map::{GX_FIFO_PHYSICAL_BASE, LOCKED_L1_SIZE};
 use gc_types::{Bus, Cost, Cycle};
 
 use crate::load_store::AddrMode;
-use crate::mmu::{BAT_PAGE_COUNT, TLB_SETS, WGP_BUFFER_SIZE};
+use crate::mmu::{BAT_PAGE_COUNT, InstructionCache, TLB_SETS, WGP_BUFFER_SIZE};
 use crate::regs::{
     Fpr, GEKKO_ECID_L, GEKKO_ECID_M, GEKKO_ECID_U, GEKKO_HID1_DEFAULT, GEKKO_PVR, TlbSet, exc_bits,
     hid2_bits, msr_bits, prog_cause, spr,
@@ -96,6 +96,12 @@ pub struct Gekko {
     pub(crate) dbat_table: Box<[u32; BAT_PAGE_COUNT]>,
     /// Side-effect-free idle wait-loop detector (not savestate).
     pub(crate) wait_watch: WaitWatch,
+    /// 32 KiB 8-way set-associative L1 Instruction Cache (not savestate).
+    pub(crate) icache: Box<InstructionCache>,
+    /// Set when `tlbie`, `mtsr`, `SDR1`, `HID0.ICFI`, or BAT writes require a full JIT flush.
+    pub(crate) jit_inval_all: bool,
+    /// Pending physical `(addr, len)` ranges invalidated by `icbi` or L1->MEM1 DMA.
+    pub(crate) jit_inval_ranges: Vec<(u32, u32)>,
 }
 
 impl Default for Gekko {
@@ -140,6 +146,9 @@ impl Gekko {
             ibat_table: Box::new([0; BAT_PAGE_COUNT]),
             dbat_table: Box::new([0; BAT_PAGE_COUNT]),
             wait_watch: WaitWatch::default(),
+            icache: Box::new(InstructionCache::new()),
+            jit_inval_all: false,
+            jit_inval_ranges: Vec::new(),
         };
         cpu.reset();
         cpu
@@ -188,6 +197,88 @@ impl Gekko {
         self.pending_bus_cost = 0;
         self.rebuild_bats();
         self.wait_watch.reset();
+        self.icache.clear();
+        self.jit_inval_all = true;
+        self.jit_inval_ranges.clear();
+    }
+
+    /// Invalidates all L1 Instruction Cache entries (e.g., on `HID0.ICFI` or reset).
+    pub fn invalidate_icache_all(&mut self) {
+        self.icache.clear();
+        self.jit_inval_all = true;
+    }
+
+    /// Invalidates L1 Instruction Cache sets overlapping physical range `[phys, phys + len)`.
+    pub fn invalidate_icache_range(&mut self, phys: u32, len: u32) {
+        self.icache.invalidate_range(phys, len);
+    }
+
+    /// Peeks a cached instruction word at physical address `phys` when `HID0.ICE == 1 && !wi`.
+    #[inline]
+    #[must_use]
+    pub fn peek_icache_word(&self, phys: u32, wi: bool) -> Option<u32> {
+        if !wi
+            && (self.spr[spr::HID0] & crate::regs::hid0_bits::ICE) != 0
+            && (phys as usize) < gc_types::map::MEM1_SIZE
+        {
+            self.icache.peek_word(phys)
+        } else {
+            None
+        }
+    }
+
+    /// Populates the 32-byte L1 I-Cache lines covering `[phys, phys + insn_count * 4)`
+    /// when `HID0.ICE == 1 && HID0.ILOCK == 0 && !wi`, mirroring Gekko hardware fetch.
+    pub fn fill_icache_lines<B: Bus>(&mut self, bus: &mut B, phys: u32, insn_count: u32, wi: bool) {
+        let hid0 = self.spr[spr::HID0];
+        if wi
+            || insn_count == 0
+            || (hid0 & crate::regs::hid0_bits::ICE) == 0
+            || (hid0 & crate::regs::hid0_bits::ILOCK) != 0
+        {
+            return;
+        }
+        let start_line = phys & !31;
+        let end_line = phys.saturating_add(insn_count.saturating_mul(4).saturating_sub(1)) & !31;
+        let mut line = start_line;
+        loop {
+            if (line as usize) + 32 <= gc_types::map::MEM1_SIZE {
+                let _ = self.icache.read_word(bus, line, self.cycles, false);
+            }
+            if line >= end_line {
+                break;
+            }
+            line = line.wrapping_add(32);
+        }
+    }
+
+    /// Records a physical range that `GekkoJit` must invalidate after stepping this CPU.
+    #[inline]
+    pub(crate) fn record_jit_inval_range(&mut self, phys: u32, len: u32) {
+        if self.jit_inval_ranges.len() >= 64 {
+            self.jit_inval_all = true;
+            self.jit_inval_ranges.clear();
+        } else {
+            self.jit_inval_ranges.push((phys, len));
+        }
+    }
+
+    /// Drains any pending JIT invalidations signaled by `icbi`, `HID0.ICFI`, `tlbie`,
+    /// `mtsr`/`mtsrin`, `SDR1`, `IBAT`/`DBAT`/`HID4`, or L1->MEM1 DMA.
+    ///
+    /// Returns `true` if the caller must flush the entire JIT code cache.
+    #[inline]
+    pub fn drain_jit_invalidations(&mut self, out: &mut Vec<(u32, u32)>) -> bool {
+        let all = self.jit_inval_all;
+        self.jit_inval_all = false;
+        if !self.jit_inval_ranges.is_empty() {
+            if all {
+                self.jit_inval_ranges.clear();
+            } else {
+                out.append(&mut self.jit_inval_ranges);
+            }
+        }
+        all
     }
 
     /// Enables or disables O(1) idle wait-loop fast-forwarding.
@@ -573,9 +664,10 @@ impl Gekko {
             28 => self.op_and(inst),
             32 => self.op_cmpl(inst),
             40 | 552 => self.op_subf(inst),
-            54 | 86 | 246 | 278 | 598 | 758 | 854 | 982 => {
-                // dcbst, dcbf, dcbtst, dcbt, sync, dcba, eieio, icbi (architectural no-ops in interpreter)
+            54 | 86 | 246 | 278 | 598 | 758 | 854 => {
+                // dcbst, dcbf, dcbtst, dcbt, sync, dcba, eieio
             }
+            982 => self.op_icbi(bus, inst),
             55 => self.op_lwz(bus, inst, AddrMode::Ux),
             60 => self.op_andc(inst),
             75 => self.op_mulhw(inst),
@@ -739,6 +831,9 @@ impl Stateful for Gekko {
             self.pending_bus_cost = 0;
             self.rebuild_bats();
             self.wait_watch.reset();
+            self.icache.clear();
+            self.jit_inval_all = true;
+            self.jit_inval_ranges.clear();
         }
     }
 }

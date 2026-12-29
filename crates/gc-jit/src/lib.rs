@@ -436,6 +436,8 @@ pub struct GekkoJit {
     tb_anchor_val: u64,
     #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
     tb_anchor_valid: bool,
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    fallback_counts: Option<HashMap<(u32, u32, u8), u64>>,
     stats: JitStats,
 }
 
@@ -511,6 +513,7 @@ impl GekkoJit {
                 tb_anchor_cycle: u64::MAX,
                 tb_anchor_val: 0,
                 tb_anchor_valid: false,
+                fallback_counts: None,
                 stats: JitStats::default(),
             };
             if let Ok(mut parts) = CodeParts::new(part_count, part_bytes) {
@@ -605,6 +608,55 @@ impl GekkoJit {
     #[must_use]
     pub const fn stats(&self) -> JitStats {
         self.stats
+    }
+
+    /// Enables or disables per-site interpreter fallback profiling (`(pc, opcode, reason)`).
+    /// Zero overhead when disabled (default).
+    pub fn set_fallback_profiling(&mut self, enabled: bool) {
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+        {
+            self.fallback_counts = if enabled { Some(HashMap::new()) } else { None };
+        }
+        #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
+        {
+            let _ = enabled;
+        }
+    }
+
+    /// Returns the top interpreter fallback sites sorted by descending count:
+    /// `(count, pc, opcode_word, reason)` where reason is:
+    /// `0` = irq/exc/limit, `1` = compile_failed, `2` = INTERP_STEP, `3` = SMC.
+    #[must_use]
+    pub fn top_fallbacks(&self, limit: usize) -> Vec<(u64, u32, u32, u8)> {
+        #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+        {
+            let Some(map) = &self.fallback_counts else {
+                return Vec::new();
+            };
+            let mut items: Vec<(u64, u32, u32, u8)> =
+                map.iter().map(|(&(pc, word, kind), &cnt)| (cnt, pc, word, kind)).collect();
+            items.sort_by_key(|a| std::cmp::Reverse(a.0));
+            items.truncate(limit);
+            items
+        }
+        #[cfg(not(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows))))]
+        {
+            let _ = limit;
+            Vec::new()
+        }
+    }
+
+    #[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), any(unix, windows)))]
+    #[inline]
+    fn record_fallback<B: Bus>(&mut self, cpu: &mut Gekko, bus: &mut B, kind: u8) {
+        if let Some(map) = &mut self.fallback_counts {
+            let pc = cpu.pc;
+            let word = match cpu.translate(bus, pc, AccessKind::Execute) {
+                Translation::Mapped { phys, .. } => bus.read32(phys, cpu.cycles).0,
+                _ => 0,
+            };
+            *map.entry((pc, word, kind)).or_insert(0) += 1;
+        }
     }
 
     /// Invalidates all cached compiled blocks, dispatch entries, and SMC bitmaps.
@@ -913,15 +965,16 @@ impl GekkoJit {
         };
         let use_fastmem = fastmem_available && fast_mem1_mode == 2;
         let fp_enabled = (cpu.msr & msr_bits::FP) != 0;
-        let fp_arith_fast = fp_enabled
-            && (cpu.msr & (msr_bits::FE0 | msr_bits::FE1)) == 0
-            && (cpu.fpscr & fpscr_bits::RN_MASK) == 0;
+        let fp_exc_active = (cpu.msr & (msr_bits::FE0 | msr_bits::FE1)) != 0
+            && (cpu.fpscr & fpscr_bits::ANY_E) != 0;
+        let fp_arith_fast = fp_enabled && !fp_exc_active && (cpu.fpscr & fpscr_bits::RN_MASK) == 0;
         let fp_ni = (cpu.fpscr & fpscr_bits::NI) != 0;
         let hid2 = cpu.spr[spr::HID2];
         let ps_enabled = fp_enabled && (hid2 & hid2_bits::PSE) != 0;
         let psq_enabled = ps_enabled && (hid2 & hid2_bits::LSQE) != 0;
         let gqr0_is_zero = cpu.spr[spr::GQR0] == 0;
         let xer_so_zero = (cpu.xer & gc_cpu::regs::xer_bits::SO) == 0;
+        let ir_enabled = (cpu.msr & msr_bits::IR) != 0;
         let mode = fast_mem1_mode
             | (u32::from(supervisor) << 2)
             | (u32::from(big_endian) << 3)
@@ -932,7 +985,8 @@ impl GekkoJit {
             | (u32::from(use_fastmem) << 8)
             | (u32::from(fp_ni) << 9)
             | (u32::from(gqr0_is_zero) << 10)
-            | (u32::from(xer_so_zero) << 11);
+            | (u32::from(xer_so_zero) << 11)
+            | (u32::from(ir_enabled) << 12);
         (
             mode,
             ModeFlags {
@@ -1284,16 +1338,19 @@ impl GekkoJit {
         const MODE_MSR_MASK: u32 = msr_bits::PR
             | msr_bits::LE
             | msr_bits::DR
+            | msr_bits::IR
             | msr_bits::FP
             | msr_bits::FE0
             | msr_bits::FE1;
-        const MODE_FPSCR_MASK: u32 = fpscr_bits::RN_MASK | fpscr_bits::NI;
+        const MODE_FPSCR_MASK: u32 = fpscr_bits::RN_MASK | fpscr_bits::NI | fpscr_bits::ANY_E;
 
         // Keep unpacked `cr_fields`, `xer`, `lr`, `ctr`, `fpscr`, and mode cache live
         // in `self.ctx` across consecutive native exits (`UNCOMPILED`, `WGP_FLUSH`, `LIMIT`),
         // syncing back to `cpu` only when `cpu.step(bus)` runs or when the slice ends.
         let mut ctx_live = false;
         let mut cached_mode: Option<(u32, ModeFlags, u32, u32)> = None;
+        let mut inval_buf: Vec<(u32, u32)> = Vec::new();
+        self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
 
         while cpu.cycles < deadline {
             let limit = deadline.min(cpu.next_event());
@@ -1307,8 +1364,10 @@ impl GekkoJit {
                     Self::sync_ctx_to_cpu(&self.ctx, cpu);
                     ctx_live = false;
                 }
+                self.record_fallback(cpu, bus, 0);
                 let _ = cpu.step(bus);
                 self.stats.interp_steps += 1;
+                self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
                 cached_mode = None;
                 self.sync_tb_anchor(cpu);
                 continue;
@@ -1388,8 +1447,15 @@ impl GekkoJit {
                                 Self::sync_ctx_to_cpu(&self.ctx, cpu);
                                 ctx_live = false;
                             }
+                            self.record_fallback(cpu, bus, 1);
                             let _ = cpu.step(bus);
                             self.stats.interp_steps += 1;
+                            self.apply_cpu_invalidations(
+                                cpu,
+                                bus,
+                                fastmem_available,
+                                &mut inval_buf,
+                            );
                             cached_mode = None;
                             self.sync_tb_anchor(cpu);
                             continue;
@@ -1475,8 +1541,10 @@ impl GekkoJit {
                     if cpu.cycles < deadline {
                         Self::sync_ctx_to_cpu(&self.ctx, cpu);
                         ctx_live = false;
+                        self.record_fallback(cpu, bus, 2);
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
+                        self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
                         cached_mode = None;
                         self.sync_tb_anchor(cpu);
                     }
@@ -1484,15 +1552,17 @@ impl GekkoJit {
                 exit_reason::SMC => {
                     self.stats.smc_hits += 1;
                     let smc_phys = self.ctx.smc_phys;
-                    self.invalidate_range(smc_phys, 4);
+                    self.invalidate_range(smc_phys, 8);
                     if fastmem_available {
                         self.sync_fastmem_unprotects(bus);
                     }
                     if cpu.cycles < deadline {
                         Self::sync_ctx_to_cpu(&self.ctx, cpu);
                         ctx_live = false;
+                        self.record_fallback(cpu, bus, 3);
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
+                        self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
                         cached_mode = None;
                         self.sync_tb_anchor(cpu);
                     }
@@ -1506,6 +1576,32 @@ impl GekkoJit {
         }
 
         cpu.cycles.saturating_sub(start_cycles)
+    }
+
+    #[inline]
+    fn apply_cpu_invalidations<B: Bus>(
+        &mut self,
+        cpu: &mut Gekko,
+        bus: &mut B,
+        fastmem_available: bool,
+        inval_buf: &mut Vec<(u32, u32)>,
+    ) {
+        let all = cpu.drain_jit_invalidations(inval_buf);
+        if all {
+            self.clear();
+            if fastmem_available {
+                self.sync_fastmem_unprotects(bus);
+            }
+            inval_buf.clear();
+        } else if !inval_buf.is_empty() {
+            for &(phys, len) in inval_buf.iter() {
+                self.invalidate_range(phys, len);
+            }
+            if fastmem_available {
+                self.sync_fastmem_unprotects(bus);
+            }
+            inval_buf.clear();
+        }
     }
 
     #[inline]
@@ -1545,8 +1641,10 @@ impl GekkoJit {
         flags: ModeFlags,
     ) -> Option<(*const u8, bool)> {
         let start_pc = cpu.pc;
-        let start_phys = match cpu.translate(bus, start_pc, AccessKind::Execute) {
-            Translation::Mapped { phys, .. } if (phys as usize) + 4 <= bus.mem1().len() => phys,
+        let (start_phys, start_wi) = match cpu.translate(bus, start_pc, AccessKind::Execute) {
+            Translation::Mapped { phys, wi } if (phys as usize) + 4 <= bus.mem1().len() => {
+                (phys, wi)
+            }
             _ => return None,
         };
 
@@ -1555,7 +1653,9 @@ impl GekkoJit {
         #[cfg(target_arch = "aarch64")]
         let max_insns = MAX_BLOCK_INSNS_A64;
 
-        // Fetch up to max_insns contiguous words within the same 4 KiB page.
+        // Fetch up to max_insns contiguous words within the same 4 KiB page, consulting
+        // Gekko's L1 I-Cache first when `HID0.ICE == 1 && !wi` so self-zeroing `dcbz`
+        // loops (such as `OSReboot` / `reboot.bin`) see their cached cache-line instructions.
         self.scratch_insts.clear();
         let start_page = start_pc & !0xFFF;
         for i in 0..max_insns {
@@ -1563,17 +1663,22 @@ impl GekkoJit {
             if (ea & !0xFFF) != start_page {
                 break;
             }
-            let phys = start_phys.wrapping_add((i as u32) * 4) as usize;
-            let mem1 = bus.mem1();
-            if phys + 4 > mem1.len() {
-                break;
-            }
-            let word =
-                u32::from_be_bytes([mem1[phys], mem1[phys + 1], mem1[phys + 2], mem1[phys + 3]]);
+            let phys = start_phys.wrapping_add((i as u32) * 4);
+            let word = if let Some(cached) = cpu.peek_icache_word(phys, start_wi) {
+                cached
+            } else {
+                let p = phys as usize;
+                let mem1 = bus.mem1();
+                if p + 4 > mem1.len() {
+                    break;
+                }
+                u32::from_be_bytes([mem1[p], mem1[p + 1], mem1[p + 2], mem1[p + 3]])
+            };
             self.scratch_insts.push(word);
         }
 
         let compiled = self.compile_native(start_pc, &self.scratch_insts, mode, flags)?;
+        cpu.fill_icache_lines(bus, start_phys, compiled.insn_count, start_wi);
 
         // Ensure room in the ring-partitioned code cache, evicting & unlinking oldest partition if needed.
         if let Some(dropped) = self.code.as_mut()?.make_room() {

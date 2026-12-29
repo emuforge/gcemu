@@ -2957,9 +2957,15 @@ impl BlockCompiler {
                 self.a.or32_rr(Reg::Rax, Reg::Rdx);
                 self.a.and32_ri(Reg::Rax, !msr_bits::POW);
 
-                // Rare: if FE0 or FE1 enabled, fall back so `check_fp_exceptions()` runs.
+                // Rare: if FE0 or FE1 enabled AND FPSCR.FEX is already set, fall back so
+                // `check_fp_exceptions()` raises the floating-point Program exception.
+                let fp_ok_lbl = self.a.label();
                 self.a.test32_ri(Reg::Rax, msr_bits::FE0 | msr_bits::FE1);
+                self.a.jcc(Cc::E, fp_ok_lbl);
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.test32_ri(Reg::Rdx, fpscr_bits::FEX);
                 self.a.jcc(Cc::Ne, slow_lbl);
+                self.a.bind(fp_ok_lbl);
 
                 // Commit updated MSR and load return PC (`SRR0 & !3`) into `R9`.
                 self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, msr) as i32, Reg::Rax);
@@ -3878,8 +3884,14 @@ impl BlockCompiler {
                 let store_lbl = self.a.label();
 
                 self.gpr.load_into_scratch(&mut self.a, Reg::Rax, rs);
+                // Only fall back when enabling FE0/FE1 while FPSCR.FEX is already set.
+                let fp_ok_lbl = self.a.label();
                 self.a.test32_ri(Reg::Rax, msr_bits::FE0 | msr_bits::FE1);
+                self.a.jcc(Cc::E, fp_ok_lbl);
+                self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, fpscr) as i32);
+                self.a.test32_ri(Reg::Rdx, fpscr_bits::FEX);
                 self.a.jcc(Cc::Ne, slow_lbl);
+                self.a.bind(fp_ok_lbl);
 
                 self.a.mov32_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, msr) as i32);
                 self.a.xor32_rr(Reg::Rdx, Reg::Rax);
@@ -3976,7 +3988,19 @@ impl BlockCompiler {
                 let idx = decode::spr_index(inst);
                 let rs = decode::rs(inst);
                 match idx {
-                    spr::XER => LowerOutcome::Fallback,
+                    spr::XER => {
+                        let slow_lbl = self.make_slow_exit(pc, prior_cycles);
+                        self.gpr.load_into_scratch(&mut self.a, Reg::Rax, rs);
+                        self.a.and32_ri(Reg::Rax, xer_bits::MASK);
+                        self.a.test32_ri(Reg::Rax, xer_bits::SO);
+                        if self.cfg.xer_so_zero {
+                            self.a.jcc(Cc::Ne, slow_lbl);
+                        } else {
+                            self.a.jcc(Cc::E, slow_lbl);
+                        }
+                        self.a.mov32_mr(Reg::Rbp, offset_of!(JitContext, xer) as i32, Reg::Rax);
+                        LowerOutcome::Continue
+                    }
                     spr::LR => {
                         if let Some(v) = self.gpr.get_imm(rs) {
                             self.a.mov32_mi(Reg::Rbp, offset_of!(JitContext, lr) as i32, v);
@@ -4000,8 +4024,12 @@ impl BlockCompiler {
                         LowerOutcome::Continue
                     }
                     spr::HID0 if self.cfg.supervisor => {
+                        let slow_lbl = self.make_slow_exit(pc, prior_cycles);
                         self.gpr.load_into_scratch(&mut self.a, Reg::Rax, rs);
-                        self.a.and32_ri(Reg::Rax, !(hid0_bits::ICFI | hid0_bits::DCFI));
+                        // If HID0.ICFI is set, exit to interpreter so I-Cache + JIT cache are flushed.
+                        self.a.test32_ri(Reg::Rax, hid0_bits::ICFI);
+                        self.a.jcc(Cc::Ne, slow_lbl);
+                        self.a.and32_ri(Reg::Rax, !hid0_bits::DCFI);
                         self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
                         self.a.mov32_mr(Reg::Rdx, (spr::HID0 * 4) as i32, Reg::Rax);
                         LowerOutcome::Continue
@@ -4078,8 +4106,10 @@ impl BlockCompiler {
             }
             470 if self.cfg.supervisor => LowerOutcome::Continue,
             1014 if self.cfg.fast_mem1_mode != 0 && self.cfg.mem1_len >= 4096 => {
-                // dcbz: zero 32-byte aligned MEM1 line if HID0.DCE == 1 and page has no code.
-                // Compute EA FIRST (may allocate/evict a GPR slot) BEFORE capturing `slow_lbl`!
+                // dcbz: zero 32-byte aligned MEM1 line if HID0.DCE == 1.
+                // Per PowerPC 750CXe Harvard L1 I-Cache semantics (and Dolphin `Jit64::dcbz`),
+                // `dcbz` only clears data memory and NEVER invalidates I-Cache (required by
+                // Nintendo SDK `OSReboot` / `reboot.bin` self-zeroing loops).
                 self.emit_ea_into_eax(inst, true, false, None);
                 let slow_lbl = self.make_slow_exit(pc, prior_cycles);
                 self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, spr_ptr) as i32);
@@ -4089,12 +4119,6 @@ impl BlockCompiler {
 
                 self.emit_soft_mem1_check(32, false, slow_lbl);
                 self.a.and32_ri(Reg::Rcx, !31);
-                self.a.mov32_rr(Reg::Rax, Reg::Rcx);
-                self.a.shr32_ri(Reg::Rax, 12);
-                self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, code_pages_ptr) as i32);
-                self.a.movzx8_rm_sib(Reg::Rax, Reg::Rdx, Reg::Rax);
-                self.a.test32_rr(Reg::Rax, Reg::Rax);
-                self.a.jcc(Cc::Ne, slow_lbl);
 
                 self.a.mov64_rm(Reg::Rdx, Reg::Rbp, offset_of!(JitContext, mem1_ptr) as i32);
                 self.a.pxor_self(Xmm::Xmm0);

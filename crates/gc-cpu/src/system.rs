@@ -147,6 +147,7 @@ impl Gekko {
         }
         self.sr[decode::sr_index(inst)] = self.gpr[decode::rs(inst)];
         self.invalidate_all_tlbs();
+        self.jit_inval_all = true;
     }
 
     pub(crate) fn op_mtsrin(&mut self, inst: u32) {
@@ -158,6 +159,7 @@ impl Gekko {
         let idx = ((self.gpr[decode::rb(inst)] >> 28) & 0xF) as usize;
         self.sr[idx] = self.gpr[decode::rs(inst)];
         self.invalidate_all_tlbs();
+        self.jit_inval_all = true;
     }
 
     // --- mftb / mfspr / mtspr ---
@@ -274,8 +276,13 @@ impl Gekko {
             }
             spr::SDR1 => {
                 self.update_sdr1();
+                self.jit_inval_all = true;
             }
             spr::HID0 => {
+                if (val & hid0_bits::ICFI) != 0 {
+                    self.icache.clear();
+                    self.jit_inval_all = true;
+                }
                 // Flash invalidate bits self-clear immediately on Gekko.
                 self.spr[spr::HID0] &= !(hid0_bits::ICFI | hid0_bits::DCFI);
             }
@@ -290,6 +297,7 @@ impl Gekko {
             spr::HID4 => {
                 if old != val {
                     self.rebuild_bats();
+                    self.jit_inval_all = true;
                 }
             }
             spr::WPAR => {
@@ -302,11 +310,13 @@ impl Gekko {
             spr::IBAT0U..=spr::IBAT3L | spr::IBAT4U..=spr::IBAT7L => {
                 if old != val {
                     self.rebuild_ibat();
+                    self.jit_inval_all = true;
                 }
             }
             spr::DBAT0U..=spr::DBAT3L | spr::DBAT4U..=spr::DBAT7L => {
                 if old != val {
                     self.rebuild_dbat();
+                    self.jit_inval_all = true;
                 }
             }
             spr::THRM1 | spr::THRM2 | spr::THRM3 => {

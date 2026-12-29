@@ -916,12 +916,13 @@ impl Machine {
                 }
                 bridge.catch_up(self.cpu.cycles);
 
-                if use_jit && !bridge.dma_dirty.is_empty() {
+                if !bridge.dma_dirty.is_empty() {
                     for (phys, len) in bridge.dma_dirty.drain(..) {
-                        self.jit.invalidate_range(phys, len);
+                        self.cpu.invalidate_icache_range(phys, len);
+                        if use_jit {
+                            self.jit.invalidate_range(phys, len);
+                        }
                     }
-                } else if !bridge.dma_dirty.is_empty() {
-                    bridge.dma_dirty.clear();
                 }
 
                 if bridge.field_ready {

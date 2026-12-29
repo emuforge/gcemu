@@ -41,6 +41,142 @@ pub const WGP_BURST_SIZE: usize = 32;
 /// Write Gather Pipe internal buffer capacity (128 bytes).
 pub const WGP_BUFFER_SIZE: usize = 128;
 
+/// Number of sets in the Gekko 32 KiB 8-way set-associative L1 Instruction Cache.
+const ICACHE_SETS: usize = 128;
+/// Associativity (ways per set) of the Gekko L1 Instruction Cache.
+const ICACHE_WAYS: usize = 8;
+
+/// 32 KiB 8-way set-associative Gekko L1 Instruction Cache (128 sets x 8 ways x 32 bytes).
+///
+/// Mirrors real PowerPC 750CXe Harvard I-Cache semantics (and Dolphin `PPCCache.cpp`):
+/// populated on cacheable instruction fetches when `HID0.ICE == 1` and invalidated
+/// only by `icbi`, `HID0.ICFI`, or DMA writes. This allows self-zeroing `dcbz` loops
+/// (such as Nintendo SDK `OSReboot` / `reboot.bin`) to execute cleanly from I-Cache.
+#[derive(Clone, Debug)]
+pub struct InstructionCache {
+    valid: [u8; ICACHE_SETS],
+    next_way: [u8; ICACHE_SETS],
+    tags: [[u32; ICACHE_WAYS]; ICACHE_SETS],
+    lines: [[[u32; 8]; ICACHE_WAYS]; ICACHE_SETS],
+}
+
+impl Default for InstructionCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InstructionCache {
+    /// Creates an empty invalidated 32 KiB L1 Instruction Cache.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            valid: [0; ICACHE_SETS],
+            next_way: [0; ICACHE_SETS],
+            tags: [[0; ICACHE_WAYS]; ICACHE_SETS],
+            lines: [[[0; 8]; ICACHE_WAYS]; ICACHE_SETS],
+        }
+    }
+
+    /// Invalidates all 128 sets (`HID0.ICFI` or reset).
+    pub fn clear(&mut self) {
+        self.valid.fill(0);
+        self.next_way.fill(0);
+    }
+
+    /// Invalidates all 8 ways of the cache set matching physical address `phys` (`icbi`).
+    #[inline]
+    pub fn invalidate_set(&mut self, phys: u32) {
+        let set = ((phys >> 5) & 0x7F) as usize;
+        self.valid[set] = 0;
+    }
+
+    /// Invalidates all cache sets overlapping `[phys, phys + len)` (DMA writes).
+    pub fn invalidate_range(&mut self, phys: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        if len >= (ICACHE_SETS as u32) * 32 {
+            self.clear();
+            return;
+        }
+        let start = phys & !31;
+        let end = phys.saturating_add(len.saturating_sub(1)) & !31;
+        let mut cur = start;
+        loop {
+            self.invalidate_set(cur);
+            if cur >= end {
+                break;
+            }
+            cur = cur.wrapping_add(32);
+        }
+    }
+
+    /// Looks up a single 32-bit word in the L1 I-Cache without populating on miss.
+    #[inline]
+    #[must_use]
+    pub fn peek_word(&self, phys: u32) -> Option<u32> {
+        let set = ((phys >> 5) & 0x7F) as usize;
+        let tag = phys & !31;
+        let word_idx = ((phys >> 2) & 7) as usize;
+        let vmask = self.valid[set];
+        if vmask != 0 {
+            for way in 0..ICACHE_WAYS {
+                if (vmask & (1u8 << way)) != 0 && self.tags[set][way] == tag {
+                    return Some(self.lines[set][way][word_idx]);
+                }
+            }
+        }
+        None
+    }
+
+    /// Reads one 32-bit instruction word at physical MEM1 address `phys`,
+    /// filling its 32-byte cache line on miss unless `locked` (`HID0.ILOCK`).
+    #[inline]
+    pub fn read_word<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        phys: u32,
+        cycles: gc_types::Cycle,
+        locked: bool,
+    ) -> (u32, Cost) {
+        let set = ((phys >> 5) & 0x7F) as usize;
+        let tag = phys & !31;
+        let word_idx = ((phys >> 2) & 7) as usize;
+        let vmask = self.valid[set];
+        if vmask != 0 {
+            for way in 0..ICACHE_WAYS {
+                if (vmask & (1u8 << way)) != 0 && self.tags[set][way] == tag {
+                    return (self.lines[set][way][word_idx], 0);
+                }
+            }
+        }
+        if locked {
+            return bus.read32(phys, cycles);
+        }
+        let way = usize::from(self.next_way[set]) & (ICACHE_WAYS - 1);
+        self.next_way[set] = ((way + 1) & (ICACHE_WAYS - 1)) as u8;
+        let mut total_cost = 0u32;
+        let line = &mut self.lines[set][way];
+        let mem1 = bus.mem1();
+        if (tag as usize) + 32 <= mem1.len() {
+            let slice = &mem1[tag as usize..(tag as usize) + 32];
+            for (i, &chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
+                line[i] = u32::from_be_bytes(chunk);
+            }
+        } else {
+            for (i, slot) in line.iter_mut().enumerate() {
+                let (w, c) = bus.read32(tag.wrapping_add((i * 4) as u32), cycles);
+                *slot = w;
+                total_cost = total_cost.saturating_add(c);
+            }
+        }
+        self.tags[set][way] = tag;
+        self.valid[set] |= 1u8 << way;
+        (line[word_idx], total_cost)
+    }
+}
+
 /// Memory access intent used for translation, permissions, and R/C bit updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessKind {
@@ -471,6 +607,9 @@ impl Gekko {
                 self.pending_bus_cost = self.pending_bus_cost.saturating_add(cost);
                 offset += 4;
             }
+            let phys_base = req.mem_addr & 0x01FF_FFFF;
+            self.icache.invalidate_range(phys_base, total_bytes as u32);
+            self.record_jit_inval_range(phys_base, total_bytes as u32);
         }
         // Clear trigger bit once transfer completes.
         self.spr[spr::DMAL] &= !(1 << 1);
@@ -480,8 +619,8 @@ impl Gekko {
     ///
     /// Returns `None` if translation raises an `ISI` exception.
     pub fn fetch_instruction<B: Bus>(&mut self, bus: &mut B, ea: u32) -> Option<u32> {
-        let phys = match self.translate(bus, ea, AccessKind::Execute) {
-            Translation::Mapped { phys, .. } => phys,
+        let (phys, wi) = match self.translate(bus, ea, AccessKind::Execute) {
+            Translation::Mapped { phys, wi } => (phys, wi),
             Translation::PageFault => {
                 self.raise_isi(1 << 30);
                 return None;
@@ -505,6 +644,14 @@ impl Gekko {
                 l1[(idx + 2) & (LOCKED_L1_SIZE - 1)],
                 l1[(idx + 3) & (LOCKED_L1_SIZE - 1)],
             ]));
+        }
+
+        let hid0 = self.spr[spr::HID0];
+        if (hid0 & crate::regs::hid0_bits::ICE) != 0 && !wi && (phys as usize) < MEM1_SIZE {
+            let locked = (hid0 & crate::regs::hid0_bits::ILOCK) != 0;
+            let (word, cost) = self.icache.read_word(bus, phys, self.cycles, locked);
+            self.pending_bus_cost = self.pending_bus_cost.saturating_add(cost);
+            return Some(word);
         }
 
         let (word, cost) = bus.read32(phys, self.cycles);
