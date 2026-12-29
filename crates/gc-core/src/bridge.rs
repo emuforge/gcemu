@@ -805,7 +805,7 @@ impl CoreBus<'_, '_> {
                     self.sync_gx_irqs(now);
                 }
                 PiAction::ResetDvdDrive => {
-                    self.di.reset();
+                    self.di.reset_drive(true);
                     self.bus.pi.set_irq(PiIrq::DI, self.di.irq_pending());
                     self.refresh_external_deadline(now);
                 }

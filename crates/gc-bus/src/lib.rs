@@ -402,23 +402,28 @@ impl MemoryBacking {
 
 impl DmaMemory for MemoryBacking {
     fn read_mem1(&self, addr: u32, dst: &mut [u8]) {
-        let start = (addr as usize) % MEM1_SIZE;
+        // Flipper physical RAM address mask is 25 bits (NextPowerOf2(24 MiB) - 1 = 0x01FF_FFFF),
+        // matching Dolphin `Memmap.cpp`. Using modulo 24 MiB would misalign virtual `0x8000_0000`
+        // DMA addresses by 8 MiB (`0x8000_0000 % 0x0180_0000 == 0x0080_0000`).
+        let start = (addr & 0x01FF_FFFF) as usize;
+        if start >= MEM1_SIZE {
+            dst.fill(0);
+            return;
+        }
         let first = dst.len().min(MEM1_SIZE - start);
         dst[..first].copy_from_slice(&self.mem1[start..start + first]);
         if first < dst.len() {
-            let rem = (dst.len() - first).min(MEM1_SIZE);
-            dst[first..first + rem].copy_from_slice(&self.mem1[..rem]);
+            dst[first..].fill(0);
         }
     }
 
     fn write_mem1(&mut self, addr: u32, src: &[u8]) {
-        let start = (addr as usize) % MEM1_SIZE;
+        let start = (addr & 0x01FF_FFFF) as usize;
+        if start >= MEM1_SIZE {
+            return;
+        }
         let first = src.len().min(MEM1_SIZE - start);
         self.mem1[start..start + first].copy_from_slice(&src[..first]);
-        if first < src.len() {
-            let rem = (src.len() - first).min(MEM1_SIZE);
-            self.mem1[..rem].copy_from_slice(&src[first..first + rem]);
-        }
     }
 
     fn read_aram(&self, addr: u32, dst: &mut [u8]) {

@@ -340,7 +340,7 @@ impl DvdInterface {
             dilength: 0,
             dicr: 0,
             diimmbuf: 0,
-            dicfg: 0,
+            dicfg: 1,
             disc_inserted: false,
             disc_end_offset: GC_DISC_SIZE,
             drive_state: DriveState::NoMediumPresent,
@@ -387,7 +387,7 @@ impl DvdInterface {
         self.dilength = 0;
         self.dicr = 0;
         self.diimmbuf = 0;
-        self.dicfg = 0;
+        self.dicfg = 1;
         self.drive_state = if self.disc_inserted {
             DriveState::DiscIdNotRead
         } else {
@@ -418,6 +418,43 @@ impl DvdInterface {
         self.dtk_next_len = 0;
         self.dtk_next_block_at = NEVER;
         self.dtk_reset_filter_pending = false;
+    }
+
+    /// Resets the internal optical drive controller (`PI_RESET_CODE` bit 2 = 0)
+    /// while preserving all DI MMIO registers (`DISR`, `DICVR`, interrupt masks,
+    /// `DICFG`, etc.) and the current `at` cycle clock, matching Dolphin
+    /// `DVDInterface::ResetDrive(spinup)`.
+    pub fn reset_drive(&mut self, spinup: bool) {
+        self.dtk_streaming = false;
+        self.dtk_stop_at_end = false;
+        self.dtk_audio_pos = 0;
+        self.dtk_current_start = 0;
+        self.dtk_current_len = 0;
+        self.dtk_next_start = 0;
+        self.dtk_next_len = 0;
+        self.dtk_enabled = false;
+        self.dtk_buffer_len = 0;
+        self.dtk_next_block_at = NEVER;
+        self.dtk_reset_filter_pending = false;
+
+        self.drive_state = if !self.disc_inserted {
+            DriveState::CoverOpened
+        } else if !spinup {
+            DriveState::DiscChangeDetected
+        } else {
+            DriveState::DiscIdNotRead
+        };
+        self.error_code = DriveError::None;
+
+        // Cancel any in-flight transfer and clear the streaming read buffer.
+        self.pending_active = false;
+        self.pending_complete_at = NEVER;
+        self.pending_transfer_len = 0;
+        self.pending_dma_addr = 0;
+        self.pending_dma_data.clear();
+        self.ready_dma_addr = 0;
+        self.ready_dma_data.clear();
+        self.clear_read_buffer();
     }
 
     /// Notifies DI that a disc of logical length `disc_size` is inserted and
@@ -1126,7 +1163,7 @@ impl DvdInterface {
             self.dtk_current_start = self.dtk_next_start;
             self.dtk_current_len = self.dtk_next_len;
 
-            if self.dtk_stop_at_end {
+            if self.dtk_stop_at_end || self.dtk_current_len == 0 {
                 self.dtk_stop_at_end = false;
                 self.dtk_streaming = false;
                 self.dtk_next_block_at = NEVER;

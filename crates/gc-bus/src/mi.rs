@@ -144,7 +144,7 @@ impl MemoryInterface {
             }
             reg::PROT_TYPE => self.prot_type = val,
             reg::IRQ_MASK => self.irq_mask = val,
-            reg::IRQ_FLAG => self.irq_flag = val,
+            reg::IRQ_FLAG => self.irq_flag &= !val,
             reg::UNKNOWN1 => self.unknown1 = val,
             reg::PROT_ADDR_HI => {
                 self.prot_addr = (self.prot_addr & 0x0000_FFFF) | (u32::from(val) << 16);
@@ -210,7 +210,12 @@ mod tests {
 
         mi.write16(reg::IRQ_MASK, 0x0001);
         assert!(!mi.irq_pending());
+        // Writing 1 to IRQ_FLAG clears pending flag bits (W1C) without raising a spurious IRQ.
         mi.write16(reg::IRQ_FLAG, 0x0001);
+        assert!(!mi.irq_pending());
+        mi.irq_flag = 0x0001;
         assert!(mi.irq_pending());
+        mi.write16(reg::IRQ_FLAG, 0x0001);
+        assert!(!mi.irq_pending());
     }
 }
