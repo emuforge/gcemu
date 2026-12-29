@@ -12,6 +12,7 @@ pub mod cache;
 pub mod shaders;
 pub mod share;
 pub mod spv;
+mod vertex_simd;
 pub mod vulkan;
 mod worker;
 
@@ -46,17 +47,25 @@ use crate::worker::{
 };
 
 /// O(1) generation-counter snapshot of the most recent draw call so consecutive
-/// display-list primitives with identical BP/viewport state coalesce in ~3 ns
-/// even when XF matrices, lights, or material colors change between every object
-/// (because each vertex carries its own `XfPool` header offset!).
+/// display-list primitives with identical BP/viewport state coalesce in ~3 ns,
+/// and same-dimension texture-only BP register switches skip rebuilding
+/// [`PipelineKey`] and 1.5 KiB [`TevUniforms`] with zero extra copies.
 #[derive(Clone, Copy, Debug, Default)]
 struct LastDrawState {
     valid: bool,
     bp_gen: u64,
+    bp_non_tex_gen: u64,
     vp_gen: u64,
     prim_is_pt_line: bool,
     tex_epoch: u64,
     render_scale: u32,
+    zfreeze_active: bool,
+    tex_dims: [(u16, u16); 8],
+    pipe_idx: u16,
+    ubo_idx: u32,
+    viewport: [f32; 4],
+    depth_range: [f32; 2],
+    scissor: [i32; 4],
 }
 
 impl LastDrawState {
@@ -78,21 +87,70 @@ impl LastDrawState {
     }
 
     #[inline]
-    fn capture(
+    const fn matches_non_tex(
+        &self,
+        vp_gen: u64,
+        bp_non_tex_gen: u64,
+        prim_is_pt_line: bool,
+        render_scale: u32,
+        zfreeze_active: bool,
+    ) -> bool {
+        self.valid
+            && !zfreeze_active
+            && !self.zfreeze_active
+            && self.bp_non_tex_gen == bp_non_tex_gen
+            && self.vp_gen == vp_gen
+            && self.prim_is_pt_line == prim_is_pt_line
+            && self.render_scale == render_scale
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn capture_full(
         &mut self,
         vp_gen: u64,
         bp_gen: u64,
+        bp_non_tex_gen: u64,
         prim_is_pt_line: bool,
         tex_epoch: u64,
         render_scale: u32,
+        zfreeze_active: bool,
+        tex_dims: [(u16, u16); 8],
+        pipe_idx: u16,
+        ubo_idx: u32,
+        viewport: [f32; 4],
+        depth_range: [f32; 2],
+        scissor: [i32; 4],
     ) {
         self.valid = true;
         self.bp_gen = bp_gen;
+        self.bp_non_tex_gen = bp_non_tex_gen;
         self.vp_gen = vp_gen;
         self.prim_is_pt_line = prim_is_pt_line;
         self.tex_epoch = tex_epoch;
         self.render_scale = render_scale;
+        self.zfreeze_active = zfreeze_active;
+        self.tex_dims = tex_dims;
+        self.pipe_idx = pipe_idx;
+        self.ubo_idx = ubo_idx;
+        self.viewport = viewport;
+        self.depth_range = depth_range;
+        self.scissor = scissor;
     }
+}
+
+/// Deferred last non-zfreeze triangle reference inside the active batch, resolved
+/// into `zfreeze_ref` only when a draw enables `bp.zfreeze()` or right before the
+/// batch is submitted (matching Dolphin's lazy Z-Freeze plane evaluation).
+#[derive(Clone, Copy, Debug)]
+struct PendingZFreezeTri {
+    tri_start: u32,
+    x_orig: f32,
+    y_orig: f32,
+    wd: f32,
+    ht: f32,
+    far_z: f32,
+    z_range: f32,
 }
 
 /// Incremental arena allocator into `batch.xf_pool` (`Vec<[u32; 4]>`), appending
@@ -439,6 +497,8 @@ pub struct VulkanGxBackend {
     tex_invalidated_this_frame: bool,
     /// Persistent Z-freeze reference plane `[dz_dx, dz_dy, z_origin]` in normalized `[0, 1]` depth per EFB pixel.
     zfreeze_ref: [f32; 3],
+    /// Deferred last non-zfreeze triangle in `active_batch` for lazy Z-Freeze evaluation.
+    zfreeze_pending: Option<PendingZFreezeTri>,
     /// Cached `(addr, width, height, line_stride)` sent to the worker for multi-band XFB stitching.
     last_vi_target: (u32, u32, u32, u32),
 }
@@ -505,6 +565,7 @@ impl VulkanGxBackend {
             has_presented_xfb: false,
             tex_invalidated_this_frame: false,
             zfreeze_ref: [0.0, 0.0, 1.0],
+            zfreeze_pending: None,
             last_vi_target: (0, 0, 0, 0),
         })
     }
@@ -609,6 +670,7 @@ impl VulkanGxBackend {
             has_presented_xfb: &mut self.has_presented_xfb,
             tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
             zfreeze_ref: &mut self.zfreeze_ref,
+            zfreeze_pending: &mut self.zfreeze_pending,
         };
         self.frontend.submit_fifo_to(bytes, mem1, &mut collector);
     }
@@ -640,6 +702,7 @@ impl VulkanGxBackend {
             has_presented_xfb: &mut self.has_presented_xfb,
             tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
             zfreeze_ref: &mut self.zfreeze_ref,
+            zfreeze_pending: &mut self.zfreeze_pending,
         };
         self.frontend.process_gp_fifo_to(mem1, &mut collector);
     }
@@ -929,6 +992,7 @@ impl VulkanGxBackend {
         self.xf_cache.invalidate_batch();
         let replacement = self.recycle_rx.as_ref()?.recv().ok()?;
         let active = self.active_batch.as_mut()?;
+        resolve_pending_zfreeze(&mut self.zfreeze_pending, active, &mut self.zfreeze_ref);
         active.pad_tail_for_idvs();
         Some(std::mem::replace(active, replacement))
     }
@@ -1040,6 +1104,7 @@ impl GxBackend for VulkanGxBackend {
         self.has_presented_xfb = false;
         self.tex_invalidated_this_frame = false;
         self.zfreeze_ref = [0.0, 0.0, 1.0];
+        self.zfreeze_pending = None;
         self.last_vi_target = (0, 0, 0, 0);
         let (tx, rx) = mpsc::sync_channel(1);
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
@@ -1074,6 +1139,7 @@ struct VkBatchCollector<'a> {
     has_presented_xfb: &'a mut bool,
     tex_invalidated_this_frame: &'a mut bool,
     zfreeze_ref: &'a mut [f32; 3],
+    zfreeze_pending: &'a mut Option<PendingZFreezeTri>,
 }
 
 impl VkBatchCollector<'_> {
@@ -1081,6 +1147,7 @@ impl VkBatchCollector<'_> {
         if self.batch.is_empty() {
             return;
         }
+        resolve_pending_zfreeze(self.zfreeze_pending, self.batch, self.zfreeze_ref);
         self.batch.pad_tail_for_idvs();
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
@@ -1129,19 +1196,20 @@ impl VkBatchCollector<'_> {
         if index_count == 0 {
             return;
         }
-        if !bp.zfreeze() && index_count >= 3 {
-            let tri_start = (first_index + index_count - 3) as usize;
-            let idxs = self.batch.indices.as_slice();
-            if let (Some(&i0), Some(&i1), Some(&i2)) =
-                (idxs.get(tri_start), idxs.get(tri_start + 1), idxs.get(tri_start + 2))
-            {
-                let verts = self.batch.vertices.as_slice();
-                if let (Some(v0), Some(v1), Some(v2)) =
-                    (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize))
-                {
-                    update_zfreeze_plane(v0, v1, v2, xf, bp, self.zfreeze_ref);
-                }
-            }
+        let zfreeze = bp.zfreeze();
+        if !zfreeze && index_count >= 3 {
+            let (x_off, y_off) = bp.scissor_offset();
+            *self.zfreeze_pending = Some(PendingZFreezeTri {
+                tri_start: first_index + index_count - 3,
+                x_orig: xf.viewport.x_orig - x_off as f32,
+                y_orig: xf.viewport.y_orig - y_off as f32,
+                wd: xf.viewport.wd,
+                ht: xf.viewport.ht,
+                far_z: xf.viewport.far_z,
+                z_range: xf.viewport.z_range,
+            });
+        } else if zfreeze {
+            resolve_pending_zfreeze(self.zfreeze_pending, self.batch, self.zfreeze_ref);
         }
 
         // Fast ~3 ns draw-coalescing path via O(1) generation counters: when BP/viewport/epoch
@@ -1186,6 +1254,60 @@ impl VkBatchCollector<'_> {
             }
         }
 
+        let mut tex_dims = [(0u16, 0u16); 8];
+        for (i, slot) in bound_textures.iter().enumerate() {
+            if slot.is_some() {
+                let tu = &bp.tex_units[i];
+                tex_dims[i] = (tu.width() as u16, tu.height() as u16);
+            }
+        }
+
+        // Texture-only fast path: when only BP texture-unit registers (`0x80..=0xBF`) or
+        // TMEM/TLUT commands changed and active texture dimensions match, `PipelineKey`,
+        // viewport/scissor/depth_range, and `TevUniforms` are guaranteed unchanged.
+        if self.last_draw_state.matches_non_tex(
+            xf.viewport_gen,
+            bp.non_tex_gen,
+            prim_is_pt_line,
+            self.render_scale,
+            zfreeze,
+        ) && tex_dims == self.last_draw_state.tex_dims
+        {
+            let pipe_idx = self.last_draw_state.pipe_idx;
+            let ubo_idx = self.last_draw_state.ubo_idx;
+            let viewport = self.last_draw_state.viewport;
+            let depth_range = self.last_draw_state.depth_range;
+            let scissor = self.last_draw_state.scissor;
+            self.last_draw_state.bp_gen = bp.generation;
+            self.last_draw_state.tex_epoch = tex_epoch;
+
+            if let Some(&GxBatchOp::Draw(prev_idx)) = self.batch.ops.last() {
+                let prev = &mut self.batch.draws[prev_idx];
+                if prev.first_index.saturating_add(prev.index_count) == first_index
+                    && prev.pipe_idx == pipe_idx
+                    && prev.ubo_idx == ubo_idx
+                    && prev.bound_textures == bound_textures
+                {
+                    prev.index_count = prev.index_count.saturating_add(index_count);
+                    return;
+                }
+            }
+
+            let draw_idx = self.batch.draws.len();
+            self.batch.draws.push(GpuDrawCall {
+                pipe_idx,
+                ubo_idx,
+                first_index,
+                index_count,
+                viewport,
+                depth_range,
+                scissor,
+                bound_textures,
+            });
+            self.batch.ops.push(GxBatchOp::Draw(draw_idx));
+            return;
+        }
+
         let flip_cull = (xf.viewport.wd < 0.0) ^ (xf.viewport.ht > 0.0);
         let key = PipelineKey::from_bp_with_prim_and_flip(
             bp,
@@ -1215,14 +1337,6 @@ impl VkBatchCollector<'_> {
         let depth_range = [near_z, far_z];
         let scissor = [sc_l, sc_t, (sc_r - sc_l).max(1), (sc_b - sc_t).max(1)];
 
-        self.last_draw_state.capture(
-            xf.viewport_gen,
-            bp.generation,
-            prim_is_pt_line,
-            tex_epoch,
-            self.render_scale,
-        );
-
         // Secondary coalescing check when an unrelated BP register changed without altering
         // effective PipelineKey/TevUniforms/textures (checked against `prev.ubo_idx` directly
         // so reused earlier UBO slots also coalesce cleanly!).
@@ -1236,13 +1350,45 @@ impl VkBatchCollector<'_> {
                 && prev.scissor == scissor
                 && self.batch.ubo_buf.matches_slot(prev.ubo_idx, &uniforms)
             {
+                let pipe_idx = prev.pipe_idx;
+                let ubo_idx = prev.ubo_idx;
                 prev.index_count = prev.index_count.saturating_add(index_count);
+                self.last_draw_state.capture_full(
+                    xf.viewport_gen,
+                    bp.generation,
+                    bp.non_tex_gen,
+                    prim_is_pt_line,
+                    tex_epoch,
+                    self.render_scale,
+                    zfreeze,
+                    tex_dims,
+                    pipe_idx,
+                    ubo_idx,
+                    viewport,
+                    depth_range,
+                    scissor,
+                );
                 return;
             }
         }
 
         let pipe_idx = self.batch.intern_pipeline_key(key);
         let ubo_idx = self.batch.ubo_buf.push_or_reuse(&uniforms);
+        self.last_draw_state.capture_full(
+            xf.viewport_gen,
+            bp.generation,
+            bp.non_tex_gen,
+            prim_is_pt_line,
+            tex_epoch,
+            self.render_scale,
+            zfreeze,
+            tex_dims,
+            pipe_idx,
+            ubo_idx,
+            viewport,
+            depth_range,
+            scissor,
+        );
         let draw_idx = self.batch.draws.len();
         self.batch.draws.push(GpuDrawCall {
             pipe_idx,
@@ -1474,6 +1620,7 @@ impl GxEventSink for VkBatchCollector<'_> {
 
             if needs_ram_sync {
                 let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
+                resolve_pending_zfreeze(self.zfreeze_pending, self.batch, self.zfreeze_ref);
                 self.batch.pad_tail_for_idvs();
                 self.xf_cache.invalidate_batch();
                 let Ok(replacement) = self.recycle_rx.recv() else {
@@ -1545,6 +1692,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             *self.efb_gpu_color_dirty = true;
             *self.efb_gpu_depth_dirty = true;
         }
+        resolve_pending_zfreeze(self.zfreeze_pending, self.batch, self.zfreeze_ref);
         self.batch.pad_tail_for_idvs();
         self.last_draw_state.valid = false;
         self.xf_cache.invalidate_batch();
@@ -1754,29 +1902,94 @@ fn raw_vertex_clip_pos(v: &RawGpuVertex, xf: &XfState, bp: &BpState) -> [f32; 4]
     [cx, cy, cz, cw]
 }
 
-/// Computes the Flipper Z-freeze reference depth plane `[dz_dx, dz_dy, z_origin]`
-/// (normalized to `[0.0, 1.0]` per native 1x EFB pixel) from the last non-zfreeze triangle.
-fn update_zfreeze_plane(
-    v0: &GpuVertex,
-    v1: &GpuVertex,
-    v2: &GpuVertex,
-    xf: &XfState,
-    bp: &BpState,
+/// Lazily resolves a deferred non-zfreeze triangle inside `batch` into
+/// `out_plane` (`[dz_dx, dz_dy, z_origin]`, normalized to `[0.0, 1.0]` per native
+/// 1x EFB pixel) using the vertex's own `xf_pool` header and matrix bank.
+#[cold]
+#[inline(never)]
+fn resolve_pending_zfreeze(
+    pending: &mut Option<PendingZFreezeTri>,
+    batch: &GxFrameBatch,
     out_plane: &mut [f32; 3],
 ) {
-    let (x_off, y_off) = bp.scissor_offset();
-    let vp = &xf.viewport;
-    let x_orig = vp.x_orig - x_off as f32;
-    let y_orig = vp.y_orig - y_off as f32;
+    let Some(p) = pending.take() else {
+        return;
+    };
+    let tri_start = p.tri_start as usize;
+    let idxs = batch.indices.as_slice();
+    let (Some(&i0), Some(&i1), Some(&i2)) =
+        (idxs.get(tri_start), idxs.get(tri_start + 1), idxs.get(tri_start + 2))
+    else {
+        return;
+    };
+    let verts = batch.vertices.as_slice();
+    let (Some(v0), Some(v1), Some(v2)) =
+        (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize))
+    else {
+        return;
+    };
+    let pool = batch.xf_pool.as_slice();
+    let u4_to_f4 = |w: [u32; 4]| {
+        [f32::from_bits(w[0]), f32::from_bits(w[1]), f32::from_bits(w[2]), f32::from_bits(w[3])]
+    };
     let to_screen = |v: &GpuVertex| -> Option<[f32; 3]> {
-        let c = raw_vertex_clip_pos(v, xf, bp);
-        if c[3].abs() < 1e-12 {
+        let hdr_off = v.xf_hdr_off as usize;
+        if hdr_off + XF_HDR_WORDS > pool.len() {
             return None;
         }
-        let inv_w = 1.0 / c[3];
-        let sx = x_orig + (c[0] * inv_w) * vp.wd;
-        let sy = y_orig + (c[1] * inv_w) * vp.ht;
-        let sz = (vp.far_z + (c[2] * inv_w) * vp.z_range) / 16_777_215.0;
+        let pos_off = pool[hdr_off][0] as usize;
+        let row = ((v.mtx_a & 0x3F) as usize).min(61);
+        if pos_off + row + 3 > pool.len() {
+            return None;
+        }
+        let r0 = u4_to_f4(pool[pos_off + row]);
+        let r1 = u4_to_f4(pool[pos_off + row + 1]);
+        let r2 = u4_to_f4(pool[pos_off + row + 2]);
+        let [px, py, pz] = v.pos;
+        let mv_x = r0[0] * px + r0[1] * py + r0[2] * pz + r0[3];
+        let mv_y = r1[0] * px + r1[1] * py + r1[2] * pz + r1[3];
+        let mv_z = r2[0] * px + r2[1] * py + r2[2] * pz + r2[3];
+
+        let p0123 = u4_to_f4(pool[hdr_off + 1]);
+        let p45oy = u4_to_f4(pool[hdr_off + 2]);
+        let ortho = p45oy[2] != 0.0;
+        let (mut cx, mut cy, cz, cw) = if ortho {
+            (
+                p0123[0] * mv_x + p0123[1],
+                p0123[2] * mv_y + p0123[3],
+                p45oy[0] * mv_z + p45oy[1],
+                1.0f32,
+            )
+        } else {
+            (
+                p0123[0] * mv_x + p0123[1] * mv_z,
+                p0123[2] * mv_y + p0123[3] * mv_z,
+                p45oy[0] * mv_z + p45oy[1],
+                -mv_z,
+            )
+        };
+        let corner = (v.mtx_b >> 24) & 7;
+        if corner != 0 {
+            let lp = u4_to_f4(pool[hdr_off + 17]);
+            let y_sign = p45oy[3];
+            let (ox, oy) = match corner {
+                1 => (0.0, lp[0] * y_sign),
+                2 => (-lp[1], -lp[2] * y_sign),
+                3 => (lp[1], -lp[2] * y_sign),
+                4 => (lp[1], lp[2] * y_sign),
+                5 => (-lp[1], lp[2] * y_sign),
+                _ => (0.0, 0.0),
+            };
+            cx += ox * cw;
+            cy += oy * cw;
+        }
+        if cw.abs() < 1e-12 {
+            return None;
+        }
+        let inv_w = 1.0 / cw;
+        let sx = p.x_orig + (cx * inv_w) * p.wd;
+        let sy = p.y_orig + (cy * inv_w) * p.ht;
+        let sz = (p.far_z + (cz * inv_w) * p.z_range) / 16_777_215.0;
         Some([sx, sy, sz])
     };
     let (Some(p0), Some(p1), Some(p2)) = (to_screen(v0), to_screen(v1), to_screen(v2)) else {
@@ -2188,7 +2401,8 @@ fn emit_raw_topology_indexed(
     let base = out_verts.len() as u32;
     let ext_base_word = xf_pool.len() as u32;
     let mut ext_written = 0usize;
-    let written = cp.decode_vertices_raw_slice(
+    let written = vertex_simd::decode_vertices_raw_simd(
+        cp,
         vtx_bytes,
         valid_count,
         vat,
@@ -2198,7 +2412,20 @@ fn emit_raw_topology_indexed(
         xf_pool.spare_slice_mut(),
         ext_base_word,
         &mut ext_written,
-    );
+    )
+    .unwrap_or_else(|| {
+        cp.decode_vertices_raw_slice(
+            vtx_bytes,
+            valid_count,
+            vat,
+            xf_hdr_off,
+            mem1,
+            out_verts.spare_slice_mut(),
+            xf_pool.spare_slice_mut(),
+            ext_base_word,
+            &mut ext_written,
+        )
+    });
     out_verts.advance_len(written);
     if ext_written > 0 {
         xf_pool.advance_len(ext_written);

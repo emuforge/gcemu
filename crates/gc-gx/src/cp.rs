@@ -465,14 +465,21 @@ const _: () = assert!(std::mem::size_of::<RawGpuVertex>() == 64);
 /// texcoord slot (`0..8`), avoiding per-vertex bitfield extraction and float
 /// division in [`CpState::decode_vertex`] / [`CpState::decode_vertices_into`].
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CompiledTexAttr {
-    tex_idx: u8,
-    mode: VertexCompFormat,
-    fmt: ComponentFormat,
-    comps: u8,
-    scale: f32,
-    array_idx: u8,
-    byte_off: u8,
+pub struct CompiledTexAttr {
+    /// Texcoord slot index (`0..8`).
+    pub tex_idx: u8,
+    /// Addressing mode (`NotPresent`, `Direct`, `Index8`, `Index16`).
+    pub mode: VertexCompFormat,
+    /// Component numeric format.
+    pub fmt: ComponentFormat,
+    /// Number of components (`1` = S, `2` = ST).
+    pub comps: u8,
+    /// Precomputed dequantization multiplier (`1.0 / (1 << frac)`).
+    pub scale: f32,
+    /// CP array table index (`4 + tex_idx`).
+    pub array_idx: u8,
+    /// Byte offset inside the packed FIFO vertex.
+    pub byte_off: u8,
 }
 
 impl Default for CompiledTexAttr {
@@ -492,27 +499,47 @@ impl Default for CompiledTexAttr {
 /// Precompiled per-VAT vertex format layout derived from `VCD_LO`, `VCD_HI`,
 /// and `vats[vat_idx]`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct CompiledVat {
-    vertex_size: u32,
-    mtx_mask: u16,
-    pos_off: u8,
-    pos_mode: VertexCompFormat,
-    pos_fmt: ComponentFormat,
-    pos_comps: u8,
-    pos_scale: f32,
-    norm_off: u8,
-    norm_mode: VertexCompFormat,
-    norm_fmt: ComponentFormat,
-    norm_scale: f32,
-    norm_is_ntb: bool,
-    norm_index3: bool,
-    col_off: [u8; 2],
-    col_mode: [VertexCompFormat; 2],
-    col_fmt: [ColorFormat; 2],
-    needs_ext: bool,
-    ext_words: u8,
-    active_tex_count: u8,
-    active_tex: [CompiledTexAttr; 8],
+pub struct CompiledVat {
+    /// Packed FIFO vertex size in bytes.
+    pub vertex_size: u32,
+    /// 9-bit per-vertex matrix index presence mask (`bit 0 = pos, bits 1..=8 = tex0..7`).
+    pub mtx_mask: u16,
+    /// Byte offset of position inside the FIFO vertex.
+    pub pos_off: u8,
+    /// Position addressing mode.
+    pub pos_mode: VertexCompFormat,
+    /// Position component format.
+    pub pos_fmt: ComponentFormat,
+    /// Position component count (`2` or `3`).
+    pub pos_comps: u8,
+    /// Position dequantization scale.
+    pub pos_scale: f32,
+    /// Byte offset of normal inside the FIFO vertex.
+    pub norm_off: u8,
+    /// Normal addressing mode.
+    pub norm_mode: VertexCompFormat,
+    /// Normal component format.
+    pub norm_fmt: ComponentFormat,
+    /// Normal dequantization scale.
+    pub norm_scale: f32,
+    /// True when normal supplies full N/B/T tangent basis (3 vectors).
+    pub norm_is_ntb: bool,
+    /// True when indexed NTB uses three separate indices (`index3`).
+    pub norm_index3: bool,
+    /// Byte offsets of color 0 and color 1 inside the FIFO vertex.
+    pub col_off: [u8; 2],
+    /// Addressing modes of color 0 and color 1.
+    pub col_mode: [VertexCompFormat; 2],
+    /// Formats of color 0 and color 1.
+    pub col_fmt: [ColorFormat; 2],
+    /// True when vertices spill extended data (`nrm1`/`nrm2` or `tex2..7`) to `XfPool`.
+    pub needs_ext: bool,
+    /// Number of `uvec4` words spilled per vertex into `XfPool` (`0`, `2`, or `5`).
+    pub ext_words: u8,
+    /// Number of active entries in `active_tex`.
+    pub active_tex_count: u8,
+    /// Compact list of active texture coordinate descriptors.
+    pub active_tex: [CompiledTexAttr; 8],
 }
 
 impl Default for CompiledVat {
@@ -1156,6 +1183,13 @@ impl CpState {
     #[must_use]
     pub const fn vat_mtx_mask(&self, vat_idx: u8) -> u16 {
         self.compiled_vats[(vat_idx & 7) as usize].mtx_mask
+    }
+
+    /// Returns the precompiled `VCD`/`VAT` layout descriptor for `vat_idx` (`0..7`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn compiled_vat(&self, vat_idx: u8) -> &CompiledVat {
+        &self.compiled_vats[(vat_idx & 7) as usize]
     }
 
     /// Returns a default [`RawGpuVertex`] populated with the current CP default

@@ -424,6 +424,9 @@ pub struct BpState {
     pub generation: u64,
     /// Monotonic generation counter for `SU_SSIZE`/`SU_TSIZE` and `LINE_PT_WIDTH` (not serialized).
     pub tex_coord_gen: u64,
+    /// Monotonic generation counter bumped only when non-texture-unit BP registers change
+    /// (excluding `0x80..=0xBF` texture units and `0x60..=0x66` TMEM/TLUT commands, not serialized).
+    pub non_tex_gen: u64,
 }
 
 impl PartialEq for BpState {
@@ -470,6 +473,7 @@ impl Default for BpState {
             tmem: Box::new([0u8; TMEM_SIZE]),
             generation: 1,
             tex_coord_gen: 1,
+            non_tex_gen: 1,
         }
     }
 }
@@ -486,6 +490,7 @@ impl Stateful for BpState {
         if io.loading() {
             self.generation = self.generation.wrapping_add(1);
             self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
+            self.non_tex_gen = self.non_tex_gen.wrapping_add(1);
         }
     }
 }
@@ -539,6 +544,7 @@ impl BpState {
         self.tev_konst = fresh.tev_konst;
         self.generation = self.generation.wrapping_add(1);
         self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
+        self.non_tex_gen = self.non_tex_gen.wrapping_add(1);
     }
 
     /// Applies a `GX_LOAD_BP_REG` (`0x61 <reg> <val24>`) write, honoring `BPMEM_BP_MASK`.
@@ -560,6 +566,9 @@ impl BpState {
         // Mirror decoded structures and bump generation only when the register value changed.
         if new_val != old {
             self.generation = self.generation.wrapping_add(1);
+            if !(0x80..=0xBF).contains(&addr) && !(0x60..=0x66).contains(&addr) {
+                self.non_tex_gen = self.non_tex_gen.wrapping_add(1);
+            }
             if (0x30..=0x3F).contains(&addr) {
                 self.tex_coord_gen = self.tex_coord_gen.wrapping_add(1);
                 let tc = ((addr - 0x30) >> 1) as usize;
