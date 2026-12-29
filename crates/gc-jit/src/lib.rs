@@ -1560,9 +1560,12 @@ impl GekkoJit {
                 }
                 self.ctx.locked_l1_ptr =
                     if l1_enabled { locked_l1_base_ptr } else { core::ptr::null_mut() };
+                let prev_mode = self.ctx.mode;
                 self.ctx.fast_mem1_mode = f.fast_mem1_mode;
                 self.ctx.mode = m;
-                self.clear_dtlb();
+                if m != prev_mode {
+                    self.clear_dtlb();
+                }
                 (m, f)
             };
 
@@ -1682,9 +1685,11 @@ impl GekkoJit {
                         Self::sync_ctx_to_cpu(&self.ctx, cpu);
                         ctx_live = false;
                         self.record_fallback(cpu, bus, 2);
+                        let _ = cpu.take_last_paged_dtlb();
                         let _ = cpu.step(bus);
                         self.stats.interp_steps += 1;
                         self.apply_cpu_invalidations(cpu, bus, fastmem_available, &mut inval_buf);
+                        self.warm_dtlb_from_cpu(cpu);
                         cached_mode = None;
                         self.sync_tb_anchor(cpu);
                     }
@@ -1735,6 +1740,23 @@ impl GekkoJit {
     }
 
     #[inline]
+    fn warm_dtlb_from_cpu(&mut self, cpu: &mut Gekko) {
+        if let Some((va_page, phys_page, is_write)) = cpu.take_last_paged_dtlb()
+            && (cpu.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+        {
+            let idx = ((va_page >> 12) & context::DTLB_MASK) as usize;
+            if is_write {
+                let page = (phys_page >> 12) as usize;
+                if page < MEM1_PAGES && self.smc.code_pages[page] == 0 {
+                    self.ctx.dtlb_w[idx] = [va_page, phys_page];
+                }
+            } else {
+                self.ctx.dtlb_r[idx] = [va_page, phys_page];
+            }
+        }
+    }
+
+    #[inline]
     fn apply_cpu_invalidations<B: Bus>(
         &mut self,
         cpu: &mut Gekko,
@@ -1743,6 +1765,9 @@ impl GekkoJit {
         inval_buf: &mut Vec<(u32, u32)>,
     ) {
         let inv = cpu.drain_jit_invalidations(inval_buf);
+        if inv.all || inv.paged_all || inv.tlb_sets != 0 || inv.clear_dtlb {
+            let _ = cpu.take_last_paged_dtlb();
+        }
         if inv.all {
             self.clear();
             if fastmem_available {
@@ -2053,23 +2078,12 @@ impl GekkoJit {
         let Some(meta) = self.blocks.remove(&key) else {
             return;
         };
-        if dropped.is_none() {
-            let start = meta.code as usize;
-            let end = start.saturating_add(meta.code_len);
-            let mut modified_part: Option<usize> = None;
-            for (p, part) in self.fastmem_faults.iter_mut().enumerate() {
-                if !part.is_empty()
-                    && part.first().is_some_and(|e| e.fault_pc < end)
-                    && part.last().is_some_and(|e| e.fault_pc >= start)
-                {
-                    part.retain(|e| e.fault_pc < start || e.fault_pc >= end);
-                    modified_part = Some(p);
-                }
-            }
-            if let Some(p) = modified_part {
-                self.sync_fault_part(p);
-            }
-        }
+        // Note: `CodeParts` is strictly bump-allocated per ring partition and never overwrites
+        // an evicted block in place before `handle_dropped_partition()` / `clear()` clears the
+        // entire partition's `fastmem_faults[p]` vector. Leaving unreachable entries in
+        // `fastmem_faults[p]` preserves monotonic sorting and avoids an O(N) `retain()` scan on
+        // every `tlbie` / `icbi` eviction (O(N^2) in paged-code titles like Rogue Squadron).
+        let _ = meta.code_len;
         let slot = ((meta.pc >> 2) & DISPATCH_MASK) as usize;
         if self.dispatch[slot].pc == meta.pc
             && self.dispatch[slot].mode == meta.mode

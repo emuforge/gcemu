@@ -121,6 +121,9 @@ pub struct Gekko {
     pub(crate) jit_inval_dtlb: bool,
     /// Pending physical `(addr, len)` ranges invalidated by `icbi` or L1->MEM1 DMA.
     pub(crate) jit_inval_ranges: Vec<(u32, u32)>,
+    /// Most recent supervisor paged-MEM1 translation `(va_page, phys_page, is_write)` for
+    /// warming `GekkoJit`'s software DTLB after FP/PS interpreter fallbacks (not savestate).
+    pub(crate) last_paged_dtlb: Option<(u32, u32, bool)>,
 }
 
 impl Default for Gekko {
@@ -171,6 +174,7 @@ impl Gekko {
             jit_inval_tlb_sets: 0,
             jit_inval_dtlb: false,
             jit_inval_ranges: Vec::new(),
+            last_paged_dtlb: None,
         };
         cpu.reset();
         cpu
@@ -225,6 +229,7 @@ impl Gekko {
         self.jit_inval_tlb_sets = 0;
         self.jit_inval_dtlb = true;
         self.jit_inval_ranges.clear();
+        self.last_paged_dtlb = None;
     }
 
     /// Invalidates all L1 Instruction Cache entries (e.g., on `HID0.ICFI` or reset).
@@ -310,6 +315,13 @@ impl Gekko {
             }
         }
         inv
+    }
+
+    /// Pops the most recent supervisor paged-MEM1 translation `(va_page, phys_page, is_write)`
+    /// recorded by interpreter data accesses so `GekkoJit` can warm `dtlb_r`/`dtlb_w`.
+    #[inline]
+    pub const fn take_last_paged_dtlb(&mut self) -> Option<(u32, u32, bool)> {
+        self.last_paged_dtlb.take()
     }
 
     /// Enables or disables O(1) idle wait-loop fast-forwarding.

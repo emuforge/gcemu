@@ -512,7 +512,15 @@ impl Gekko {
     fn translate_data<B: Bus>(&mut self, bus: &mut B, ea: u32, write: bool) -> Option<(u32, bool)> {
         let kind = if write { AccessKind::Write } else { AccessKind::Read };
         match self.translate(bus, ea, kind) {
-            Translation::Mapped { phys, wi } => Some((phys, wi)),
+            Translation::Mapped { phys, wi } => {
+                if (self.msr & (msr_bits::DR | msr_bits::PR)) == msr_bits::DR
+                    && (ea & 0x8000_0000) == 0
+                    && ((phys & 0xFFFF_F000) as usize) + 4096 <= MEM1_SIZE
+                {
+                    self.last_paged_dtlb = Some((ea & 0xFFFF_F000, phys & 0xFFFF_F000, write));
+                }
+                Some((phys, wi))
+            }
             Translation::ProtectionFault => {
                 self.raise_dsi(ea, write, true);
                 None
