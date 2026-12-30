@@ -90,12 +90,15 @@ pub struct PostParams {
     pub filter: [f32; 4],
 }
 
-/// Compute shader uniform parameters for GPU-resident EFB-to-Texture conversion (`set = 0, binding = 0`).
+/// Compute shader uniform parameters for direct GPU image-to-image EFB-to-Texture
+/// conversion (`set = 0, binding = 0`, Dolphin `TextureConversionShader` style).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EfbCopyParams {
-    /// `[src_width, src_height, dst_width, dst_height]`
-    pub dims: [u32; 4],
+    /// `[src_x, src_y, src_width, src_height]` in scaled EFB texels.
+    pub src_rect: [u32; 4],
+    /// `[copy_width, copy_height, dst_y_px, 0]` in scaled destination texels.
+    pub dst_rect: [u32; 4],
     /// `[copy_format_u32, half_scale, intensity_yuv, is_depth | (efb_has_alpha << 1)]`
     pub flags: [u32; 4],
 }
@@ -4020,51 +4023,59 @@ fn emit_alpha_compare(
     b.emit_res(op::F_ADD, f32_ty, &[ad, add_v])
 }
 
-/// Emits the GPU-resident EFB-to-Texture conversion compute SPIR-V 1.3 shader
-/// (`local_size = (8, 8, 1)`), preserving exact alpha, channel swizzles,
-/// intensity YUV, half-scale 2x2 box averaging, and depth formats.
+/// Emits the direct GPU image-to-image EFB-to-Texture conversion compute SPIR-V 1.3
+/// shader (`local_size = (8, 8, 1)`, Dolphin `TextureConversionShader` style).
+///
+/// Fetches directly from hardware-tiled `efb_color` (`binding = 1`) or `efb_depth`
+/// (`binding = 2`) via `OpImageFetch` and writes directly into the destination
+/// `rgba8` GPU texture (`binding = 3`) via `OpImageWrite`, eliminating intermediate
+/// linear staging buffers while preserving exact alpha, channel swizzles, intensity
+/// YUV, half-scale 2x2 box averaging, and Z24 depth formats.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn build_efb_copy_tex_spirv() -> Vec<u32> {
     let mut b = SpvBuilder::new();
     let u32_ty = b.ty_u32();
+    let i32_ty = b.ty_i32();
     let f32_ty = b.ty_f32();
     let bool_ty = b.ty_bool();
+    let ivec2_ty = b.ty_ivec2();
+    let vec4_ty = b.ty_vec4();
     let uvec3_ty = b.ty_uvec3();
     let uvec4_ty = b.ty_uvec4();
 
-    // EfbCopyParams UBO (binding 0): dims + flags
-    let ubo_ty = b.ty_struct(&[uvec4_ty, uvec4_ty]);
+    // EfbCopyParams UBO (binding 0): src_rect + dst_rect + flags
+    let ubo_ty = b.ty_struct(&[uvec4_ty, uvec4_ty, uvec4_ty]);
     b.decorate(ubo_ty, enums::DEC_BLOCK, &[]);
     b.member_decorate(ubo_ty, 0, enums::DEC_OFFSET, &[0]);
     b.member_decorate(ubo_ty, 1, enums::DEC_OFFSET, &[16]);
+    b.member_decorate(ubo_ty, 2, enums::DEC_OFFSET, &[32]);
     let ubo_var = b.global_var(enums::SC_UNIFORM, ubo_ty);
     b.decorate(ubo_var, enums::DEC_DESCRIPTOR_SET, &[0]);
     b.decorate(ubo_var, enums::DEC_BINDING, &[0]);
 
-    let rt_u32 = b.ty_runtime_array(u32_ty);
-    b.decorate(rt_u32, enums::DEC_ARRAY_STRIDE, &[4]);
-    let ssbo_ro_ty = b.ty_struct(&[rt_u32]);
-    b.decorate(ssbo_ro_ty, enums::DEC_BLOCK, &[]);
-    b.member_decorate(ssbo_ro_ty, 0, enums::DEC_OFFSET, &[0]);
-    b.member_decorate(ssbo_ro_ty, 0, enums::DEC_NON_WRITABLE, &[]);
-    let ssbo_rw_ty = b.ty_struct(&[rt_u32]);
-    b.decorate(ssbo_rw_ty, enums::DEC_BLOCK, &[]);
-    b.member_decorate(ssbo_rw_ty, 0, enums::DEC_OFFSET, &[0]);
+    let img_sampled_ty = b.ty_image_2d_sampled();
+    let img_storage_ty = b.ty_image_2d_storage_rgba8();
 
-    let src_buf = b.global_var(enums::SC_STORAGE_BUFFER, ssbo_ro_ty);
-    b.decorate(src_buf, enums::DEC_DESCRIPTOR_SET, &[0]);
-    b.decorate(src_buf, enums::DEC_BINDING, &[1]);
+    let efb_color_var = b.global_var(enums::SC_UNIFORM_CONSTANT, img_sampled_ty);
+    b.decorate(efb_color_var, enums::DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(efb_color_var, enums::DEC_BINDING, &[1]);
 
-    let dst_buf = b.global_var(enums::SC_STORAGE_BUFFER, ssbo_rw_ty);
-    b.decorate(dst_buf, enums::DEC_DESCRIPTOR_SET, &[0]);
-    b.decorate(dst_buf, enums::DEC_BINDING, &[2]);
+    let efb_depth_var = b.global_var(enums::SC_UNIFORM_CONSTANT, img_sampled_ty);
+    b.decorate(efb_depth_var, enums::DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(efb_depth_var, enums::DEC_BINDING, &[2]);
+
+    let dst_img_var = b.global_var(enums::SC_UNIFORM_CONSTANT, img_storage_ty);
+    b.decorate(dst_img_var, enums::DEC_DESCRIPTOR_SET, &[0]);
+    b.decorate(dst_img_var, enums::DEC_BINDING, &[3]);
+    b.decorate(dst_img_var, enums::DEC_NON_READABLE, &[]);
 
     let gid_var = b.global_var(enums::SC_INPUT, uvec3_ty);
     b.decorate(gid_var, enums::DEC_BUILT_IN, &[enums::BUILTIN_GLOBAL_INVOCATION_ID]);
 
     let c0_i = b.const_i32(0);
     let c1_i = b.const_i32(1);
+    let c2_i = b.const_i32(2);
     let c0_u = b.const_u32(0);
     let c1_u = b.const_u32(1);
     let c2_u = b.const_u32(2);
@@ -4078,28 +4089,38 @@ pub fn build_efb_copy_tex_spirv() -> Vec<u32> {
     let c10_u = b.const_u32(10);
     let c11_u = b.const_u32(11);
     let c12_u = b.const_u32(12);
-    let c16_u = b.const_u32(16);
-    let c24_u = b.const_u32(24);
     let c255_u = b.const_u32(255);
     let f0 = b.const_f32(0.0);
     let f0_5 = b.const_f32(0.5);
     let f1 = b.const_f32(1.0);
+    let f255 = b.const_f32(255.0);
+    let f_inv255 = b.const_f32(1.0 / 255.0);
     let f_zmax = b.const_f32(16_777_215.0);
 
     let ptr_ubo_uvec4 = b.ty_ptr(enums::SC_UNIFORM, uvec4_ty);
-    let ptr_ssbo_u32 = b.ty_ptr(enums::SC_STORAGE_BUFFER, u32_ty);
 
     let main_id = b.begin_main();
+    let var_r = b.local_var(u32_ty);
+    let var_g = b.local_var(u32_ty);
+    let var_b = b.local_var(u32_ty);
+    let var_a = b.local_var(u32_ty);
+
     let gid = b.load(uvec3_ty, gid_var);
     let gx = b.extract(u32_ty, gid, 0);
     let gy = b.extract(u32_ty, gid, 1);
 
-    let p_dims = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c0_i]);
-    let dims = b.load(uvec4_ty, p_dims);
-    let src_w = b.extract(u32_ty, dims, 0);
-    let src_h = b.extract(u32_ty, dims, 1);
-    let dst_w = b.extract(u32_ty, dims, 2);
-    let dst_h = b.extract(u32_ty, dims, 3);
+    let p_src = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c0_i]);
+    let src_rect = b.load(uvec4_ty, p_src);
+    let src_x = b.extract(u32_ty, src_rect, 0);
+    let src_y = b.extract(u32_ty, src_rect, 1);
+    let src_w = b.extract(u32_ty, src_rect, 2);
+    let src_h = b.extract(u32_ty, src_rect, 3);
+
+    let p_dst = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c1_i]);
+    let dst_rect = b.load(uvec4_ty, p_dst);
+    let dst_w = b.extract(u32_ty, dst_rect, 0);
+    let dst_h = b.extract(u32_ty, dst_rect, 1);
+    let dst_y_px = b.extract(u32_ty, dst_rect, 2);
 
     let in_x = b.emit_res(op::U_LESS_THAN, bool_ty, &[gx, dst_w]);
     let in_y = b.emit_res(op::U_LESS_THAN, bool_ty, &[gy, dst_h]);
@@ -4110,7 +4131,7 @@ pub fn build_efb_copy_tex_spirv() -> Vec<u32> {
     b.branch_if(in_bounds, body_lbl, done_lbl, done_lbl);
     b.label(body_lbl);
 
-    let p_flags = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c1_i]);
+    let p_flags = b.access_chain(ptr_ubo_uvec4, ubo_var, &[c2_i]);
     let flags = b.load(uvec4_ty, p_flags);
     let fmt = b.extract(u32_ty, flags, 0);
     let half_scale = b.extract(u32_ty, flags, 1);
@@ -4128,16 +4149,38 @@ pub fn build_efb_copy_tex_spirv() -> Vec<u32> {
     let sy0_raw = b.emit_res(op::SELECT, u32_ty, &[do_half, gy2, gy]);
     let sx0 = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[sx0_raw, c0_u, max_x]);
     let sy0 = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[sy0_raw, c0_u, max_y]);
+    let sx0_p1 = b.emit_res(op::I_ADD, u32_ty, &[sx0, c1_u]);
+    let sx1 = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[sx0_p1, c0_u, max_x]);
+    let sy0_p1 = b.emit_res(op::I_ADD, u32_ty, &[sy0, c1_u]);
+    let sy1 = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[sy0_p1, c0_u, max_y]);
 
-    let read_px = |b: &mut SpvBuilder, px: u32, py: u32| -> u32 {
-        let row = b.emit_res(op::I_MUL, u32_ty, &[py, src_w]);
-        let idx = b.emit_res(op::I_ADD, u32_ty, &[row, px]);
-        let ptr = b.access_chain(ptr_ssbo_u32, src_buf, &[c0_i, idx]);
-        b.load(u32_ty, ptr)
+    let make_coord = |b: &mut SpvBuilder, ox: u32, oy: u32| -> u32 {
+        let ax = b.emit_res(op::I_ADD, u32_ty, &[src_x, ox]);
+        let ay = b.emit_res(op::I_ADD, u32_ty, &[src_y, oy]);
+        let ix = b.emit_res(op::BITCAST, i32_ty, &[ax]);
+        let iy = b.emit_res(op::BITCAST, i32_ty, &[ay]);
+        b.emit_res(op::COMPOSITE_CONSTRUCT, ivec2_ty, &[ix, iy])
     };
+    let c00 = make_coord(&mut b, sx0, sy0);
+    let c10 = make_coord(&mut b, sx1, sy0);
+    let c01 = make_coord(&mut b, sx0, sy1);
+    let c11 = make_coord(&mut b, sx1, sy1);
 
-    let depth_word_to_rgba = |b: &mut SpvBuilder, word: u32| -> [u32; 4] {
-        let df = b.emit_res(op::BITCAST, f32_ty, &[word]);
+    let depth_flag = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[is_depth, c0_u]);
+    let has_a_flag = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[efb_has_alpha, c0_u]);
+
+    // Uniform branch so color copies never touch `efb_depth` and depth copies never touch `efb_color`.
+    let depth_lbl = b.id();
+    let color_lbl = b.id();
+    let sampled_merge = b.id();
+    b.branch_if(depth_flag, depth_lbl, color_lbl, sampled_merge);
+
+    // Depth path: OpImageFetch from `efb_depth` (D32_SFLOAT) -> Z24 [hi, mid, lo, 255].
+    b.label(depth_lbl);
+    let img_d = b.load(img_sampled_ty, efb_depth_var);
+    let fetch_depth = |b: &mut SpvBuilder, coord: u32| -> [u32; 4] {
+        let dv = b.emit_res(op::IMAGE_FETCH, vec4_ty, &[img_d, coord, enums::IMG_OP_LOD, c0_i]);
+        let df = b.extract(f32_ty, dv, 0);
         let cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[df, f0, f1]);
         let sc = b.emit_res(op::F_MUL, f32_ty, &[cl, f_zmax]);
         let rd = b.emit_res(op::F_ADD, f32_ty, &[sc, f0_5]);
@@ -4147,46 +4190,81 @@ pub fn build_efb_copy_tex_spirv() -> Vec<u32> {
         let bl = bitfield_u32(b, z24, 0, 0xFF);
         [r, g, bl, c255_u]
     };
-
-    let depth_flag = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[is_depth, c0_u]);
-    let has_a_flag = b.emit_res(op::I_NOT_EQUAL, bool_ty, &[efb_has_alpha, c0_u]);
-    let decode_word = |b: &mut SpvBuilder, word: u32| -> [u32; 4] {
-        let cr = bitfield_u32(b, word, 0, 0xFF);
-        let cg = bitfield_u32(b, word, 8, 0xFF);
-        let cb = bitfield_u32(b, word, 16, 0xFF);
-        let ca_raw = bitfield_u32(b, word, 24, 0xFF);
-        let ca = b.emit_res(op::SELECT, u32_ty, &[has_a_flag, ca_raw, c255_u]);
-        let dz = depth_word_to_rgba(b, word);
-        [
-            b.emit_res(op::SELECT, u32_ty, &[depth_flag, dz[0], cr]),
-            b.emit_res(op::SELECT, u32_ty, &[depth_flag, dz[1], cg]),
-            b.emit_res(op::SELECT, u32_ty, &[depth_flag, dz[2], cb]),
-            b.emit_res(op::SELECT, u32_ty, &[depth_flag, dz[3], ca]),
-        ]
-    };
-
-    let w00 = read_px(&mut b, sx0, sy0);
-    let p00 = decode_word(&mut b, w00);
-    let sx0_p1 = b.emit_res(op::I_ADD, u32_ty, &[sx0, c1_u]);
-    let sx1 = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[sx0_p1, c0_u, max_x]);
-    let sy0_p1 = b.emit_res(op::I_ADD, u32_ty, &[sy0, c1_u]);
-    let sy1 = b.glsl(u32_ty, enums::GLSL_UCLAMP, &[sy0_p1, c0_u, max_y]);
-    let w10 = read_px(&mut b, sx1, sy0);
-    let p10 = decode_word(&mut b, w10);
-    let w01 = read_px(&mut b, sx0, sy1);
-    let p01 = decode_word(&mut b, w01);
-    let w11 = read_px(&mut b, sx1, sy1);
-    let p11 = decode_word(&mut b, w11);
-
-    let mut ch = [0u32; 4];
+    let dp00 = fetch_depth(&mut b, c00);
+    let d_half_lbl = b.id();
+    let d_full_lbl = b.id();
+    let d_done_lbl = b.id();
+    b.branch_if(do_half, d_half_lbl, d_full_lbl, d_done_lbl);
+    b.label(d_half_lbl);
+    let dp10 = fetch_depth(&mut b, c10);
+    let dp01 = fetch_depth(&mut b, c01);
+    let dp11 = fetch_depth(&mut b, c11);
+    let dvars = [var_r, var_g, var_b, var_a];
     for i in 0..4 {
-        let s0 = b.emit_res(op::I_ADD, u32_ty, &[p00[i], p10[i]]);
-        let s1 = b.emit_res(op::I_ADD, u32_ty, &[p01[i], p11[i]]);
+        let s0 = b.emit_res(op::I_ADD, u32_ty, &[dp00[i], dp10[i]]);
+        let s1 = b.emit_res(op::I_ADD, u32_ty, &[dp01[i], dp11[i]]);
         let sum = b.emit_res(op::I_ADD, u32_ty, &[s0, s1]);
         let avg = b.emit_res(op::SHIFT_RIGHT_LOGICAL, u32_ty, &[sum, c2_u]);
-        ch[i] = b.emit_res(op::SELECT, u32_ty, &[do_half, avg, p00[i]]);
+        b.store(dvars[i], avg);
     }
-    let [r, g, bl, a] = ch;
+    b.emit(op::BRANCH, &[d_done_lbl]);
+    b.label(d_full_lbl);
+    for i in 0..4 {
+        b.store(dvars[i], dp00[i]);
+    }
+    b.emit(op::BRANCH, &[d_done_lbl]);
+    b.label(d_done_lbl);
+    b.emit(op::BRANCH, &[sampled_merge]);
+
+    // Color path: OpImageFetch from `efb_color` (R8G8B8A8_UNORM) -> exact 0..255 channels.
+    b.label(color_lbl);
+    let img_c = b.load(img_sampled_ty, efb_color_var);
+    let fetch_color = |b: &mut SpvBuilder, coord: u32| -> [u32; 4] {
+        let cv = b.emit_res(op::IMAGE_FETCH, vec4_ty, &[img_c, coord, enums::IMG_OP_LOD, c0_i]);
+        let to_u8 = |b: &mut SpvBuilder, idx: u32| -> u32 {
+            let f = b.extract(f32_ty, cv, idx);
+            let cl = b.glsl(f32_ty, enums::GLSL_FCLAMP, &[f, f0, f1]);
+            let sc = b.emit_res(op::F_MUL, f32_ty, &[cl, f255]);
+            let rd = b.emit_res(op::F_ADD, f32_ty, &[sc, f0_5]);
+            b.emit_res(op::CONVERT_F_TO_U, u32_ty, &[rd])
+        };
+        let cr = to_u8(b, 0);
+        let cg = to_u8(b, 1);
+        let cb = to_u8(b, 2);
+        let ca_raw = to_u8(b, 3);
+        let ca = b.emit_res(op::SELECT, u32_ty, &[has_a_flag, ca_raw, c255_u]);
+        [cr, cg, cb, ca]
+    };
+    let cp00 = fetch_color(&mut b, c00);
+    let c_half_lbl = b.id();
+    let c_full_lbl = b.id();
+    let c_done_lbl = b.id();
+    b.branch_if(do_half, c_half_lbl, c_full_lbl, c_done_lbl);
+    b.label(c_half_lbl);
+    let cp10 = fetch_color(&mut b, c10);
+    let cp01 = fetch_color(&mut b, c01);
+    let cp11 = fetch_color(&mut b, c11);
+    for i in 0..4 {
+        let s0 = b.emit_res(op::I_ADD, u32_ty, &[cp00[i], cp10[i]]);
+        let s1 = b.emit_res(op::I_ADD, u32_ty, &[cp01[i], cp11[i]]);
+        let sum = b.emit_res(op::I_ADD, u32_ty, &[s0, s1]);
+        let avg = b.emit_res(op::SHIFT_RIGHT_LOGICAL, u32_ty, &[sum, c2_u]);
+        b.store(dvars[i], avg);
+    }
+    b.emit(op::BRANCH, &[c_done_lbl]);
+    b.label(c_full_lbl);
+    for i in 0..4 {
+        b.store(dvars[i], cp00[i]);
+    }
+    b.emit(op::BRANCH, &[c_done_lbl]);
+    b.label(c_done_lbl);
+    b.emit(op::BRANCH, &[sampled_merge]);
+
+    b.label(sampled_merge);
+    let r = b.load(u32_ty, var_r);
+    let g = b.load(u32_ty, var_g);
+    let bl = b.load(u32_ty, var_b);
+    let a = b.load(u32_ty, var_a);
 
     // BT.601 intensity Y = (4096 + 66*R + 129*G + 25*B) >> 8
     let c66 = b.const_u32(66);
@@ -4213,65 +4291,43 @@ pub fn build_efb_copy_tex_spirv() -> Vec<u32> {
     let ri4 = q4(&mut b, ri);
     let a4 = q4(&mut b, a);
 
-    // Format swizzles matching Flipper EfbCopyFormat when sampled back as a texture:
-    // 0: R4 -> [ri4, ri4, ri4, ri4]
-    // 1,8: R8/R8Alt -> [ri, ri, ri, ri]
-    // 2: Ra4 -> [ri4, ri4, ri4, a4]
-    // 3: Ra8 -> [ri, ri, ri, a]
-    // 4: Rgb565 -> [r, g, b, 255]
-    // 5: Rgb5A3 -> [r, g, b, a]
-    // 6: Rgba8 -> [r, g, b, a]
-    // 7: A8 -> [a, a, a, a]
-    // 9: G8 -> [g, g, g, g]
-    // 10: B8 -> [b, b, b, b]
-    // 11: Rg8 (IA8: byte 0 = G -> alpha, byte 1 = R -> intensity) -> [r, r, r, g]
-    // 12: Gb8 (IA8: byte 0 = B -> alpha, byte 1 = G -> intensity) -> [g, g, g, b]
-    let pack = |b: &mut SpvBuilder, cr: u32, cg: u32, cb: u32, ca: u32| -> u32 {
-        let p1 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cg, c8_u]);
-        let p2 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[cb, c16_u]);
-        let p3 = b.emit_res(op::SHIFT_LEFT_LOGICAL, u32_ty, &[ca, c24_u]);
-        let o01 = b.emit_res(op::BITWISE_OR, u32_ty, &[cr, p1]);
-        let o23 = b.emit_res(op::BITWISE_OR, u32_ty, &[p2, p3]);
-        b.emit_res(op::BITWISE_OR, u32_ty, &[o01, o23])
-    };
-
-    let p_rgba = pack(&mut b, r, g, bl, a);
-    let p_rgb565 = pack(&mut b, r, g, bl, c255_u);
-    let p_r4 = pack(&mut b, ri4, ri4, ri4, ri4);
-    let p_r8 = pack(&mut b, ri, ri, ri, ri);
-    let p_ra4 = pack(&mut b, ri4, ri4, ri4, a4);
-    let p_ra8 = pack(&mut b, ri, ri, ri, a);
-    let p_a8 = pack(&mut b, a, a, a, a);
-    let p_g8 = pack(&mut b, g, g, g, g);
-    let p_b8 = pack(&mut b, bl, bl, bl, bl);
-    let p_rg8 = pack(&mut b, r, r, r, g);
-    let p_gb8 = pack(&mut b, g, g, g, bl);
-
-    let cases = [
-        (c0_u, p_r4),
-        (c1_u, p_r8),
-        (c2_u, p_ra4),
-        (c3_u, p_ra8),
-        (c4_u, p_rgb565),
-        (c5_u, p_rgba),
-        (c6_u, p_rgba),
-        (c7_u, p_a8),
-        (c8_u, p_r8),
-        (c9_u, p_g8),
-        (c10_u, p_b8),
-        (c11_u, p_rg8),
-        (c12_u, p_gb8),
+    // Format swizzles matching Flipper EfbCopyFormat when sampled back as a texture.
+    let cases: [(u32, [u32; 4]); 13] = [
+        (c0_u, [ri4, ri4, ri4, ri4]),
+        (c1_u, [ri, ri, ri, ri]),
+        (c2_u, [ri4, ri4, ri4, a4]),
+        (c3_u, [ri, ri, ri, a]),
+        (c4_u, [r, g, bl, c255_u]),
+        (c5_u, [r, g, bl, a]),
+        (c6_u, [r, g, bl, a]),
+        (c7_u, [a, a, a, a]),
+        (c8_u, [ri, ri, ri, ri]),
+        (c9_u, [g, g, g, g]),
+        (c10_u, [bl, bl, bl, bl]),
+        (c11_u, [r, r, r, g]),
+        (c12_u, [g, g, g, bl]),
     ];
-    let mut out_packed = p_rgba;
-    for (cf, val) in cases {
+    let mut out_ch = [r, g, bl, a];
+    for (cf, vals) in cases {
         let eq = b.emit_res(op::I_EQUAL, bool_ty, &[fmt, cf]);
-        out_packed = b.emit_res(op::SELECT, u32_ty, &[eq, val, out_packed]);
+        for i in 0..4 {
+            out_ch[i] = b.emit_res(op::SELECT, u32_ty, &[eq, vals[i], out_ch[i]]);
+        }
     }
 
-    let dst_row = b.emit_res(op::I_MUL, u32_ty, &[gy, dst_w]);
-    let dst_idx = b.emit_res(op::I_ADD, u32_ty, &[dst_row, gx]);
-    let dst_ptr = b.access_chain(ptr_ssbo_u32, dst_buf, &[c0_i, dst_idx]);
-    b.store(dst_ptr, out_packed);
+    let mut out_f = [0u32; 4];
+    for i in 0..4 {
+        let fv = b.emit_res(op::CONVERT_U_TO_F, f32_ty, &[out_ch[i]]);
+        out_f[i] = b.emit_res(op::F_MUL, f32_ty, &[fv, f_inv255]);
+    }
+    let out_vec = b.emit_res(op::COMPOSITE_CONSTRUCT, vec4_ty, &out_f);
+
+    let dst_y = b.emit_res(op::I_ADD, u32_ty, &[gy, dst_y_px]);
+    let dst_ix = b.emit_res(op::BITCAST, i32_ty, &[gx]);
+    let dst_iy = b.emit_res(op::BITCAST, i32_ty, &[dst_y]);
+    let dst_coord = b.emit_res(op::COMPOSITE_CONSTRUCT, ivec2_ty, &[dst_ix, dst_iy]);
+    let img_dst = b.load(img_storage_ty, dst_img_var);
+    b.emit(op::IMAGE_WRITE, &[img_dst, dst_coord, out_vec]);
 
     b.emit(op::BRANCH, &[done_lbl]);
     b.label(done_lbl);

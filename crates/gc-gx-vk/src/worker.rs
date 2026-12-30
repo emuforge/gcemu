@@ -712,7 +712,7 @@ struct FrameSlot {
     pending_efb_ram: Vec<PendingSlotEfbRam>,
     ds_deint: vk::DescriptorSet,
     ds_fxaa: vk::DescriptorSet,
-    ds_efb_copy: vk::DescriptorSet,
+    ds_efb_copy: [vk::DescriptorSet; MAX_SLOT_EFB_COPIES],
     attached_batch: Option<GxFrameBatch>,
     deferred_destroy_images: Vec<Image2D>,
     deferred_destroy_buffers: Vec<Buffer>,
@@ -874,7 +874,8 @@ impl GpuWorker {
             vk::Format::R8G8B8A8_UNORM,
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::COLOR,
         )?;
         let mut efb_depth = ctx.create_image_2d(
@@ -883,7 +884,8 @@ impl GpuWorker {
             vk::Format::D32_SFLOAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST,
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH,
         )?;
         let max_out_bytes = (efb_w as u64) * (efb_h as u64) * 4;
@@ -1382,7 +1384,8 @@ impl GpuWorker {
                 vk::Format::R8G8B8A8_UNORM,
                 vk::ImageUsageFlags::COLOR_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED,
                 vk::ImageAspectFlags::COLOR,
             )?;
             let mut new_depth = self.ctx.create_image_2d(
@@ -1391,7 +1394,8 @@ impl GpuWorker {
                 vk::Format::D32_SFLOAT,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED,
                 vk::ImageAspectFlags::DEPTH,
             )?;
             let max_out_bytes = (efb_w as u64) * (efb_h as u64) * 4;
@@ -1616,64 +1620,83 @@ impl GpuWorker {
         if self.efb_color.layout == target {
             return;
         }
-        match target {
+        let (src_access, src_stage) = match self.efb_color.layout {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            ),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
-                self.ctx.transition_image(
-                    cmd,
-                    &mut self.efb_color,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::TRANSFER,
-                );
+                (vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::TRANSFER)
             }
-            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => {
-                self.ctx.transition_image(
-                    cmd,
-                    &mut self.efb_color,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        | vk::AccessFlags::COLOR_ATTACHMENT_READ,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                );
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::COMPUTE_SHADER)
             }
-            _ => {}
-        }
+            _ => (vk::AccessFlags::MEMORY_WRITE, vk::PipelineStageFlags::ALL_COMMANDS),
+        };
+        let (dst_access, dst_stage) = match target {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                (vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::TRANSFER)
+            }
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::COMPUTE_SHADER)
+            }
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => (
+                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            ),
+            _ => return,
+        };
+        self.ctx.transition_image(
+            cmd,
+            &mut self.efb_color,
+            target,
+            src_access,
+            dst_access,
+            src_stage,
+            dst_stage,
+        );
     }
 
     fn ensure_efb_depth_layout(&mut self, cmd: vk::CommandBuffer, target: vk::ImageLayout) {
         if self.efb_depth.layout == target {
             return;
         }
-        match target {
+        let (src_access, src_stage) = match self.efb_depth.layout {
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            ),
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
-                self.ctx.transition_image(
-                    cmd,
-                    &mut self.efb_depth,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                    vk::PipelineStageFlags::TRANSFER,
-                );
+                (vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::TRANSFER)
             }
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
-                self.ctx.transition_image(
-                    cmd,
-                    &mut self.efb_depth,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-                );
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::COMPUTE_SHADER)
             }
-            _ => {}
-        }
+            _ => (vk::AccessFlags::MEMORY_WRITE, vk::PipelineStageFlags::ALL_COMMANDS),
+        };
+        let (dst_access, dst_stage) = match target {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                (vk::AccessFlags::TRANSFER_READ, vk::PipelineStageFlags::TRANSFER)
+            }
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => {
+                (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::COMPUTE_SHADER)
+            }
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => (
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            ),
+            _ => return,
+        };
+        self.ctx.transition_image(
+            cmd,
+            &mut self.efb_depth,
+            target,
+            src_access,
+            dst_access,
+            src_stage,
+            dst_stage,
+        );
     }
 
     fn next_slot_ready(&mut self) -> Result<usize, String> {
@@ -1902,7 +1925,9 @@ impl GpuWorker {
                 dst_w,
                 dst_h,
                 vk::Format::R8G8B8A8_UNORM,
-                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageUsageFlags::TRANSFER_DST
+                    | vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::STORAGE,
                 vk::ImageAspectFlags::COLOR,
             )?;
             if let Some(old) = self.gpu_textures.insert(key, img) {
@@ -2056,66 +2081,36 @@ impl GpuWorker {
             return Ok(());
         }
 
-        // 1. Copy raw EFB color or depth rectangle into out_buf_a (exact alpha / depth preserved).
-        // TBDR/Mali/MoltenVK WAR+WAW barrier before reusing `out_buf_a` as transfer destination.
-        buf_barrier(
-            &self.ctx,
-            cmd,
-            self.out_buf_a.handle,
-            vk::AccessFlags::SHADER_READ
-                | vk::AccessFlags::SHADER_WRITE
-                | vk::AccessFlags::TRANSFER_READ,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-        );
+        // Direct GPU image-to-image conversion (`cp_efb_copy`, Dolphin `TextureConversionShader`
+        // style): reads hardware-tiled `efb_color`/`efb_depth` directly via `OpImageFetch` and
+        // writes directly into `target` via `OpImageWrite` (zero linear staging buffers).
         if efb_cmd.is_depth {
-            self.ensure_efb_depth_layout(cmd, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::DEPTH,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
-                .image_extent(vk::Extent3D { width: src_w, height: src_h, depth: 1 });
-            // SAFETY: `efb_depth` is in `TRANSFER_SRC_OPTIMAL` and `out_buf_a` fits `src_w * src_h * 4`.
-            unsafe {
-                self.ctx.device.cmd_copy_image_to_buffer(
-                    cmd,
-                    self.efb_depth.handle,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.out_buf_a.handle,
-                    &[region],
-                );
-            }
+            self.ensure_efb_depth_layout(cmd, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         } else {
-            self.ensure_efb_color_layout(cmd, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: 0 })
-                .image_extent(vk::Extent3D { width: src_w, height: src_h, depth: 1 });
-            // SAFETY: `efb_color` is in `TRANSFER_SRC_OPTIMAL` and `out_buf_a` fits `src_w * src_h * 4`.
-            unsafe {
-                self.ctx.device.cmd_copy_image_to_buffer(
-                    cmd,
-                    self.efb_color.handle,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    self.out_buf_a.handle,
-                    &[region],
-                );
-            }
+            self.ensure_efb_color_layout(cmd, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         }
 
-        // 2. Run Flipper EFB-to-Texture conversion compute shader (`out_buf_a -> out_buf_b`).
+        let target = self.gpu_textures.get_mut(&efb_cmd.key).expect("EFB tex image just ensured");
+        let (src_access, src_stage) = if target.layout == vk::ImageLayout::UNDEFINED {
+            (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
+        } else {
+            (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::FRAGMENT_SHADER)
+        };
+        self.ctx.transition_image(
+            cmd,
+            target,
+            vk::ImageLayout::GENERAL,
+            src_access,
+            vk::AccessFlags::SHADER_WRITE,
+            src_stage,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
+        );
+        let target_view = target.view;
+
+        let copy_slot = efb_copy_slot.min(MAX_SLOT_EFB_COPIES - 1);
         let params = EfbCopyParams {
-            dims: [src_w, src_h, dst_w, dst_h],
+            src_rect: [x, y, src_w, src_h],
+            dst_rect: [copy_w, copy_h, dst_y_px, 0],
             flags: [
                 u32::from(efb_cmd.copy_format),
                 u32::from(efb_cmd.half_scale),
@@ -2123,35 +2118,49 @@ impl GpuWorker {
                 u32::from(efb_cmd.is_depth) | (u32::from(efb_cmd.efb_has_alpha) << 1),
             ],
         };
-        let ubo_off = (efb_copy_slot.min(MAX_SLOT_EFB_COPIES - 1)) * (EFB_COPY_UBO_STRIDE as usize);
+        let ubo_off = copy_slot * (EFB_COPY_UBO_STRIDE as usize);
         self.slots[slot_idx].efb_copy_ubo.write_slice(ubo_off, std::slice::from_ref(&params));
 
-        buf_barrier(
-            &self.ctx,
-            cmd,
-            self.out_buf_a.handle,
-            vk::AccessFlags::TRANSFER_WRITE,
-            vk::AccessFlags::SHADER_READ,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-        );
-        // TBDR/Mali/MoltenVK WAR+WAW barrier before `cp_efb_copy` overwrites `out_buf_b`.
-        buf_barrier(
-            &self.ctx,
-            cmd,
-            self.out_buf_b.handle,
-            vk::AccessFlags::TRANSFER_READ
-                | vk::AccessFlags::SHADER_READ
-                | vk::AccessFlags::SHADER_WRITE,
-            vk::AccessFlags::SHADER_WRITE,
-            vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-        );
-
-        let ds_efb = self.slots[slot_idx].ds_efb_copy;
+        let ds_efb = self.slots[slot_idx].ds_efb_copy[copy_slot];
+        let color_view = if efb_cmd.is_depth { self.fallback_tex.view } else { self.efb_color.view };
+        let depth_view = if efb_cmd.is_depth { self.efb_depth.view } else { self.fallback_tex.view };
+        let img_c_info = vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: color_view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        };
+        let img_d_info = vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: depth_view,
+            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        };
+        let img_dst_info = vk::DescriptorImageInfo {
+            sampler: vk::Sampler::null(),
+            image_view: target_view,
+            image_layout: vk::ImageLayout::GENERAL,
+        };
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds_efb)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&img_c_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds_efb)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(std::slice::from_ref(&img_d_info)),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds_efb)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .image_info(std::slice::from_ref(&img_dst_info)),
+        ];
         let dyn_off = ubo_off as u32;
-        // SAFETY: Dispatching `cp_efb_copy` compute pipeline with valid descriptor set and dynamic UBO offset.
+        // SAFETY: `ds_efb` belongs exclusively to this idle command slot + `copy_slot` index,
+        // and all three image views are in their declared layouts.
         unsafe {
+            self.ctx.device.update_descriptor_sets(&writes, &[]);
             self.ctx.device.cmd_bind_pipeline(
                 cmd,
                 vk::PipelineBindPoint::COMPUTE,
@@ -2165,62 +2174,17 @@ impl GpuWorker {
                 &[ds_efb],
                 &[dyn_off],
             );
-            self.ctx.device.cmd_dispatch(cmd, dst_w.div_ceil(8), dst_h.div_ceil(8), 1);
+            self.ctx.device.cmd_dispatch(cmd, copy_w.div_ceil(8), copy_h.div_ceil(8), 1);
         }
 
-        buf_barrier(
-            &self.ctx,
-            cmd,
-            self.out_buf_b.handle,
-            vk::AccessFlags::SHADER_WRITE,
-            vk::AccessFlags::TRANSFER_READ,
-            vk::PipelineStageFlags::COMPUTE_SHADER,
-            vk::PipelineStageFlags::TRANSFER,
-        );
-
-        // 3. Copy converted RGBA pixels from `out_buf_b` into the cached GPU EFB texture image.
         let target = self.gpu_textures.get_mut(&efb_cmd.key).expect("EFB tex image just ensured");
-        let (src_access, src_stage) = if target.layout == vk::ImageLayout::UNDEFINED {
-            (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
-        } else {
-            (vk::AccessFlags::SHADER_READ, vk::PipelineStageFlags::FRAGMENT_SHADER)
-        };
-        self.ctx.transition_image(
-            cmd,
-            target,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            src_access,
-            vk::AccessFlags::TRANSFER_WRITE,
-            src_stage,
-            vk::PipelineStageFlags::TRANSFER,
-        );
-        let dst_region = vk::BufferImageCopy::default()
-            .buffer_row_length(dst_w)
-            .image_subresource(vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-            .image_offset(vk::Offset3D { x: 0, y: dst_y_px as i32, z: 0 })
-            .image_extent(vk::Extent3D { width: copy_w, height: copy_h, depth: 1 });
-        // SAFETY: `target` is in `TRANSFER_DST_OPTIMAL` and `out_buf_b` holds `dst_w * dst_h * 4` bytes.
-        unsafe {
-            self.ctx.device.cmd_copy_buffer_to_image(
-                cmd,
-                self.out_buf_b.handle,
-                target.handle,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[dst_region],
-            );
-        }
         self.ctx.transition_image(
             cmd,
             target,
             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            vk::AccessFlags::TRANSFER_WRITE,
+            vk::AccessFlags::SHADER_WRITE,
             vk::AccessFlags::SHADER_READ,
-            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::COMPUTE_SHADER,
             vk::PipelineStageFlags::FRAGMENT_SHADER,
         );
         Ok(())
@@ -6307,7 +6271,10 @@ fn create_frame_slot(
 
     let ds_deint = ctx.alloc_desc_set(ctx.cp_deint.ds_layout)?;
     let ds_fxaa = ctx.alloc_desc_set(ctx.cp_fxaa.ds_layout)?;
-    let ds_efb_copy = ctx.alloc_desc_set(ctx.cp_efb_copy.ds_layout)?;
+    let mut ds_efb_copy = [vk::DescriptorSet::null(); MAX_SLOT_EFB_COPIES];
+    for ds in &mut ds_efb_copy {
+        *ds = ctx.alloc_desc_set(ctx.cp_efb_copy.ds_layout)?;
+    }
 
     let slot = FrameSlot {
         cmd,
@@ -6501,25 +6468,22 @@ fn update_compute_descriptors(
             .dst_binding(2)
             .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .buffer_info(std::slice::from_ref(&a_info)),
-        // EFB-to-Texture: binding 0 = dynamic UBO params, 1 = out_a (src), 2 = out_b (dst)
-        vk::WriteDescriptorSet::default()
-            .dst_set(slot.ds_efb_copy)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-            .buffer_info(std::slice::from_ref(&efb_info)),
-        vk::WriteDescriptorSet::default()
-            .dst_set(slot.ds_efb_copy)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(std::slice::from_ref(&a_info)),
-        vk::WriteDescriptorSet::default()
-            .dst_set(slot.ds_efb_copy)
-            .dst_binding(2)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(std::slice::from_ref(&b_info)),
     ];
+    let mut efb_writes = Vec::with_capacity(MAX_SLOT_EFB_COPIES);
+    for &ds in &slot.ds_efb_copy {
+        efb_writes.push(
+            vk::WriteDescriptorSet::default()
+                .dst_set(ds)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .buffer_info(std::slice::from_ref(&efb_info)),
+        );
+    }
     // SAFETY: Updating compute descriptor sets on an idle slot with valid buffers.
-    unsafe { ctx.device.update_descriptor_sets(&writes, &[]) };
+    unsafe {
+        ctx.device.update_descriptor_sets(&writes, &[]);
+        ctx.device.update_descriptor_sets(&efb_writes, &[]);
+    }
 }
 
 /// Copies RGBA8 bytes while forcing each pixel's alpha channel to `0xFF` in-register

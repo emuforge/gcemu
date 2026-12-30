@@ -749,15 +749,23 @@ impl VkContext {
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 64 },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
-                descriptor_count: 64,
+                descriptor_count: 256,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                 descriptor_count: 256,
             },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: 512,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_IMAGE,
+                descriptor_count: 256,
+            },
         ];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(64)
+            .max_sets(256)
             .pool_sizes(&pool_sizes)
             .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
         // SAFETY: `device` is valid.
@@ -793,7 +801,7 @@ impl VkContext {
             false,
         )?;
         let cp_efb_copy =
-            create_compute_pipeline(&device, pipeline_cache, &build_efb_copy_tex_spirv(), 3, true)?;
+            create_efb_copy_compute_pipeline(&device, pipeline_cache, &build_efb_copy_tex_spirv())?;
 
         Ok(Self {
             _entry: entry,
@@ -2518,6 +2526,60 @@ fn create_gfx_layouts(
     let pipe_layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
         .map_err(|e| format!("create_pipeline_layout(gfx) failed: {e}"))?;
     Ok((ds_layout, pipe_layout))
+}
+
+fn create_efb_copy_compute_pipeline(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    spirv: &[u32],
+) -> Result<ComputePipeline, String> {
+    let bindings = [
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(1)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(2)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(3)
+            .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let ds_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+    // SAFETY: `device` is valid.
+    let ds_layout = unsafe { device.create_descriptor_set_layout(&ds_info, None) }
+        .map_err(|e| format!("create_descriptor_set_layout(efb_copy) failed: {e}"))?;
+    let pl_info =
+        vk::PipelineLayoutCreateInfo::default().set_layouts(std::slice::from_ref(&ds_layout));
+    // SAFETY: `ds_layout` is valid.
+    let layout = unsafe { device.create_pipeline_layout(&pl_info, None) }
+        .map_err(|e| format!("create_pipeline_layout(efb_copy) failed: {e}"))?;
+
+    let shader = create_shader_module(device, spirv)?;
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(shader)
+        .name(c"main");
+    let cp_info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+    // SAFETY: `shader` and `layout` are valid; `shader` is destroyed immediately after.
+    let res = unsafe { device.create_compute_pipelines(cache, &[cp_info], None) };
+    // SAFETY: Shader module no longer needed after pipeline compilation.
+    unsafe { device.destroy_shader_module(shader, None) };
+    let pipeline = match res {
+        Ok(mut v) => v.pop().ok_or_else(|| "empty compute pipeline vec".to_string())?,
+        Err((_, e)) => return Err(format!("vkCreateComputePipelines(efb_copy) failed: {e}")),
+    };
+    Ok(ComputePipeline { ds_layout, layout, pipeline })
 }
 
 fn create_compute_pipeline(

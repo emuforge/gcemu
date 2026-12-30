@@ -85,6 +85,10 @@ pub mod op {
     pub const COMPOSITE_EXTRACT: u16 = 81;
     /// `OpImageSampleImplicitLod`
     pub const IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
+    /// `OpImageFetch`
+    pub const IMAGE_FETCH: u16 = 95;
+    /// `OpImageWrite`
+    pub const IMAGE_WRITE: u16 = 99;
     /// `OpConvertFToU`
     pub const CONVERT_F_TO_U: u16 = 109;
     /// `OpConvertFToS`
@@ -242,6 +246,12 @@ pub mod enums {
     pub const DEC_FLAT: u32 = 14;
     /// Decoration `NonWritable` (`24`).
     pub const DEC_NON_WRITABLE: u32 = 24;
+    /// Decoration `NonReadable` (`25`).
+    pub const DEC_NON_READABLE: u32 = 25;
+    /// ImageFormat `Rgba8` (`4`).
+    pub const IMG_FMT_RGBA8: u32 = 4;
+    /// ImageOperands `Lod` (`0x2`).
+    pub const IMG_OP_LOD: u32 = 0x2;
     /// Decoration `Location` (`30`).
     pub const DEC_LOCATION: u32 = 30;
     /// Decoration `Index` (`32`, for dual-source blending).
@@ -320,6 +330,8 @@ pub struct SpvBuilder {
     ty_u32: Option<u32>,
     ty_i32: Option<u32>,
     ty_f32: Option<u32>,
+    ty_image_2d_sampled: Option<u32>,
+    ty_image_2d_storage_rgba8: Option<u32>,
     ty_sampled_image_2d: Option<u32>,
 }
 
@@ -358,6 +370,8 @@ impl SpvBuilder {
             ty_u32: None,
             ty_i32: None,
             ty_f32: None,
+            ty_image_2d_sampled: None,
+            ty_image_2d_storage_rgba8: None,
             ty_sampled_image_2d: None,
         };
         push_inst(&mut b.capabilities, op::CAPABILITY, &[enums::CAP_SHADER]);
@@ -507,6 +521,12 @@ impl SpvBuilder {
         self.ty_vec(f, 4)
     }
 
+    /// Returns `ivec2`.
+    pub fn ty_ivec2(&mut self) -> u32 {
+        let i = self.ty_i32();
+        self.ty_vec(i, 2)
+    }
+
     /// Returns `uvec3`.
     pub fn ty_uvec3(&mut self) -> u32 {
         let u = self.ty_u32();
@@ -547,15 +567,42 @@ impl SpvBuilder {
         id
     }
 
-    /// Returns (and caches) a 2D sampled image type (`sampler2D`).
-    pub fn ty_sampled_image_2d(&mut self) -> u32 {
-        if let Some(id) = self.ty_sampled_image_2d {
+    /// Returns (and caches) a 2D sampled `OpTypeImage` (`texture2D`, `Sampled = 1`).
+    pub fn ty_image_2d_sampled(&mut self) -> u32 {
+        if let Some(id) = self.ty_image_2d_sampled {
             return id;
         }
         let f32_ty = self.ty_f32();
         let img_ty = self.id();
         // OpTypeImage: SampledType=f32, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=1, Format=Unknown(0)
         push_inst(&mut self.types_globals, op::TYPE_IMAGE, &[img_ty, f32_ty, 1, 0, 0, 0, 1, 0]);
+        self.ty_image_2d_sampled = Some(img_ty);
+        img_ty
+    }
+
+    /// Returns (and caches) a 2D `rgba8` storage `OpTypeImage` (`image2D`, `Sampled = 2`).
+    pub fn ty_image_2d_storage_rgba8(&mut self) -> u32 {
+        if let Some(id) = self.ty_image_2d_storage_rgba8 {
+            return id;
+        }
+        let f32_ty = self.ty_f32();
+        let img_ty = self.id();
+        // OpTypeImage: SampledType=f32, Dim=2D(1), Depth=0, Arrayed=0, MS=0, Sampled=2, Format=Rgba8(4)
+        push_inst(
+            &mut self.types_globals,
+            op::TYPE_IMAGE,
+            &[img_ty, f32_ty, 1, 0, 0, 0, 2, enums::IMG_FMT_RGBA8],
+        );
+        self.ty_image_2d_storage_rgba8 = Some(img_ty);
+        img_ty
+    }
+
+    /// Returns (and caches) a 2D sampled image type (`sampler2D`).
+    pub fn ty_sampled_image_2d(&mut self) -> u32 {
+        if let Some(id) = self.ty_sampled_image_2d {
+            return id;
+        }
+        let img_ty = self.ty_image_2d_sampled();
         let si_ty = self.id();
         push_inst(&mut self.types_globals, op::TYPE_SAMPLED_IMAGE, &[si_ty, img_ty]);
         self.ty_sampled_image_2d = Some(si_ty);
