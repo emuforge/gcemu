@@ -32,8 +32,9 @@ all hold here. MUST, SHOULD and MAY are used as in RFC 2119.
 - `crates/gc-core` is a pure library with no window, sound device, gamepad, or front-end code.
 - **Single-clock lazy catch-up:** All subsystems run on the 486 MHz Gekko `Cycle` time base via
   `gc_types::sched::{Timed, Deadline}`.
-- **DSP default:** Macronix DSP LLE with legal `free_dsp_rom` v0.4 is the default (`DspMode::Lle`),
-  with DSP HLE (`DspMode::Hle`) selectable as a core setting.
+- **DSP default:** High-level DSP ucode emulation (`DspMode::Hle`, matching Dolphin's default) is
+  the default, with Macronix DSP LLE (`DspMode::Lle` with legal `free_dsp_rom` v0.4) selectable as
+  a core setting.
 - **Settings:** One flat list in `apps/gcemu`, ordered most-used to least-used, with no
   "Advanced" submenus.
 - **Savestates:** Versioned `forge-state` sections with pinned shape-hash tests. External Memory

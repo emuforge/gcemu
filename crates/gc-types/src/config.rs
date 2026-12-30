@@ -21,14 +21,14 @@ pub enum CpuMode {
 
 /// Macronix DSP execution backend selection (`dsp` setting).
 ///
-/// Defaults to hardware-accurate [`DspMode::Lle`] with Dolphin's legal
-/// `free_dsp_rom` v0.4.
+/// Defaults to high-level ucode emulation ([`DspMode::Hle`], matching Dolphin's default),
+/// with hardware-accurate [`DspMode::Lle`] (`free_dsp_rom` v0.4) selectable as an option.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DspMode {
-    /// Low-level Macronix DSP emulation with legal `free_dsp_rom` v0.4 (default).
-    #[default]
+    /// Low-level Macronix DSP emulation with legal `free_dsp_rom` v0.4.
     Lle,
-    /// High-level GameCube DSP ucode emulation (AX, Zelda, Card, Init, GBA).
+    /// High-level GameCube DSP ucode emulation (AX, Zelda, Card, Init, GBA; default).
+    #[default]
     Hle,
 }
 
@@ -234,7 +234,7 @@ mod tests {
 
     #[test]
     fn dsp_mode_defaults_to_lle() {
-        assert_eq!(DspMode::default(), DspMode::Lle);
+        assert_eq!(DspMode::default(), DspMode::Hle);
     }
 
     #[test]

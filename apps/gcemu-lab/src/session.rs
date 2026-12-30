@@ -152,7 +152,7 @@ pub(crate) struct SessionConfig {
 
 impl Default for SessionConfig {
     fn default() -> Self {
-        Self { cpu: CpuMode::Automatic, gpu: GpuMode::Automatic, dsp: DspMode::Lle }
+        Self { cpu: CpuMode::Automatic, gpu: GpuMode::Automatic, dsp: DspMode::Hle }
     }
 }
 

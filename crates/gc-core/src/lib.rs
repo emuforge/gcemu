@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn machine_boots_and_steps_one_ntsc_frame() {
         let mut machine = Machine::new(PowerOn::default(), VideoStandard::Ntsc, DspMode::default());
-        assert_eq!(machine.dsp.mode, DspMode::Lle);
+        assert_eq!(machine.dsp.mode, DspMode::Hle);
         let pads = [PadInput::connected(); 4];
         let res = machine.step_frame(&pads);
         assert_eq!(machine.frame_count, 1);

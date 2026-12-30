@@ -58,7 +58,7 @@ impl Default for CliOptions {
             game_path: None,
             frames: 10,
             cpu_mode: CpuMode::Automatic,
-            dsp_mode: DspMode::Lle,
+            dsp_mode: DspMode::Hle,
             gpu_mode: GpuMode::Automatic,
             disc_speed: DiscSpeed::Console,
             render_config: GxRenderConfig::default(),

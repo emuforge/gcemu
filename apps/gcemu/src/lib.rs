@@ -74,7 +74,7 @@ pub const SETTING_LANGUAGE: usize = 10;
 pub const SETTING_DISC_SPEED: usize = 11;
 /// Setting index: CPU execution engine (`Automatic`, `JIT`, `Interpreter`).
 pub const SETTING_CPU: usize = 12;
-/// Setting index: Audio DSP mode (`LLE` default, `HLE`).
+/// Setting index: Audio DSP mode (`HLE` default, `LLE`).
 pub const SETTING_DSP: usize = 13;
 /// Setting index: Memory Card Slot A presence (`Off`, `On`, default `On`).
 pub const SETTING_SLOT_A_CARD: usize = 14;
@@ -265,7 +265,7 @@ pub static SETTINGS: [Setting; 16] = [
     Setting {
         name: "dsp",
         label: "Audio DSP",
-        values: Values::Choice(&["LLE", "HLE"]),
+        values: Values::Choice(&["HLE", "LLE"]),
         default: 0,
         at_reset: true,
         on_controls: false,
@@ -639,8 +639,8 @@ fn decode_cpu_mode(choice: i32) -> CpuMode {
 
 fn decode_dsp_mode(choice: i32) -> DspMode {
     match choice {
-        1 => DspMode::Hle,
-        _ => DspMode::Lle,
+        1 => DspMode::Lle,
+        _ => DspMode::Hle,
     }
 }
 
@@ -2143,7 +2143,8 @@ impl Console for GcConsole {
                         frame.released_ids.extend(newly_released);
                     }
                 }
-                if ok.is_err() {
+                if let Err(e) = ok {
+                    log::warn!("GPU Screen::share presentation failed ({e}), falling back to copy");
                     self.shared.sharing_enabled.store(false, Ordering::Release);
                     self.held_shared_id = None;
                 }

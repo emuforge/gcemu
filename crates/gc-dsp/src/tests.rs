@@ -144,9 +144,9 @@ fn embedded_free_dsp_roms_match_v04_adler32_checksums() {
 }
 
 #[test]
-fn default_mode_is_lle_and_idle_returns_never() {
+fn default_mode_is_hle_and_idle_returns_never() {
     let dsp = Dsp::default();
-    assert_eq!(dsp.mode, DspMode::Lle);
+    assert_eq!(dsp.mode, DspMode::Hle);
     assert_eq!(dsp.next_event(), NEVER);
     assert!(!dsp.irq_pending());
     assert!(!dsp.ai_irq_pending());
