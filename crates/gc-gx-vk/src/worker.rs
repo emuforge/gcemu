@@ -42,6 +42,11 @@ pub(crate) const MAX_SLOT_XF_POOL_WORDS: usize = 524_288;
 const MAX_SLOT_GFX_SETS: u32 = (MAX_SLOT_DRAWS as u32) * 2;
 /// Maximum GPU EFB-to-Texture ops per frame slot (`64` x `256` bytes = 16 KiB UBO).
 pub(crate) const MAX_SLOT_EFB_COPIES: usize = 64;
+/// Per-slot host-cached staging buffer for asynchronous pipelined EFB-to-RAM readbacks
+/// (holds hundreds of CPU-read occlusion/minimap copies per frame with zero mid-frame stalls).
+const ASYNC_EFB_RAM_BUF_BYTES: u64 = 2 * 1024 * 1024;
+/// Bounded channel capacity for completed asynchronous EFB-to-RAM readbacks.
+const ASYNC_EFB_RAM_CHANNEL_CAP: usize = 64;
 /// Dynamic UBO stride for [`EfbCopyParams`].
 const EFB_COPY_UBO_STRIDE: u64 = 256;
 /// Initial per-slot texture upload staging ring size (`8 MiB`, grows on demand).
@@ -119,12 +124,38 @@ pub(crate) struct GpuEfbCopyTexCmd {
     pub(crate) efb_has_alpha: bool,
 }
 
+/// Metadata for an asynchronous pipelined EFB-to-RAM readback recorded inline on the
+/// active command buffer and harvested once the slot's fence completes (~1 frame later).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AsyncEfbRamSyncCmd {
+    pub(crate) dest_addr: u32,
+    pub(crate) target_addr: u32,
+    pub(crate) dest_stride: u32,
+    pub(crate) src_left: u16,
+    pub(crate) src_top: u16,
+    pub(crate) src_width: u16,
+    pub(crate) src_height: u16,
+    pub(crate) format: gc_gx::EfbCopyFormat,
+    pub(crate) half_scale: bool,
+    pub(crate) intensity_yuv: bool,
+    pub(crate) is_depth: bool,
+    pub(crate) pixel_format: gc_gx::bp::PixelFormat,
+    pub(crate) epoch: u64,
+}
+
+/// Completed asynchronous EFB-to-RAM pixel/Z24 readback ready for CPU MEM1 block-tile encode.
+pub(crate) struct CompletedEfbRamSync {
+    pub(crate) cmd: AsyncEfbRamSyncCmd,
+    pub(crate) bytes: Vec<u8>,
+}
+
 /// Ordered GPU operation inside a recycled [`GxFrameBatch`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum GxBatchOp {
     Draw(usize),
     Clear(EfbClearCmd),
     EfbCopyToTex(GpuEfbCopyTexCmd),
+    AsyncEfbRamSync(usize),
 }
 
 /// Persistently mapped typed Vulkan staging buffer (`HOST_VISIBLE | HOST_COHERENT`,
@@ -307,6 +338,7 @@ pub(crate) struct GxFrameBatch {
     pub(crate) ops: Vec<GxBatchOp>,
     pub(crate) texture_uploads: Vec<TextureUpload>,
     pub(crate) evict_textures: Vec<TextureKey>,
+    pub(crate) async_efb_ram_syncs: Vec<AsyncEfbRamSyncCmd>,
     pub(crate) efb_copy_count: usize,
 }
 
@@ -349,6 +381,7 @@ impl GxFrameBatch {
             ops: Vec::with_capacity(512),
             texture_uploads: Vec::with_capacity(64),
             evict_textures: Vec::new(),
+            async_efb_ram_syncs: Vec::with_capacity(16),
             efb_copy_count: 0,
         })
     }
@@ -363,6 +396,7 @@ impl GxFrameBatch {
         self.ops.clear();
         self.texture_uploads.clear();
         self.evict_textures.clear();
+        self.async_efb_ram_syncs.clear();
         self.efb_copy_count = 0;
     }
 
@@ -570,6 +604,7 @@ pub(crate) enum GxCmd {
 pub(crate) struct SpawnedWorker {
     pub(crate) cmd_tx: mpsc::SyncSender<GxCmd>,
     pub(crate) recycle_rx: mpsc::Receiver<GxFrameBatch>,
+    pub(crate) efb_ram_rx: mpsc::Receiver<CompletedEfbRamSync>,
     pub(crate) initial_batch: GxFrameBatch,
     pub(crate) handle: JoinHandle<()>,
     pub(crate) info: WorkerInitInfo,
@@ -605,11 +640,14 @@ pub(crate) fn spawn_worker(
         mpsc::sync_channel::<Result<(WorkerInitInfo, GxFrameBatch), String>>(1);
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<GxCmd>(8);
     let (recycle_tx, recycle_rx) = mpsc::sync_channel::<GxFrameBatch>(8);
+    let (efb_ram_tx, efb_ram_rx) =
+        mpsc::sync_channel::<CompletedEfbRamSync>(ASYNC_EFB_RAM_CHANNEL_CAP);
 
     let handle = thread::Builder::new()
         .name("gc-gx-vk".into())
         .spawn(move || {
-            let mut worker = match GpuWorker::new(config, cache_dir.as_deref(), recycle_tx) {
+            let mut worker =
+                match GpuWorker::new(config, cache_dir.as_deref(), recycle_tx, efb_ram_tx) {
                 Ok((w, initial_batch)) => {
                     #[cfg(target_os = "android")]
                     android_log_info(&format!(
@@ -643,7 +681,7 @@ pub(crate) fn spawn_worker(
     let (info, initial_batch) =
         init_rx.recv().map_err(|_| "gc-gx-vk worker terminated during init".to_string())??;
 
-    Ok(SpawnedWorker { cmd_tx, recycle_rx, initial_batch, handle, info })
+    Ok(SpawnedWorker { cmd_tx, recycle_rx, efb_ram_rx, initial_batch, handle, info })
 }
 
 struct SlabDescState {
@@ -654,6 +692,14 @@ struct SlabDescState {
     last_bound: Option<([BoundTexSlot; 8], vk::DescriptorSet)>,
 }
 
+struct PendingSlotEfbRam {
+    cmd: AsyncEfbRamSyncCmd,
+    byte_offset: usize,
+    sw: u32,
+    sh: u32,
+    scale: u32,
+}
+
 struct FrameSlot {
     cmd: vk::CommandBuffer,
     fence: vk::Fence,
@@ -661,6 +707,9 @@ struct FrameSlot {
     efb_copy_ubo: Buffer,
     tex_staging: Buffer,
     readback_buf: Buffer,
+    efb_ram_buf: Buffer,
+    efb_ram_cursor: u64,
+    pending_efb_ram: Vec<PendingSlotEfbRam>,
     ds_deint: vk::DescriptorSet,
     ds_fxaa: vk::DescriptorSet,
     ds_efb_copy: vk::DescriptorSet,
@@ -746,6 +795,7 @@ struct GpuWorker {
     ctx: VkContext,
     config: GxRenderConfig,
     recycle_tx: mpsc::SyncSender<GxFrameBatch>,
+    efb_ram_tx: mpsc::SyncSender<CompletedEfbRamSync>,
     efb_color: Image2D,
     efb_depth: Image2D,
     efb_fb: vk::Framebuffer,
@@ -811,6 +861,7 @@ impl GpuWorker {
         config: GxRenderConfig,
         cache_dir: Option<&std::path::Path>,
         recycle_tx: mpsc::SyncSender<GxFrameBatch>,
+        efb_ram_tx: mpsc::SyncSender<CompletedEfbRamSync>,
     ) -> Result<(Self, GxFrameBatch), String> {
         let ctx = VkContext::new(cache_dir)?;
         let scale = config.render_scale.clamp(1, 8);
@@ -918,6 +969,7 @@ impl GpuWorker {
                 ctx,
                 config,
                 recycle_tx,
+                efb_ram_tx,
                 efb_color,
                 efb_depth,
                 efb_fb,
@@ -1184,6 +1236,10 @@ impl GpuWorker {
                 }
                 GxCmd::Reset { reply } => {
                     self.ctx.wait_idle();
+                    for slot in &mut self.slots {
+                        slot.pending_efb_ram.clear();
+                        slot.efb_ram_cursor = 0;
+                    }
                     self.recycle_all_attached_batches();
                     self.drain_all_deferred();
                     for (_, img) in self.gpu_textures.drain() {
@@ -1373,6 +1429,8 @@ impl GpuWorker {
             self.ctx.destroy_buffer(old_s);
 
             for slot in &mut self.slots {
+                slot.pending_efb_ram.clear();
+                slot.efb_ram_cursor = 0;
                 let new_rb = self.ctx.create_buffer(
                     max_out_bytes,
                     vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
@@ -1512,6 +1570,112 @@ impl GpuWorker {
         }
     }
 
+    fn harvest_slot_efb_ram(&mut self, slot_idx: usize) {
+        let slot = &mut self.slots[slot_idx];
+        slot.efb_ram_cursor = 0;
+        if slot.pending_efb_ram.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut slot.pending_efb_ram);
+        let Some(mapped) = slot.efb_ram_buf.as_slice() else {
+            return;
+        };
+        for item in pending {
+            let req_w = u32::from(item.cmd.src_width).clamp(1, u32::from(EFB_WIDTH));
+            let req_h = u32::from(item.cmd.src_height).clamp(1, u32::from(EFB_HEIGHT));
+            let out_bytes = (req_w as usize) * (req_h as usize) * 4;
+            let src_bytes = (item.sw as usize) * (item.sh as usize) * 4;
+            let end = item.byte_offset.saturating_add(src_bytes);
+            if end > mapped.len() {
+                continue;
+            }
+            let src = &mapped[item.byte_offset..end];
+            let mut out = vec![0u8; out_bytes];
+            if item.scale == 1 && item.sw == req_w && item.sh == req_h {
+                let n = out.len().min(src.len());
+                out[..n].copy_from_slice(&src[..n]);
+            } else {
+                let half = item.scale / 2;
+                for y in 0..req_h {
+                    let src_y = (y * item.scale + half).min(item.sh - 1);
+                    for x in 0..req_w {
+                        let src_x = (x * item.scale + half).min(item.sw - 1);
+                        let src_off = ((src_y * item.sw + src_x) as usize) * 4;
+                        let dst_off = ((y * req_w + x) as usize) * 4;
+                        if src_off + 4 <= src.len() {
+                            out[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+                        }
+                    }
+                }
+            }
+            let _ = self.efb_ram_tx.try_send(CompletedEfbRamSync { cmd: item.cmd, bytes: out });
+        }
+    }
+
+    fn ensure_efb_color_layout(&mut self, cmd: vk::CommandBuffer, target: vk::ImageLayout) {
+        if self.efb_color.layout == target {
+            return;
+        }
+        match target {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                self.ctx.transition_image(
+                    cmd,
+                    &mut self.efb_color,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+            }
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => {
+                self.ctx.transition_image(
+                    cmd,
+                    &mut self.efb_color,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        | vk::AccessFlags::COLOR_ATTACHMENT_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn ensure_efb_depth_layout(&mut self, cmd: vk::CommandBuffer, target: vk::ImageLayout) {
+        if self.efb_depth.layout == target {
+            return;
+        }
+        match target {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => {
+                self.ctx.transition_image(
+                    cmd,
+                    &mut self.efb_depth,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::TRANSFER,
+                );
+            }
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL => {
+                self.ctx.transition_image(
+                    cmd,
+                    &mut self.efb_depth,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn next_slot_ready(&mut self) -> Result<usize, String> {
         let idx = self.slot_idx;
         self.slot_idx = (self.slot_idx + 1) % self.slots.len();
@@ -1527,6 +1691,7 @@ impl GpuWorker {
                 .reset_fences(&[fence])
                 .map_err(|e| format!("reset_fences failed: {e}"))?;
         }
+        self.harvest_slot_efb_ram(idx);
         // Any staged readback or zero-copy slot recorded onto `idx` has now finished on the GPU.
         if let Some(ref mut st) = self.staged_readback
             && st.slot_idx == idx
@@ -1791,15 +1956,7 @@ impl GpuWorker {
                 && (efb_cmd.efb_has_alpha || self.efb_alpha_opaque))
                 || (efb_cmd.copy_format == 4 && self.efb_alpha_opaque));
         if direct_rgba_ok {
-            self.ctx.transition_image(
-                cmd,
-                &mut self.efb_color,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-            );
+            self.ensure_efb_color_layout(cmd, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             let target = self.gpu_textures.get_mut(&efb_cmd.key).expect("EFB tex image ensured");
             let (src_access, src_stage) = if target.layout == vk::ImageLayout::UNDEFINED {
                 (vk::AccessFlags::empty(), vk::PipelineStageFlags::TOP_OF_PIPE)
@@ -1889,15 +2046,6 @@ impl GpuWorker {
             }
             self.ctx.transition_image(
                 cmd,
-                &mut self.efb_color,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            );
-            self.ctx.transition_image(
-                cmd,
                 target,
                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                 vk::AccessFlags::TRANSFER_WRITE,
@@ -1922,15 +2070,7 @@ impl GpuWorker {
             vk::PipelineStageFlags::TRANSFER,
         );
         if efb_cmd.is_depth {
-            self.ctx.transition_image(
-                cmd,
-                &mut self.efb_depth,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                vk::PipelineStageFlags::TRANSFER,
-            );
+            self.ensure_efb_depth_layout(cmd, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
                     aspect_mask: vk::ImageAspectFlags::DEPTH,
@@ -1950,26 +2090,8 @@ impl GpuWorker {
                     &[region],
                 );
             }
-            self.ctx.transition_image(
-                cmd,
-                &mut self.efb_depth,
-                vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE
-                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
-            );
         } else {
-            self.ctx.transition_image(
-                cmd,
-                &mut self.efb_color,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-            );
+            self.ensure_efb_color_layout(cmd, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
             let region = vk::BufferImageCopy::default()
                 .image_subresource(vk::ImageSubresourceLayers {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1989,15 +2111,6 @@ impl GpuWorker {
                     &[region],
                 );
             }
-            self.ctx.transition_image(
-                cmd,
-                &mut self.efb_color,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::AccessFlags::TRANSFER_READ,
-                vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_READ,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            );
         }
 
         // 2. Run Flipper EFB-to-Texture conversion compute shader (`out_buf_a -> out_buf_b`).
@@ -2285,6 +2398,11 @@ impl GpuWorker {
                     };
 
                     if !in_render_pass {
+                        self.ensure_efb_color_layout(cmd, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        self.ensure_efb_depth_layout(
+                            cmd,
+                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        );
                         begin_rp(
                             &self.ctx,
                             cmd,
@@ -2384,6 +2502,11 @@ impl GpuWorker {
                     // `render_pass_clear` so Apple Silicon and Mali GPUs skip loading old
                     // EFB tiles from RAM before clearing.
                     if !in_render_pass && cl.clear_color && cl.clear_depth {
+                        self.ensure_efb_color_layout(cmd, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        self.ensure_efb_depth_layout(
+                            cmd,
+                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        );
                         let fb_w = self.efb_color.width;
                         let fb_h = self.efb_color.height;
                         let x = ((f32::from(cl.left) * scale) as i32).clamp(0, fb_w as i32);
@@ -2434,6 +2557,11 @@ impl GpuWorker {
                         continue;
                     }
                     if !in_render_pass {
+                        self.ensure_efb_color_layout(cmd, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        self.ensure_efb_depth_layout(
+                            cmd,
+                            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                        );
                         begin_rp(
                             &self.ctx,
                             cmd,
@@ -2477,6 +2605,96 @@ impl GpuWorker {
                     }
                     efb_copy_slot = efb_copy_slot.saturating_add(1);
                 }
+                GxBatchOp::AsyncEfbRamSync(sync_idx) => {
+                    if in_render_pass {
+                        // SAFETY: Matching `cmd_begin_render_pass`.
+                        unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
+                        in_render_pass = false;
+                        bound_pipe = vk::Pipeline::null();
+                        idx_bound = false;
+                        bound_vp = None;
+                        bound_sc = None;
+                        bound_ds = None;
+                    }
+                    if let Some(&sync_cmd) = batch.async_efb_ram_syncs.get(sync_idx) {
+                        let scale_u = self.config.render_scale.clamp(1, 8);
+                        let req_w = u32::from(sync_cmd.src_width).clamp(1, u32::from(EFB_WIDTH));
+                        let req_h = u32::from(sync_cmd.src_height).clamp(1, u32::from(EFB_HEIGHT));
+                        let sx = (u32::from(sync_cmd.src_left) * scale_u)
+                            .min(self.efb_color.width.saturating_sub(1));
+                        let sy = (u32::from(sync_cmd.src_top) * scale_u)
+                            .min(self.efb_color.height.saturating_sub(1));
+                        let sw = (req_w * scale_u).clamp(1, self.efb_color.width - sx);
+                        let sh = (req_h * scale_u).clamp(1, self.efb_color.height - sy);
+                        let needed = (sw as u64) * (sh as u64) * 4;
+                        let offset = (self.slots[slot_idx].efb_ram_cursor + 3) & !3;
+                        if needed > 0
+                            && offset.saturating_add(needed)
+                                <= self.slots[slot_idx].efb_ram_buf.size
+                        {
+                            let dst_buf = self.slots[slot_idx].efb_ram_buf.handle;
+                            if sync_cmd.is_depth {
+                                self.ensure_efb_depth_layout(
+                                    cmd,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                );
+                                let region = vk::BufferImageCopy::default()
+                                    .buffer_offset(offset)
+                                    .image_subresource(vk::ImageSubresourceLayers {
+                                        aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                        mip_level: 0,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    })
+                                    .image_offset(vk::Offset3D { x: sx as i32, y: sy as i32, z: 0 })
+                                    .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
+                                // SAFETY: `efb_depth` is in `TRANSFER_SRC_OPTIMAL` and `[offset..offset+needed]` fits in `efb_ram_buf`.
+                                unsafe {
+                                    self.ctx.device.cmd_copy_image_to_buffer(
+                                        cmd,
+                                        self.efb_depth.handle,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        dst_buf,
+                                        &[region],
+                                    );
+                                }
+                            } else {
+                                self.ensure_efb_color_layout(
+                                    cmd,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                );
+                                let region = vk::BufferImageCopy::default()
+                                    .buffer_offset(offset)
+                                    .image_subresource(vk::ImageSubresourceLayers {
+                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        mip_level: 0,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    })
+                                    .image_offset(vk::Offset3D { x: sx as i32, y: sy as i32, z: 0 })
+                                    .image_extent(vk::Extent3D { width: sw, height: sh, depth: 1 });
+                                // SAFETY: `efb_color` is in `TRANSFER_SRC_OPTIMAL` and `[offset..offset+needed]` fits in `efb_ram_buf`.
+                                unsafe {
+                                    self.ctx.device.cmd_copy_image_to_buffer(
+                                        cmd,
+                                        self.efb_color.handle,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        dst_buf,
+                                        &[region],
+                                    );
+                                }
+                            }
+                            self.slots[slot_idx].efb_ram_cursor = offset + needed;
+                            self.slots[slot_idx].pending_efb_ram.push(PendingSlotEfbRam {
+                                cmd: sync_cmd,
+                                byte_offset: offset as usize,
+                                sw,
+                                sh,
+                                scale: scale_u,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -2484,6 +2702,8 @@ impl GpuWorker {
             // SAFETY: Matching `cmd_begin_render_pass`.
             unsafe { self.ctx.device.cmd_end_render_pass(cmd) };
         }
+        self.ensure_efb_color_layout(cmd, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+        self.ensure_efb_depth_layout(cmd, vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         self.draw_pipes_scratch = draw_pipes;
         res
     }
@@ -3567,7 +3787,9 @@ impl GpuWorker {
             }
             #[cfg(unix)]
             CopyXfbTarget::Dmabuf { buf, .. } => {
-                let (cw, ch) = if direct_bob && self.efb_alpha_opaque {
+                // `forge-app` OpenGL `PICTURE` shader forces alpha = 1.0 in hardware, so
+                // every `Bob && !fxaa` frame (including RGBA6_Z24) takes the 1-pass copy.
+                let (cw, ch) = if direct_bob {
                     self.record_direct_efb_to_buffers(
                         cmd,
                         src_left,
@@ -3630,7 +3852,10 @@ impl GpuWorker {
                 (cw, ch, force_opaque)
             }
             CopyXfbTarget::Snapshot => {
-                let (cw, ch) = if direct_bob && self.efb_alpha_opaque {
+                // `forge-app` OpenGL `PICTURE` shader forces alpha = 1.0 in hardware, and
+                // `readout_rgba` applies `xfb_snapshot_force_opaque` on CPU readback, so
+                // every `Bob && !fxaa` frame (including RGBA6_Z24) takes the 1-pass copy.
+                let (cw, ch) = if direct_bob {
                     let snap_handle = self.xfb_snapshot_buf.handle;
                     let (dw, dh) = self.record_direct_efb_to_buffers(
                         cmd,
@@ -3641,7 +3866,7 @@ impl GpuWorker {
                         &[snap_handle],
                     );
                     self.xfb_snapshot_dims = (dw, dh);
-                    self.xfb_snapshot_force_opaque = false;
+                    self.xfb_snapshot_force_opaque = !self.efb_alpha_opaque;
                     self.has_xfb_snapshot = true;
                     (dw, dh)
                 } else {
@@ -4087,8 +4312,9 @@ impl GpuWorker {
         }
 
         if let Some(ref mut st) = self.staged_readback {
+            let st_slot = st.slot_idx;
             if !st.fence_waited {
-                let fence = self.slots[st.slot_idx].fence;
+                let fence = self.slots[st_slot].fence;
                 // SAFETY: Waiting on the async submission that already copied into `readback_buf`.
                 unsafe {
                     self.ctx
@@ -4100,6 +4326,7 @@ impl GpuWorker {
             }
             let (slot_idx, w, h, force_opaque) =
                 (st.slot_idx, st.width, st.height, st.force_opaque);
+            self.harvest_slot_efb_ram(slot_idx);
             let byte_len = (w as usize) * (h as usize) * 4;
             if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
                 copy_readback_bytes(&mut out_buf, mapped, byte_len, force_opaque);
@@ -4413,7 +4640,7 @@ impl GpuWorker {
                     .map_err(|e| format!("wait_for_fences(dmabuf snapshot) failed: {e}"))?;
             }
             if let Some(mapped) = self.slots[slot_idx].readback_buf.as_slice() {
-                copy_readback_bytes(&mut out_buf, mapped, byte_len, false);
+                copy_readback_bytes(&mut out_buf, mapped, byte_len, true);
             } else {
                 out_buf.resize(byte_len, 0);
             }
@@ -4614,7 +4841,7 @@ impl GpuWorker {
                 if let Err(e) = self.record_batch_ops(slot_idx, &batch) {
                     return (Err(e), Some(batch));
                 }
-                if self.is_direct_bob() && self.efb_alpha_opaque {
+                if self.is_direct_bob() {
                     let (dw, dh) = self.record_direct_efb_to_buffers(
                         cmd,
                         src_left,
@@ -4718,6 +4945,7 @@ impl GpuWorker {
                     return (Err(e), Some(batch));
                 }
             }
+            self.harvest_slot_efb_ram(st.slot_idx);
             let unattached =
                 if batch.is_empty() { Some(batch) } else { self.submit_draws_only(batch) };
             return (Ok(Some(st.frame)), unattached);
@@ -4954,7 +5182,7 @@ impl GpuWorker {
                 self.dmabuf_ring.mark_released(id);
                 return (Err(e), Some(batch));
             }
-            if self.is_direct_bob() && self.efb_alpha_opaque {
+            if self.is_direct_bob() {
                 self.record_direct_efb_to_buffers(
                     cmd,
                     src_left,
@@ -5865,6 +6093,7 @@ impl GpuWorker {
             self.ctx.destroy_buffer(slot.efb_copy_ubo);
             self.ctx.destroy_buffer(slot.tex_staging);
             self.ctx.destroy_buffer(slot.readback_buf);
+            self.ctx.destroy_buffer(slot.efb_ram_buf);
         }
         self.ctx.destroy_image_2d(self.efb_color);
         self.ctx.destroy_image_2d(self.efb_depth);
@@ -6070,6 +6299,11 @@ fn create_frame_slot(
         vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
         BufferMem::HostReadback,
     )?;
+    let efb_ram_buf = ctx.create_buffer(
+        ASYNC_EFB_RAM_BUF_BYTES,
+        vk::BufferUsageFlags::TRANSFER_DST,
+        BufferMem::HostReadback,
+    )?;
 
     let ds_deint = ctx.alloc_desc_set(ctx.cp_deint.ds_layout)?;
     let ds_fxaa = ctx.alloc_desc_set(ctx.cp_fxaa.ds_layout)?;
@@ -6082,6 +6316,9 @@ fn create_frame_slot(
         efb_copy_ubo,
         tex_staging,
         readback_buf,
+        efb_ram_buf,
+        efb_ram_cursor: 0,
+        pending_efb_ram: Vec::with_capacity(16),
         ds_deint,
         ds_fxaa,
         ds_efb_copy,

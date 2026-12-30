@@ -25,7 +25,7 @@ use gc_gx::cp::{CpState, RawGpuVertex};
 use gc_gx::events::{DrawPacket, EfbCopyRequest, GxEventSink, Primitive};
 use gc_gx::fifo::{GxFrontend, GxState};
 use gc_gx::pe::PeState;
-use gc_gx::texture::encode_efb_to_texture;
+use gc_gx::texture::{encode_efb_to_texture, encode_efb_to_texture_with_fmt};
 use gc_gx::xf::XfState;
 use gc_types::map::{EFB_HEIGHT, EFB_WIDTH};
 use gc_types::{GxBackend, GxRenderConfig, IrqLine, PiIrq};
@@ -41,9 +41,10 @@ pub use crate::share::{DmabufFrame, SharedBufferExport, SharedFrame, SharedPrese
 pub use crate::vulkan::{DeviceInfo, DeviceKind, enumerate_devices};
 pub use crate::worker::WorkerInitInfo;
 use crate::worker::{
-    BoundTexSlot, EfbClearCmd, GpuDrawCall, GpuEfbCopyTexCmd, GxBatchOp, GxCmd, GxFrameBatch,
-    MAX_SLOT_DRAWS, MAX_SLOT_EFB_COPIES, MAX_SLOT_INDICES, MAX_SLOT_VERTICES,
-    MAX_SLOT_XF_POOL_WORDS, MappedBuf, TextureUpload, pack_sampler_idx, spawn_worker,
+    AsyncEfbRamSyncCmd, BoundTexSlot, CompletedEfbRamSync, EfbClearCmd, GpuDrawCall,
+    GpuEfbCopyTexCmd, GxBatchOp, GxCmd, GxFrameBatch, MAX_SLOT_DRAWS, MAX_SLOT_EFB_COPIES,
+    MAX_SLOT_INDICES, MAX_SLOT_VERTICES, MAX_SLOT_XF_POOL_WORDS, MappedBuf, TextureUpload,
+    pack_sampler_idx, spawn_worker,
 };
 
 /// O(1) generation-counter snapshot of the most recent draw call so consecutive
@@ -476,6 +477,8 @@ pub struct VulkanGxBackend {
 
     cmd_tx: mpsc::SyncSender<GxCmd>,
     recycle_rx: Option<mpsc::Receiver<GxFrameBatch>>,
+    efb_ram_rx: mpsc::Receiver<CompletedEfbRamSync>,
+    efb_ram_epoch: u64,
     worker_handle: Option<JoinHandle<()>>,
     active_batch: Option<GxFrameBatch>,
     last_draw_state: LastDrawState,
@@ -545,6 +548,8 @@ impl VulkanGxBackend {
             info: spawned.info,
             cmd_tx: spawned.cmd_tx,
             recycle_rx: Some(spawned.recycle_rx),
+            efb_ram_rx: spawned.efb_ram_rx,
+            efb_ram_epoch: 1,
             worker_handle: Some(spawned.handle),
             active_batch: Some(spawned.initial_batch),
             last_draw_state: LastDrawState::default(),
@@ -643,9 +648,50 @@ impl VulkanGxBackend {
         }
     }
 
+    /// Drains completed asynchronous EFB-to-RAM readbacks from finished GPU frame slots
+    /// and writes their Flipper block-tiled pixels/depth into `mem1` without blocking.
+    fn drain_completed_efb_ram(&mut self, mem1: &mut [u8]) {
+        if mem1.is_empty() {
+            return;
+        }
+        while let Ok(done) = self.efb_ram_rx.try_recv() {
+            let c = done.cmd;
+            if c.epoch != self.efb_ram_epoch || self.tex_cache.is_gpu_sampled_efb(c.target_addr) {
+                continue;
+            }
+            apply_efb_rect_to_pe(
+                &mut self.frontend.state.pe,
+                c.src_left,
+                c.src_top,
+                c.src_width,
+                c.src_height,
+                c.is_depth,
+                c.pixel_format,
+                &done.bytes,
+            );
+            encode_efb_to_texture_with_fmt(
+                &self.frontend.state.pe,
+                c.pixel_format,
+                mem1,
+                c.dest_addr,
+                c.dest_stride,
+                c.src_left,
+                c.src_top,
+                c.src_width,
+                c.src_height,
+                c.format,
+                c.half_scale,
+                c.intensity_yuv,
+                c.is_depth,
+            );
+            self.tex_cache.update_efb_sentinel(c.target_addr, mem1);
+        }
+    }
+
     /// Submits raw GX FIFO bytes with full MEM1 access for display lists, indexed
     /// vertices, textures, and EFB copies.
     pub fn submit_fifo_with_mem(&mut self, bytes: &[u8], mem1: &mut [u8]) {
+        self.drain_completed_efb_ram(mem1);
         let (Some(batch), Some(recycle_rx)) =
             (self.active_batch.as_mut(), self.recycle_rx.as_ref())
         else {
@@ -668,6 +714,7 @@ impl VulkanGxBackend {
             efb_gpu_depth_dirty: &mut self.efb_gpu_depth_dirty,
             force_efb_copy_to_ram: self.force_efb_copy_to_ram,
             has_presented_xfb: &mut self.has_presented_xfb,
+            efb_ram_epoch: self.efb_ram_epoch,
             tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
             zfreeze_ref: &mut self.zfreeze_ref,
             zfreeze_pending: &mut self.zfreeze_pending,
@@ -678,6 +725,7 @@ impl VulkanGxBackend {
     /// Drains the MEM1 GP FIFO ring buffer (`CPReadPointer` -> `CPWritePointer` /
     /// `CPBreakpoint`) into the Vulkan renderer.
     pub fn process_gp_fifo(&mut self, mem1: &mut [u8]) {
+        self.drain_completed_efb_ram(mem1);
         let (Some(batch), Some(recycle_rx)) =
             (self.active_batch.as_mut(), self.recycle_rx.as_ref())
         else {
@@ -700,6 +748,7 @@ impl VulkanGxBackend {
             efb_gpu_depth_dirty: &mut self.efb_gpu_depth_dirty,
             force_efb_copy_to_ram: self.force_efb_copy_to_ram,
             has_presented_xfb: &mut self.has_presented_xfb,
+            efb_ram_epoch: self.efb_ram_epoch,
             tex_invalidated_this_frame: &mut self.tex_invalidated_this_frame,
             zfreeze_ref: &mut self.zfreeze_ref,
             zfreeze_pending: &mut self.zfreeze_pending,
@@ -920,6 +969,7 @@ impl VulkanGxBackend {
         self.efb_color_valid_tiles = [0; 2];
         self.efb_depth_valid_tiles = [0; 2];
         self.has_presented_xfb = false;
+        self.efb_ram_epoch = self.efb_ram_epoch.wrapping_add(1).max(1);
         self.tex_invalidated_this_frame = false;
         self.zfreeze_ref = [0.0, 0.0, 1.0];
         self.zfreeze_pending = None;
@@ -928,6 +978,7 @@ impl VulkanGxBackend {
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
             let _ = rx.recv();
         }
+        while self.efb_ram_rx.try_recv().is_ok() {}
     }
 
     /// Renders the latest EFB rectangle into an exported Linux DMA-BUF ring slot.
@@ -1143,6 +1194,7 @@ impl GxBackend for VulkanGxBackend {
         self.efb_color_valid_tiles = [0; 2];
         self.efb_depth_valid_tiles = [0; 2];
         self.has_presented_xfb = false;
+        self.efb_ram_epoch = self.efb_ram_epoch.wrapping_add(1).max(1);
         self.tex_invalidated_this_frame = false;
         self.zfreeze_ref = [0.0, 0.0, 1.0];
         self.zfreeze_pending = None;
@@ -1151,6 +1203,7 @@ impl GxBackend for VulkanGxBackend {
         if self.cmd_tx.send(GxCmd::Reset { reply: tx }).is_ok() {
             let _ = rx.recv();
         }
+        while self.efb_ram_rx.try_recv().is_ok() {}
         let scale = self.config.render_scale.clamp(1, 8);
         self.last_width = u32::from(EFB_WIDTH) * scale;
         self.last_height = 480 * scale;
@@ -1178,6 +1231,7 @@ struct VkBatchCollector<'a> {
     efb_gpu_depth_dirty: &'a mut bool,
     force_efb_copy_to_ram: bool,
     has_presented_xfb: &'a mut bool,
+    efb_ram_epoch: u64,
     tex_invalidated_this_frame: &'a mut bool,
     zfreeze_ref: &'a mut [f32; 3],
     zfreeze_pending: &'a mut Option<PendingZFreezeTri>,
@@ -1660,63 +1714,87 @@ impl GxEventSink for VkBatchCollector<'_> {
             self.batch.efb_copy_count += 1;
 
             if needs_ram_sync {
-                let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
-                resolve_pending_zfreeze(self.zfreeze_pending, self.batch, self.zfreeze_ref);
-                self.batch.pad_tail_for_idvs();
-                self.xf_cache.invalidate_batch();
-                let Ok(replacement) = self.recycle_rx.recv() else {
+                if self.force_efb_copy_to_ram || !*self.has_presented_xfb {
+                    let post_clear = req.clear.then(|| build_clear_cmd(req, bp));
+                    resolve_pending_zfreeze(self.zfreeze_pending, self.batch, self.zfreeze_ref);
+                    self.batch.pad_tail_for_idvs();
+                    self.xf_cache.invalidate_batch();
+                    let Ok(replacement) = self.recycle_rx.recv() else {
+                        return;
+                    };
+                    let batch = std::mem::replace(self.batch, replacement);
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    if self
+                        .cmd_tx
+                        .send(GxCmd::SyncEfbRectToCpu {
+                            batch,
+                            src_left: req.src_left,
+                            src_top: req.src_top,
+                            src_width: req.src_width,
+                            src_height: req.src_height,
+                            is_depth: req.is_depth,
+                            post_clear,
+                            reply: tx,
+                        })
+                        .is_ok()
+                        && let Ok(Ok(bytes)) = rx.recv()
+                    {
+                        let fmt = bp.pixel_format();
+                        apply_efb_rect_to_pe(
+                            pe,
+                            req.src_left,
+                            req.src_top,
+                            req.src_width,
+                            req.src_height,
+                            req.is_depth,
+                            fmt,
+                            &bytes,
+                        );
+                        encode_efb_to_texture(
+                            pe,
+                            bp,
+                            mem1,
+                            req.dest_addr,
+                            req.dest_stride,
+                            req.src_left,
+                            req.src_top,
+                            req.src_width,
+                            req.src_height,
+                            req.format,
+                            req.half_scale,
+                            req.intensity_yuv,
+                            req.is_depth,
+                        );
+                        self.tex_cache.update_efb_sentinel(target_addr, mem1);
+                    }
+                    if req.clear {
+                        *self.efb_gpu_color_dirty = true;
+                        *self.efb_gpu_depth_dirty = true;
+                    }
                     return;
-                };
-                let batch = std::mem::replace(self.batch, replacement);
-                let (tx, rx) = mpsc::sync_channel(1);
-                if self
-                    .cmd_tx
-                    .send(GxCmd::SyncEfbRectToCpu {
-                        batch,
-                        src_left: req.src_left,
-                        src_top: req.src_top,
-                        src_width: req.src_width,
-                        src_height: req.src_height,
-                        is_depth: req.is_depth,
-                        post_clear,
-                        reply: tx,
-                    })
-                    .is_ok()
-                    && let Ok(Ok(bytes)) = rx.recv()
-                {
-                    let fmt = bp.pixel_format();
-                    apply_efb_rect_to_pe(
-                        pe,
-                        req.src_left,
-                        req.src_top,
-                        req.src_width,
-                        req.src_height,
-                        req.is_depth,
-                        fmt,
-                        &bytes,
-                    );
-                    encode_efb_to_texture(
-                        pe,
-                        bp,
-                        mem1,
-                        req.dest_addr,
-                        req.dest_stride,
-                        req.src_left,
-                        req.src_top,
-                        req.src_width,
-                        req.src_height,
-                        req.format,
-                        req.half_scale,
-                        req.intensity_yuv,
-                        req.is_depth,
-                    );
-                    self.tex_cache.update_efb_sentinel(target_addr, mem1);
                 }
-                if req.clear {
-                    *self.efb_gpu_color_dirty = true;
-                    *self.efb_gpu_depth_dirty = true;
-                }
-                return;
+
+                // Live gameplay (`has_presented_xfb && !force_efb_copy_to_ram`): record the
+                // CPU-read EFB copy asynchronously inline in the active batch so GPU layout
+                // transitions coalesce and the CPU thread never stalls mid-frame on
+                // `vkWaitForFences` (Dolphin-style "Defer EFB Copies to RAM").
+                let sync_idx = self.batch.async_efb_ram_syncs.len();
+                self.batch.async_efb_ram_syncs.push(AsyncEfbRamSyncCmd {
+                    dest_addr: req.dest_addr,
+                    target_addr,
+                    dest_stride: req.dest_stride,
+                    src_left: req.src_left,
+                    src_top: req.src_top,
+                    src_width: req.src_width,
+                    src_height: req.src_height,
+                    format: req.format,
+                    half_scale: req.half_scale,
+                    intensity_yuv: req.intensity_yuv,
+                    is_depth: req.is_depth,
+                    pixel_format: bp.pixel_format(),
+                    epoch: self.efb_ram_epoch,
+                });
+                self.batch.ops.push(GxBatchOp::AsyncEfbRamSync(sync_idx));
             }
 
             if req.clear {
@@ -5883,5 +5961,89 @@ mod tests {
             vk_gx.discard_shared_slots(vec![present.frame.id]);
             vk_gx.on_state_loaded();
         }
+    }
+
+    #[test]
+    fn headless_vulkan_async_efb_ram_sync_populates_mem1_without_midframe_stall() {
+        let Ok(devices) = enumerate_devices() else {
+            return;
+        };
+        if devices.is_empty() {
+            return;
+        }
+        let cfg = GxRenderConfig { render_scale: 2, ..GxRenderConfig::default() };
+        let Ok(mut vk_gx) = VulkanGxBackend::new(cfg) else {
+            return;
+        };
+        let mut mem1 = vec![0u8; 4 * 1024 * 1024];
+
+        let push_bp = |fifo: &mut Vec<u8>, r: u8, val: u32| {
+            fifo.push(opcode::LOAD_BP_REG);
+            fifo.extend_from_slice(&(((u32::from(r)) << 24) | (val & 0x00FF_FFFF)).to_be_bytes());
+        };
+
+        // Frame 1: clear EFB to solid bright green + Z=0x7F8000 and present XFB so `has_presented_xfb == true`.
+        let mut f1 = Vec::new();
+        push_bp(&mut f1, bp::reg::ZCONTROL, 0); // RGB8_Z24
+        push_bp(&mut f1, bp::reg::ZMODE, 1 | (7 << 1) | (1 << 4)); // enable depth write for clear
+        push_bp(&mut f1, bp::reg::BLENDMODE, (1 << 3) | (1 << 4)); // enable color + alpha clear
+        push_bp(&mut f1, bp::reg::EFB_TL, 0);
+        push_bp(&mut f1, bp::reg::EFB_WH, ((479u32) << 10) | 639);
+        push_bp(&mut f1, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut f1, bp::reg::EFB_ADDR, 0x0010_0000 >> 5);
+        push_bp(&mut f1, bp::reg::CLEAR_AR, (0xFFu32 << 8) | 0x20); // A=255, R=32
+        push_bp(&mut f1, bp::reg::CLEAR_GB, (0xE0u32 << 8) | 0x40); // G=224, B=64
+        push_bp(&mut f1, bp::reg::CLEAR_Z, 0x007F_8000);
+        push_bp(&mut f1, bp::reg::TRIGGER_EFB_COPY, (1 << 14) | (1 << 11)); // XFB copy + clear
+        vk_gx.submit_fifo_with_mem(&f1, &mut mem1);
+        let mut rgba = Vec::new();
+        let _ = vk_gx.readout_rgba(&mut rgba);
+        assert!(vk_gx.has_presented_xfb());
+
+        // Frame 2: issue unseen 2x2 CPU-read EFB copies (color + Z24 depth, matching Double Dash
+        // sun/light occlusion queries) after XFB present. These enqueue asynchronously via
+        // `AsyncEfbRamSync` with zero mid-frame fence stalls and populate MEM1 once the slot finishes.
+        let color_addr: usize = 0x0020_0000;
+        let depth_addr: usize = 0x0020_0100;
+        let mut f2 = Vec::new();
+        push_bp(&mut f2, bp::reg::EFB_TL, 0);
+        push_bp(&mut f2, bp::reg::EFB_WH, (1u32 << 10) | 1); // 2x2
+        push_bp(&mut f2, bp::reg::EFB_STRIDE, 64 >> 5);
+        push_bp(&mut f2, bp::reg::ZCONTROL, 0); // RGB8_Z24 color
+        push_bp(&mut f2, bp::reg::EFB_ADDR, (color_addr as u32) >> 5);
+        push_bp(&mut f2, bp::reg::TRIGGER_EFB_COPY, 6 << 4); // RGBA8 color copy
+        push_bp(&mut f2, bp::reg::ZCONTROL, 3); // Z24 depth
+        push_bp(&mut f2, bp::reg::EFB_ADDR, (depth_addr as u32) >> 5);
+        push_bp(&mut f2, bp::reg::TRIGGER_EFB_COPY, 6 << 4); // Z24X8 depth copy
+        push_bp(&mut f2, bp::reg::ZCONTROL, 0);
+        push_bp(&mut f2, bp::reg::EFB_WH, ((479u32) << 10) | 639);
+        push_bp(&mut f2, bp::reg::EFB_STRIDE, (640 * 2) >> 5);
+        push_bp(&mut f2, bp::reg::EFB_ADDR, 0x0010_0000 >> 5);
+        push_bp(&mut f2, bp::reg::TRIGGER_EFB_COPY, 1 << 14);
+        vk_gx.submit_fifo_with_mem(&f2, &mut mem1);
+        let _ = vk_gx.readout_rgba(&mut rgba);
+        // Drain completed async EFB-to-RAM readbacks on the next FIFO call.
+        vk_gx.submit_fifo_with_mem(&[], &mut mem1);
+
+        // RGBA8 4x4 block in MEM1 stores AR bytes in [0..32] and GB bytes in [32..64].
+        // Top-left pixel (0, 0) must reflect the cleared (A=255, R=32, G=224, B=64).
+        assert_eq!(mem1[color_addr], 0xFF, "expected async EFB-to-RAM A=255");
+        assert!(
+            mem1[color_addr + 1].abs_diff(0x20) <= 4
+                && mem1[color_addr + 32].abs_diff(0xE0) <= 4
+                && mem1[color_addr + 33].abs_diff(0x40) <= 4,
+            "expected async EFB-to-RAM RGB~(32,224,64), got R={} G={} B={}",
+            mem1[color_addr + 1],
+            mem1[color_addr + 32],
+            mem1[color_addr + 33]
+        );
+        // Z24X8 4x4 block stores (A=255, R=Z_hi) in [0..32] and (G=Z_mid, B=Z_lo) in [32..64].
+        let z24 = (u32::from(mem1[depth_addr + 1]) << 16)
+            | (u32::from(mem1[depth_addr + 32]) << 8)
+            | u32::from(mem1[depth_addr + 33]);
+        assert!(
+            z24.abs_diff(0x007F_8000) <= 0x100,
+            "expected async Z24 depth ~0x7F8000, got {z24:#08x}"
+        );
     }
 }

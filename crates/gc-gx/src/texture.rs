@@ -933,10 +933,44 @@ pub fn encode_efb_to_texture(
     intensity_yuv: bool,
     is_depth: bool,
 ) {
+    encode_efb_to_texture_with_fmt(
+        pe,
+        bp.pixel_format(),
+        mem1,
+        dest_addr,
+        dest_stride,
+        src_left,
+        src_top,
+        src_width,
+        src_height,
+        format,
+        half_scale,
+        intensity_yuv,
+        is_depth,
+    );
+}
+
+/// Encodes an EFB region into MEM1 using an explicit snapshot of [`crate::bp::PixelFormat`]
+/// (used by asynchronous pipelined EFB-to-RAM readbacks that complete after `bp` may have changed).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_efb_to_texture_with_fmt(
+    pe: &PeState,
+    efb_fmt: crate::bp::PixelFormat,
+    mem1: &mut [u8],
+    dest_addr: u32,
+    dest_stride: u32,
+    src_left: u16,
+    src_top: u16,
+    src_width: u16,
+    src_height: u16,
+    format: EfbCopyFormat,
+    half_scale: bool,
+    intensity_yuv: bool,
+    is_depth: bool,
+) {
     if mem1.is_empty() || src_width == 0 || src_height == 0 || dest_stride == 0 {
         return;
     }
-    let efb_fmt = bp.pixel_format();
     let dst_w = if half_scale { (src_width as usize).div_ceil(2) } else { src_width as usize };
     let dst_h = if half_scale { (src_height as usize).div_ceil(2) } else { src_height as usize };
 

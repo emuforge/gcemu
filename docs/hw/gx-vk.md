@@ -142,9 +142,14 @@ structural validator. `shaders.rs` generates six shader families, all validated 
   - When `pe.bbox_active` is armed, `VkBatchCollector` projects emitted primitive geometry through
     XF matrices with Flipper culling and scissor clamping to update `pe.bbox[0..4]` in 2x2 quads
     (zero cost when `bbox_active == false`).
-  - EFB-to-Texture copies execute in GPU VRAM for crisp upscaled sampling; before interactive XFB
-    presentation starts (e.g. bare-metal hardware tests) or when `set_efb_copy_to_ram(true)` is
-    set, copies also encode exact block-tiled pixels back to MEM1 with sentinel refresh.
+  - EFB-to-Texture copies execute in GPU VRAM for crisp upscaled sampling (coalescing EFB layout
+    transitions across consecutive copies). Before interactive XFB presentation starts (e.g.
+    bare-metal hardware tests) or when `set_efb_copy_to_ram(true)` is set, unseen copies sync
+    synchronously to MEM1 with sentinel refresh. During live gameplay (`has_presented_xfb == true`),
+    unseen CPU-read EFB copies (such as 2x2 Z24 lens-flare occlusion queries) record inline into a
+    per-slot `HostReadback` buffer (`GxBatchOp::AsyncEfbRamSync`) and harvest once that slot's
+    fence naturally completes (~1 frame later), preserving CPU-visible MEM1 readbacks with zero
+    mid-frame `vkWaitForFences` stalls.
 
 ## 3. Async 1x-8x Scanout and Platform Zero-Copy Presentation Rings
 
@@ -163,8 +168,8 @@ alpha `1.0` for Flipper's alpha-less `RGB8_Z24` and `RGB565_Z16` EFB formats). W
 |---|---|---|
 | **macOS (`IosurfaceRing`)** | `VK_EXT_metal_objects` (`VkImportMetalIOSurfaceInfoEXT` + `VkExportMetalIOSurfaceInfoEXT`) | 4-slot `IOSurface`-backed `VkImage` ring; `CopyXfbGpuOnly` issues 1-pass `vkCmdCopyImage(efb_color -> IOSurface)` (safe even for `RGBA6_Z24` because `video_metal.rs` forces alpha `1.0`), so `PresentIosurface` only waits on the in-flight fence |
 | **Android (`AhbRing`)** | `VK_ANDROID_external_memory_android_hardware_buffer` (dedicated `allocationSize = 0` per `VUID-VkMemoryAllocateInfo-pNext-01874`) + `VK_KHR_external_semaphore_fd` (`SYNC_FD`) + optional `VK_EXT_queue_family_foreign` | 4-slot `AHardwareBuffer`-backed `VkImage` ring; `CopyXfbGpuOnly` imports GLES `release_fd` (`TEMPORARY`), copies `efb_color -> ahb_img` in 1 pass (safe for `RGBA6_Z24` because `forge-app`'s GLES `PICTURE` shader forces alpha `1.0`), signals `ready_sem`, and exports `ready_fd` immediately so `PresentAndroidAhb` hands the frame to OpenGL ES with zero CPU-GPU `vkWaitForFences` stall. Each `AhbFrame` holds an independent RAII `AHardwareBuffer_acquire` / `AHardwareBuffer_release` guard (`AhbRef`) so queued frames remain live across ring resize or worker shutdown |
-| **Linux (`DmabufRing`)** | `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` (`DRM_FORMAT_ABGR8888`, linear) | 4-slot DMA-BUF ring; `CopyXfbGpuOnly` copies directly into a free DMA-BUF slot (`vkCmdCopyImageToBuffer` when `Bob && !fxaa && efb_alpha_opaque`) |
-| **Unix (`SharedRing`)** | `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` (`OPAQUE_FD`) | 4-slot opaque-FD ring + binary ready/released semaphores for `forge-app` `Screen::share` |
+| **Linux (`DmabufRing`)** | `VK_KHR_external_memory_fd` + `VK_EXT_external_memory_dma_buf` (`DRM_FORMAT_ABGR8888`, linear) | 4-slot DMA-BUF ring; `CopyXfbGpuOnly` copies directly into a free DMA-BUF slot (`vkCmdCopyImageToBuffer` when `Bob && !fxaa`, safe even for `RGBA6_Z24` because `forge-app`'s OpenGL `PICTURE` shader forces alpha `1.0` and `readout_rgba` forces `0xFF` on snapshot readbacks) |
+| **Unix (`SharedRing`)** | `VK_KHR_external_memory_fd` + `VK_KHR_external_semaphore_fd` (`OPAQUE_FD`) | 4-slot opaque-FD ring + binary ready/released semaphores for `forge-app` `Screen::share` (`CopyXfbGpuOnly` uses 1-pass `vkCmdCopyImageToBuffer` into `xfb_snapshot_buf` whenever `Bob && !fxaa`) |
 | **Host Readback** | Staged per-slot `HostReadback` buffer | `CopyXfbGpuOnly` stages into `readback_buf` on the same submission; `readout_rgba` writes directly into the caller's `out_rgba` (forcing `0xFF` alpha in-register only when `!efb_alpha_opaque`) |
 
 - **Repeat Vblanks and Snapshots:** Static or 30 FPS even vblanks copy the last completed ring slot
