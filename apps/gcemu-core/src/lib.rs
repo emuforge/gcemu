@@ -1,4 +1,4 @@
-//! Nintendo GameCube dual-export core library: `forge-c` (`emuforge_*`, v0.6
+//! Nintendo GameCube dual-export core library: `forge-c` (`emuforge_*`, v0.7
 //! with zero-copy DMA-BUF and macOS `IOSurface` streaming) and `forge-libretro`
 //! (`retro_*`).
 //!

@@ -90,7 +90,7 @@ fn print_usage() {
          \x20 --expect-pass <text>             Substring required in hwtest UART output\n\
          \x20 --fail-pattern <text>            Substring marking hwtest failure in UART output\n\
          \x20 --cpu auto|jit|interpreter       CPU backend (default: auto)\n\
-         \x20 --dsp lle|hle                    DSP backend (default: lle)\n\
+         \x20 --dsp lle|hle                    DSP backend (default: hle)\n\
          \x20 --gpu auto|vulkan|software       GX backend (default: auto)\n\
          \x20 --scale 1..8                     Internal EFB resolution scale (default: 1)\n\
          \x20 --fxaa                           Enable FXAA anti-aliasing\n\

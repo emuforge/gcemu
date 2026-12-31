@@ -1,8 +1,7 @@
 # cargo-deny policy for gcemu: `cargo deny check`.
 #
 # Every shipped crate's license must be compatible with GPL-3.0-or-later, crates.io and
-# emuforge/forge (plus the local ../gcemu-forge path workspace during bring-up) are the only
-# sources, and RustSec advisories are enforced.
+# emuforge/forge are the only sources, and RustSec advisories are enforced.
 
 [graph]
 targets = [
