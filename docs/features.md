@@ -30,7 +30,7 @@ exports both `forge-c` v0.7 and `libretro`.
 | Console display/system options: Progressive scan (480p Digital AV flag), PAL60 (EuRGB60), Region (`Auto`, `NTSC-U`, `NTSC-J`, `PAL`), System language (SRAM) | done |
 | Disc drive speed (`Console`, `Fast`) and multi-disc swapping | done |
 | CPU engine (`Automatic`, `JIT`, `Interpreter`) and `--cpu` | done |
-| Audio DSP mode (`LLE`, `HLE`, default `LLE` with legal `free_dsp_rom` v0.4) | done |
+| Audio DSP mode (`HLE`, `LLE`, default `HLE` matching Dolphin; `LLE` with legal `free_dsp_rom` v0.4 selectable) | done |
 | Rumble, with setting to disable (pauses while menu is open) | done |
 | Host performance profile hold (Linux) | planned |
 | Widescreen setting of the console's own | not for this console: GameCube has no system-wide widescreen flag; games that support 16:9 expose it in-game |
@@ -44,7 +44,7 @@ exports both `forge-c` v0.7 and `libretro`.
 | Native `x86_64` (+ SSE2/FMA3) and `AArch64` (+ NEON) Gekko JIT (`gc-jit`) on `forge-jit-memory` | done ([JIT](hw/jit.md)) |
 | Unified 24 MiB MEM1 + 16 MiB ARAM bus, PI, MI, VI (NTSC 480i/480p, PAL 576i/PAL60 BT.601 YUV422 scanout), SI, EXI, AI, and DI | done ([Bus](hw/bus.md)) |
 | Flipper GX (CP FIFO, XF transform/lighting/texgen, BP 16-stage TEV combiner, PE 640x528 EFB, EFB copies/readback): exact 1x software renderer (`gc-gx`) and Vulkan 1.1+ threaded hardware renderer (`gc-gx-vk`) with Dolphin-style specialized SPIR-V 1.3 shaders, hybrid async ubershaders, and zero-copy GPU sharing (Linux, macOS `IOSurface`, Android `AHardwareBuffer`) | done ([GX](hw/gx.md), [Vulkan GX](hw/gx-vk.md)) |
-| Macronix 16-bit DSP (81 MHz): hardware-accurate DSP LLE with legal `free_dsp_rom` v0.4 (default) accelerated by native `x86_64` and `AArch64` `gc-dsp-jit`, plus optional GC-only DSP HLE (ROM, INIT, Zelda, AX, CARD, GBA ucodes), ARAM DMA, AI DMA, and DTK ADPCM | done ([DSP](hw/dsp.md), [DSP JIT](hw/dsp-jit.md)) |
+| Macronix 16-bit DSP (81 MHz): GC-only DSP HLE (default, matching Dolphin: ROM, INIT, Zelda, AX, CARD, GBA ucodes) plus selectable hardware-accurate DSP LLE with legal `free_dsp_rom` v0.4 accelerated by native `x86_64` and `AArch64` `gc-dsp-jit`, ARAM DMA, AI DMA, and DTK ADPCM | done ([DSP](hw/dsp.md), [DSP JIT](hw/dsp-jit.md)) |
 | Built-in HLE IPL (`gc-ipl`): BS1/BS2 boot, `OSLowMem`, Apploader/DOL/ELF loading, SRAM/RTC init, and legal Apache-2.0 Droid Sans replacement Shift-JIS/ANSI fonts | done ([HLE IPL](hw/ipl.md)) |
 | Four-port GameCube controllers (buttons, Main Stick, C-Stick, analog L/R triggers with digital click, rumble) | done ([Controllers](hw/controllers.md)) |
 | Slot A and Slot B 16 MiB raw flash Memory Cards | done ([Bus](hw/bus.md)) |
@@ -67,7 +67,7 @@ when disabled.
 | `language` (System language) | Core / Base | Yes | Yes | N/A | `English` (SRAM language byte). At reset. |
 | `disc_speed` (Disc drive speed) | Core / Base | Yes | Yes | N/A | `Console` (`Console`, `Fast`). Live. |
 | `cpu` (CPU execution engine) | Core / Base | Yes | Yes | N/A | `Automatic` (`JIT`, `Interpreter`). At reset. |
-| `dsp` (Audio DSP mode) | Core / Base | Yes | Yes | N/A | `LLE` (`LLE` with `free_dsp_rom` v0.4, `HLE` optional). At reset. |
+| `dsp` (Audio DSP mode) | Core / Base | Yes | Yes | N/A | `HLE` (`HLE` default matching Dolphin; `LLE` with `free_dsp_rom` v0.4 selectable). At reset. |
 | `slot_a_card`, `slot_b_card` (Memory cards) | Core / Base | Yes (`Controls`) | Yes | N/A | Slot A `On`, Slot B `Off`. At reset. |
 | `perf_profile` (Host performance profile) | Core / Base | Yes (Linux) | Host-owned | N/A | `On`. Live (planned). |
 | `deinterlace` (Interlaced XFB deinterlacing) | Default-Built Extra | Yes | Yes | N/A | `Bob` (`Bob`, `Blend`, `Weave`); zero cost when progressive. Live. |

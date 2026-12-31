@@ -118,7 +118,7 @@ Settings are exposed as one flat list stored in `settings.txt` and edited from t
 | `language` | System language | `English`, `German`, `French`, `Spanish`, `Italian`, `Dutch` | `English` | At reset |
 | `disc_speed` | Disc speed | `Console`, `Fast` | `Console` | Live |
 | `cpu` | CPU | `Automatic`, `JIT`, `Interpreter` | `Automatic` | At reset |
-| `dsp` | Audio DSP | `LLE`, `HLE` | `LLE` | At reset |
+| `dsp` | Audio DSP | `HLE`, `LLE` | `HLE` | At reset |
 | `slot_a_card` | Memory card A | Off, On (in `Controls`) | On | At reset |
 | `slot_b_card` | Memory card B | Off, On (in `Controls`) | Off | At reset |
 

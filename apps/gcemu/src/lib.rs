@@ -1144,10 +1144,19 @@ impl FrameClock {
             if over >= 0.0 {
                 self.primed = true;
                 self.over = 0.0;
-                self.next = now + frame;
+                self.next += frame;
+                if self.next < now {
+                    self.next = now;
+                }
                 return self.next;
             }
-            self.next = now + frame.mul_f64(Self::PRIME_FACTOR);
+            // Space frame *starts* by `PRIME_FACTOR * frame` (not `now + ...`) so
+            // hardware whose frame work exceeds half a frame period never sleeps
+            // past 16.67 ms and permanently starves the audio ring from priming.
+            self.next += frame.mul_f64(Self::PRIME_FACTOR);
+            if self.next < now {
+                self.next = now;
+            }
             return self.next;
         }
         if over < -(samples_per_frame as f64 * 1.25) {
@@ -2414,6 +2423,19 @@ mod tests {
             clock.after_frame(dip_now, frame, 200, Duration::from_millis(2), [512, target, 801]);
         assert!(refill > dip_now + Duration::from_millis(8));
 
+        // Priming on slower hardware (> 8.34 ms work/frame) must never add an extra
+        // post-frame sleep that traps the audio ring below target forever.
+        let mut slow_clock = FrameClock::new(t0);
+        let slow_now = t0 + Duration::from_millis(12);
+        let slow_next = slow_clock.after_frame(
+            slow_now,
+            frame,
+            0,
+            Duration::from_millis(0),
+            [512, target, 801],
+        );
+        assert_eq!(slow_next, slow_now);
+
         // Wall-clock fallback sleeps when ahead and resets debt after a long stall.
         let mut deadline = t0;
         let rem = advance_frame_deadline(&mut deadline, t0 + Duration::from_millis(5), frame);
@@ -2430,7 +2452,7 @@ mod tests {
         assert!(ASSETS.controller_layout.is_some_and(|s| s.contains("[[stick]]")));
         assert!(ASSETS.icon_png.is_some_and(|b| b.starts_with(b"\x89PNG")));
         assert!(DESKTOP.entry.is_some_and(|e| e.contains("Exec=gcemu")));
-        // DSP must default to LLE (index 0).
+        // DSP defaults to HLE (index 0); LLE remains selectable at index 1.
         assert_eq!(SETTINGS[SETTING_DSP].name, "dsp");
         assert_eq!(SETTINGS[SETTING_DSP].default, 0);
     }

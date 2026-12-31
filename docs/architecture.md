@@ -90,10 +90,10 @@ Following the proven emuforge single-clock scheduler pattern (`ps2emu`, `n64emu`
   (`+0x6400`), `EXI` (`+0x6800`), `AI` (`+0x6C00`).
 - **Interrupts:** All peripherals signal `PiIrq` lines into `gc-bus` (`PI_INTERRUPT_CAUSE` /
   `PI_INTERRUPT_MASK`), which asserts `Bus::external_irq_pending()` to Gekko (`MSR.EE`).
-- **Macronix DSP:** `gc-dsp` runs low-level Macronix DSP emulation with Dolphin's legal
-  `free_dsp_rom` v0.4 by default (`DspMode::Lle`), accelerated by `gc-dsp-jit` on `x86_64` and
-  `AArch64` hosts when JIT CPU execution is active, with optional GameCube DSP HLE (`DspMode::Hle`,
-  covering AX, Zelda, Card, Init, and GBA ucodes) selectable via setting.
+- **Macronix DSP:** `gc-dsp` runs GameCube DSP HLE by default (`DspMode::Hle`, matching Dolphin,
+  covering AX, Zelda, Card, Init, and GBA ucodes), with selectable hardware-accurate DSP LLE
+  (`DspMode::Lle` with Dolphin's legal `free_dsp_rom` v0.4, accelerated by `gc-dsp-jit` on
+  `x86_64` and `AArch64` hosts when JIT CPU execution is active).
 - **Disc streaming (`gc-dvd`):** `DiscImage` (driven through `DiscDrive`) reads ISO/GCM, CISO,
   GCZ, and compressed RVZ/WIA images over any `ReadAt` random-access source (files, memory, or HTTP
   Range/callback streams) backed by a bounded LRU block cache and sequential read-ahead, without
