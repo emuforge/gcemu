@@ -7,7 +7,7 @@ passes its tests, and ships its matching `docs/hw/` page. Commits are never squa
 
 gcemu is a **live core** (`Pace::Own`, matching `ps2emu` and `xbemu`): it has no replay standard,
 so rewind, fast-forward, and deterministic movie playback are not in its base, and it exports
-`forge-c` v0.2 from `apps/gcemu-core`.
+`forge-c` v0.7 and `libretro` from `apps/gcemu-core`.
 
 0. **M0 - Decisions and scaffold.** *Decided* by the owner on 2026-12-27: `GPL-3.0-or-later`,
    GameCube-only Dolphin port (pinned to Dolphin `53f2f92cea5b38fb5cc3308a9a1c13ad04842ecf`;
@@ -44,8 +44,9 @@ so rewind, fast-forward, and deterministic movie playback are not in its base, a
    `docs/hw/gx.md`. First unattended boot and 1x frame render verification.
 7. **M7 - Core assembly and front ends (`gc-core`, `apps/*`).** `Machine`, versioned `forge-state`
    savestates (excluding external memory cards), clean load/unload/reset, standalone app
-   (`apps/gcemu`), `forge-c` v0.2 live core (`apps/gcemu-core`), developer CLI (`apps/gcemu-dev`),
-   compatibility lab (`apps/gcemu-lab`), brand-free logo, and GameCube controller SVG/layout.
+   (`apps/gcemu`), `forge-c` v0.7 + `libretro` live core (`apps/gcemu-core`), developer CLI
+   (`apps/gcemu-dev`), compatibility lab (`apps/gcemu-lab`), brand-free logo, and GameCube
+   controller SVG/layout.
 8. **M8 - Vulkan 1.1+ hardware renderer (`gc-gx-vk`).** Dedicated render thread with recycled
    frame batches, pure-Rust SPIR-V TEV/XF shader builder + ubershader fallback + disk
    `VkPipelineCache`, 1x-8x EFB scaling, FXAA, 2x-16x anisotropic filtering, deinterlacing, EFB

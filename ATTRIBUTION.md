@@ -58,8 +58,7 @@ required.
 
 ## emuforge Shared Libraries (`forge`)
 
-- **Project:** emuforge `forge` (<https://github.com/emuforge/forge>, isolated local copy at
-  `../gcemu-forge` during bring-up)
+- **Project:** emuforge `forge` (<https://github.com/emuforge/forge>)
 - **License:** `MPL-2.0` (compatible with `GPL-3.0-or-later`)
 - **Components:** `forge-app`, `forge-c`, `forge-disc`, `forge-libretro`, `forge-state`,
   `forge-lab`, `forge-jit-memory`, `forge-firmware`, `forge-menu`, and `forge-docs`.

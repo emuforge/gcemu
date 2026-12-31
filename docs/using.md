@@ -1,7 +1,24 @@
 # Using gcemu
 
 How to run Nintendo GameCube disc images and executables, configure GameCube controls and
-settings, manage Slot A/B memory cards and savestates, and use gcemu across supported platforms.
+settings, manage Slot A/B memory cards and savestates, and use gcemu across supported platforms
+and the emuforge ecosystem.
+
+## Ways to run gcemu
+
+- **Standalone app (`gcemu`):** Native desktop and mobile builds with `forge-app`'s shared
+  mini-frontend in-game pause menu (16 languages with OS locale detection, DPI-aware landscape
+  and portrait layouts, savestate slot cards with thumbnails, and mouse, keyboard, gamepad, and
+  touch navigation).
+- **[emuforge frontend](https://emuforge.org/frontend/):** Multi-system desktop and mobile app
+  that downloads SHA-256-verified `forge-c` core packages (`libgcemu_core`) on demand and shares
+  Slot A/B memory cards and savestates with standalone builds.
+- **[emuserver](https://emuforge.org/server/):** Self-hosted library server that streams GameCube
+  games from the server to any web browser (with Linux DMA-BUF zero-copy hardware encoding),
+  pairs with the `emuforge` app for native playback, streams disc images on demand over `ReadAt`,
+  and syncs saves and savestates across devices.
+- **No WebAssembly (`wasmemu`) build:** Because `gcemu` is a native Vulkan 1.1+ and JIT live
+  core, it is not built for WebAssembly. Browser play is provided through `emuserver` streaming.
 
 ## Starting a game
 
@@ -134,6 +151,7 @@ Default data directory per platform (override with `--data-dir DIR`):
 | macOS | `~/Library/Application Support/gcemu` |
 | Windows | `%APPDATA%\gcemu` |
 | Android | `Android/data/org.emuforge.gcemu/files` |
+| iOS | App container `Documents` directory |
 
 ```text
 <data-dir>/
@@ -158,25 +176,31 @@ stored outside savestates so loading an older savestate never overwrites player 
 
 ## Platform notes and `forge-c` live core
 
-- **Linux:** Native `x86_64` Gekko and DSP JITs (with native AArch64 backends in progress),
-  Vulkan 1.1+ threaded Flipper GX rendering with zero-copy Unix `Screen::share` and Linux DMA-BUF
-  presentation, and automatic fallback to the exact 1x software GX renderer. Run
+- **Linux (`x86_64`, `aarch64`; glibc and musl):** Native `x86_64` and `AArch64` Gekko (`gc-jit`)
+  and Macronix DSP (`gc-dsp-jit`) JITs, Vulkan 1.1+ threaded Flipper GX rendering with zero-copy
+  Unix `Screen::share` and Linux DMA-BUF presentation (including zero-copy encoding under
+  `emuserver`), and automatic fallback to the exact 1x software GX renderer. Run
   `gcemu --install-desktop` to install the desktop entry and icon into `~/.local/share`.
-- **macOS (Apple Silicon):** Packaged as `gcemu.app` with bundled `libMoltenVK.dylib`,
+- **macOS (`arm64`, Apple Silicon):** Packaged as `gcemu.app` with bundled `libMoltenVK.dylib`,
   `LSSupportsGameMode`, and `packaging/macos/gcemu.entitlements`
-  (`com.apple.security.cs.allow-jit` for hardened-runtime signing). `gc-gx-vk` loads bundled or
-  Homebrew MoltenVK with `VK_KHR_portability_enumeration` and `VK_KHR_portability_subset`.
-  `forge-jit-memory` provides `MAP_JIT` and 16 KiB `mach_vm_remap` fastmem support; the native
-  AArch64 Gekko and DSP JIT backends are in progress, so ARM64 currently executes through the
-  interpreters for unsupported instructions.
+  (`com.apple.security.cs.allow-jit` for hardened-runtime signing). `gc-gx-vk` runs on MoltenVK
+  with `VK_KHR_portability_enumeration`, `VK_KHR_portability_subset`, and zero-copy `IOSurface`
+  sharing (`VK_EXT_metal_objects`). Native `AArch64` Gekko and DSP JITs run on `forge-jit-memory`
+  with `MAP_JIT` and 16 KiB `mach_vm_remap` Hardware Fastmem.
+- **iOS (`arm64`):** Packaged as an unsigned/ad-hoc `.ipa` (`org.emuforge.gcemu`) with bundled
+  `MoltenVK.framework` for sideloading (AltStore, SideStore, Sideloadly, TrollStore, Feather),
+  plus `-core.zip` for the iOS `emuforge` app. Standard iOS devices without JIT entitlements fall
+  back cleanly to the Gekko and DSP interpreters.
 - **Android (`arm64-v8a`):** Packaged as `org.emuforge.gcemu` (`ForgeActivity` NativeActivity)
   with an adaptive indigo launcher icon (`packaging/android/`), built-in `"gc"` octagonal-stick
-  touch controls, and Mali/Adreno Vulkan 1.1+ rendering. `forge-jit-memory` provides dual-mapped
-  `memfd` code memory and 4 KiB fastmem support while the native AArch64 Gekko and DSP JIT
-  backends are being completed.
-- **Windows (`x86_64`):** `gc-jit` and `gc-dsp-jit` support Win64 ABI on `forge-jit-memory` with
-  Vulkan 1.1+ rendering and automatic software fallback.
-- **`forge-c` v0.7 live core (`apps/gcemu-core`):** Exports `emuforge_*` and `retro_*` symbols via
-  `forge_c::export!(gcemu::CORE, gcemu::ASSETS)` (`libgcemu_core.so`, `libgcemu_core.dylib`, or
-  `gcemu_core.dll`) with embedded indigo GameCube controller SVG, 20-control octagonal-stick
-  layout TOML, icon PNG, and canonical `emuforge_identify`.
+  touch controls, Android ADPF performance hints (`forge_app::android_perf`), Vulkan 1.1+
+  rendering with `AHardwareBuffer` + `SYNC_FD` zero-copy presentation, and native `AArch64`
+  Gekko and DSP JITs on dual-mapped `memfd` code memory and 4 KiB Hardware Fastmem.
+- **Windows (`x86_64`):** Portable standalone zip linked with static MSVC CRT (`+crt-static`),
+  native Win64 `gc-jit` and `gc-dsp-jit` (with masked software-fastmem fallback), and Vulkan
+  1.1+ rendering with automatic software fallback.
+- **`forge-c` v0.7 + `libretro` live core (`apps/gcemu-core`):** Dual-export shared library
+  (`libgcemu_core.so`, `libgcemu_core.dylib`, or `gcemu_core.dll`) exporting `emuforge_*` and
+  `retro_*` symbols with zero-copy GPU frame handles, `ReadAt` disc streaming, embedded indigo
+  GameCube controller SVG, 20-control octagonal-stick layout TOML, icon PNG, and canonical
+  `emuforge_identify`.

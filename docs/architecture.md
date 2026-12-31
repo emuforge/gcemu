@@ -29,10 +29,9 @@ Layer 4:  apps/gcemu   apps/gcemu-core   apps/gcemu-dev   apps/gcemu-lab
   `activity` entry point in `apps/gcemu`, and the `forge_c::export!` / `libretro` FFI
   macros in `apps/gcemu-core` use `unsafe`. Every `unsafe` block carries an explicit `// SAFETY:`
   comment.
-- **Isolated local forge (`../gcemu-forge`):** During bring-up, `Cargo.toml` references the
-  isolated local clone of `emuforge/forge` at `../gcemu-forge` so `repos/forge` remains untouched.
-  GameCube-specific enhancements (thresholded analog L/R trigger pressure handling in `Controls`
-  and GameCube mobile touch layouts) live cleanly inside `../gcemu-forge` until upstreamed.
+- **Shared forge dependencies:** `Cargo.toml` pins upstream `emuforge/forge` for the shared
+  standalone shell, mini-frontend menu, `forge-c` v0.7 / `libretro` exports, `forge-state`
+  savestates, `forge-disc` `ReadAt` streaming, `forge-jit-memory`, and `forge-lab`.
 
 ## Clock Domains and Single-Clock Time Base
 

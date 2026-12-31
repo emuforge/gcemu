@@ -1,13 +1,13 @@
 # Development
 
-You need the Rust toolchain pinned in `rust-toolchain.toml`. During bring-up, `Cargo.toml`
-references the isolated local `forge` checkout at `../gcemu-forge` (leaving `../forge` untouched).
+You need the Rust toolchain pinned in `rust-toolchain.toml`. Shared libraries are pinned to
+upstream [emuforge/forge](https://github.com/emuforge/forge) in `Cargo.toml`.
 
 ```text
 cargo build --release
 cargo test --workspace
-tools/check.sh          # format, clippy, tests, licenses, markdown
-tools/check.sh clippy   # run one part: format, clippy, tests, licenses, or markdown
+tools/check.sh          # format, clippy, tests, bins, licenses, markdown
+tools/check.sh clippy   # run one part: format, clippy, tests, bins, licenses, or markdown
 ```
 
 `tools/check.sh` uses `cargo-deny` and `forge-docs`:
@@ -25,24 +25,25 @@ Build and run the standalone app (`apps/gcemu`):
 cargo run --release -p gcemu -- path/to/game.rvz
 ```
 
-Build the dual-export `forge-c` v0.7 + `libretro` live core shared library (`apps/gcemu-core`, outputting
-`target/release/libgcemu_core.so`, `libgcemu_core.dylib`, or `gcemu_core.dll`):
+Build the dual-export `forge-c` v0.7 + `libretro` live core shared library (`apps/gcemu-core`,
+outputting `target/release/libgcemu_core.so`, `libgcemu_core.dylib`, or `gcemu_core.dll`):
 
 ```text
 cargo build --release -p gcemu-core
 ```
 
-Cross-check Android (`arm64-v8a`) and build a local APK using the isolated `../gcemu-forge` scripts:
+Cross-check Android (`arm64-v8a`) and build a local APK using the shared `forge` scripts (from a
+harness checkout where `../forge` sits beside `gcemu`):
 
 ```text
 ANDROID_HOME=~/Android/Sdk cargo ndk -t arm64-v8a -P 30 clippy -p gcemu -p gcemu-core --lib -- -D warnings
-ANDROID_HOME=~/Android/Sdk ../gcemu-forge/tools/android-apk.sh gcemu org.emuforge.gcemu gcemu target/android/gcemu.apk
+ANDROID_HOME=~/Android/Sdk ../forge/tools/android-apk.sh gcemu org.emuforge.gcemu gcemu target/android/gcemu.apk
 ```
 
 On an Apple Silicon Mac with Homebrew `molten-vk`, build and sign a local `gcemu.app` bundle:
 
 ```text
-ARCHS=arm64 MOLTENVK=brew ../gcemu-forge/release/build-macos.sh . maclocal
+ARCHS=arm64 MOLTENVK=brew ../forge/release/build-macos.sh . maclocal
 ```
 
 See [Using gcemu](using.md) for all standalone CLI options, controls, and settings, and
@@ -74,11 +75,11 @@ Implemented flags:
 | Flag | Values / Effect |
 |---|---|
 | `--frames N` | Number of frames to step (default: `10`) |
-| `--max-frames N` | Maximum frames to run per test in `hwtest` before timing out |
+| `--max-frames N` | Maximum frames to run per test in `hwtest` before timing out (default: `10`) |
 | `--state PATH` | Load a `GCEM` v1 savestate before stepping frames |
 | `--profile` | Print per-subsystem millisecond and counter breakdown (`cpu_jit`, `gx_fifo`, `dsp`, `scanout`, `vi_bus`, `di`) |
 | `--cpu auto\|jit\|interpreter` | CPU execution backend (default: `auto`) |
-| `--dsp lle\|hle` | Macronix DSP backend (`lle` default with `free_dsp_rom` v0.4, or `hle`) |
+| `--dsp lle\|hle` | Macronix DSP backend (`hle` default, or `lle` with `free_dsp_rom` v0.4) |
 | `--gpu auto\|vulkan\|software` | Flipper GX backend (default: `auto`) |
 | `--scale 1..8` | Internal Vulkan EFB resolution scale (default: `1`) |
 | `--fxaa` | Enable FXAA post-process anti-aliasing |
@@ -103,17 +104,18 @@ core crates, standard builds, or CI.
 ## Compatibility lab (`gcemu-lab`)
 
 `apps/gcemu-lab` is the unattended batch runner and interactive session server built on
-`forge-lab` and `gc-core`. It opens every game strictly read-only, runs hardware-accurate base
-settings (`Interpreter`, `Software`, `Lle`, `Console`, `1x`, zero extras), isolates each title in
-a per-title subprocess with timeout, refuses titles on `forge_lab::data::BLOCKED`, and refuses
-`pack` on `-dirty` working trees.
+`forge-lab` and `gc-core`. It opens every game strictly read-only, runs base settings
+(`Automatic` CPU/GPU, `Hle` DSP, `Console` disc speed, `1x` scale, zero extras; `sweep` and
+`serve` accept `--cpu`, `--gpu`, and `--dsp` overrides, while `reload` uses deterministic
+`Interpreter`, `Software`, and `Lle`), isolates each title in a per-title subprocess with timeout,
+refuses titles on `forge_lab::data::BLOCKED`, and refuses `pack` on `-dirty` working trees.
 
 ```text
 gcemu-lab identify GAME|FOLDER...
-gcemu-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR]
+gcemu-lab sweep GAME|FOLDER... [--jobs N] [--seconds N] [--again OUTCOME] [--out DIR] [--cpu auto|jit|interpreter] [--gpu auto|vulkan|software] [--dsp lle|hle]
 gcemu-lab summary [--out DIR]
 gcemu-lab pack FOLDER --database DIR [--out DIR]
-gcemu-lab serve GAME [--out DIR]
+gcemu-lab serve GAME [--out DIR] [--cpu auto|jit|interpreter] [--gpu auto|vulkan|software] [--dsp lle|hle]
 gcemu-lab ask SOCKET COMMAND...
 gcemu-lab reload GAME [--seconds N] [--frames N]
 ```

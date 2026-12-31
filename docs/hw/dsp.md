@@ -224,7 +224,7 @@ Most DSP ALU and multiplier opcodes execute a 16-bit instruction combining one
   `0xe789b5a5`; `data/dsp_coef.bin`, 4,096 bytes, byte-swapped Adler-32
   `0xa4a575f5`) via `include_bytes!` and verifies both checksums in unit tests.
   No Nintendo DSP ROM is required.
-- **Default LLE backend (`DspMode::Lle`):**
+- **Selectable LLE backend (`DspMode::Lle`):**
   - Pre-decoded 8-byte `DecodedInst` caches for both IRAM and IROM (invalidated
     automatically on IRAM DMA, reset, or savestate load).
   - Compact register-only `ExtWb` deferred writeback for parallel extended ops
@@ -239,7 +239,7 @@ Most DSP ALU and multiplier opcodes execute a 16-bit instruction combining one
     mailbox, control, or interrupt event arrives.
   - Accelerated transparently by the native `x86_64` / `aarch64` dynamic
     recompiler in [gc-dsp-jit](dsp-jit.md).
-- **Optional HLE backend (`DspMode::Hle`):** Implements retail GameCube
+- **Default HLE backend (`DspMode::Hle`):** Implements retail GameCube
   microcodes only via `HashEctor` CRC classification: `ROM` (`0x8071_FEED`),
   `INIT` (`0x8054_4348`), `CARD` (`0x65d6cc6f`), `GBA` (`0xdd7e72d5`),
   `Zelda` / JAudio (`0x2fcdf1ec`, `0x86840740`, `0x6ca33a6d`, `0x6ba3b3ea`,

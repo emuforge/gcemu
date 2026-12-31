@@ -11,8 +11,8 @@ another console. Full upstream credits and license boundaries live in
 | Area | Owner decided | Agents did |
 |---|---|---|
 | Scope and license | GameCube-only emulator (`GPL-3.0-or-later`), zero Wii or Triforce subsystems, zero per-game INI hacks, zero accuracy-breaking speed hacks, selective clean-scoped port of Dolphin (`53f2f92cea`, `GPL-2.0-or-later`) | Audited Dolphin's `LICENSES/`, SPDX headers, and `Sys/GC/` to exclude non-GPL and proprietary files; maintained `deny.toml` and `ATTRIBUTION.md` |
-| Built-in ROMs and fonts | Zero proprietary Nintendo IPL or DSP ROM dumps; default to Dolphin's legal `free_dsp_rom` v0.4 (`DspMode::Lle`) and Apache-2.0 Droid Sans replacement fonts | Implemented `gc-ipl` HLE BS1/BS2 boot, `OSLowMem`, Apploader, EXI RTC/SRAM, LFSR font descrambler, and embedded `free_dsp_rom` v0.4 in `gc-dsp` |
-| Architecture and options | Frozen `gc-types` contract layer, `#![forbid(unsafe_code)]` everywhere except JIT/Vulkan/FFI crates, single flat menu ordered most-used to least-used, dual `forge-c` + `libretro` exports, isolated `../gcemu-forge` bring-up checkout | Implemented all 15 crates in parallel lanes (`gc-cpu`, `gc-jit`, `gc-bus`, `gc-dvd`, `gc-dsp`, `gc-dsp-jit`, `gc-gx`, `gc-gx-vk`, `gc-ipl`, `gc-core`, and the four apps) |
+| Built-in ROMs and fonts | Zero proprietary Nintendo IPL or DSP ROM dumps; Apache-2.0 Droid Sans replacement fonts, GameCube DSP HLE default, and Dolphin's legal `free_dsp_rom` v0.4 for selectable DSP LLE | Implemented `gc-ipl` HLE BS1/BS2 boot, `OSLowMem`, Apploader, EXI RTC/SRAM, LFSR font descrambler, GC-only DSP HLE, and embedded `free_dsp_rom` v0.4 in `gc-dsp` |
+| Architecture and options | Frozen `gc-types` contract layer, `#![forbid(unsafe_code)]` everywhere except JIT/Vulkan/FFI crates, single flat menu ordered most-used to least-used, dual `forge-c` + `libretro` exports, isolated bring-up forge branch later merged upstream into `emuforge/forge` | Implemented all 15 crates in parallel lanes (`gc-cpu`, `gc-jit`, `gc-bus`, `gc-dvd`, `gc-dsp`, `gc-dsp-jit`, `gc-gx`, `gc-gx-vk`, `gc-ipl`, `gc-core`, and the four apps) |
 | Visual identity | Chose brand-free hardware-inspired logo proposals and reviewed studio-lit Indigo GameCube controller art against real hardware | Designed 4 original logo candidates on the `emu` grid and authored the `resvg`-compatible `gcemu-controller.svg` and `gcemu-layout.toml` |
 | Hardware testing and sign-off | Playtested live builds across Linux `x86_64`, Apple Silicon macOS (M2), Android (Pixel 8 Pro), and Windows 11, flagging frame-pacing hiccups, CPU usage, and mobile stalls | Profiled live workloads with `perf`, GDB opcode sampling, `spirv-val`, bare-metal `.dol` hardware tests, and cross-platform builds; implemented targeted fixes |
 
@@ -48,10 +48,11 @@ another console. Full upstream credits and license boundaries live in
      and all 25 `ExtOp`s natively on both `x86_64` and `AArch64` with inline IFX callbacks and
      self-looping `BLOOP`/`BLOOPI` burst kernels.
 5. **Packaging and multi-platform bring-up:** Added `apps/gcemu` (`Pace::Own` live core with
-   `SoundFeed` audio-clock pacing), `apps/gcemu-core` (dual `forge-c` v0.6 and `libretro`
+   `SoundFeed` audio-clock pacing), `apps/gcemu-core` (dual `forge-c` v0.7 and `libretro`
    exports), `apps/gcemu-dev` (including `hwtest` and `--check-jit`), `apps/gcemu-lab`, GitHub CI
-   and release workflows, macOS ARM64 `.app` packaging with MoltenVK, Windows `x86_64` MSVC
-   `+crt-static` builds, and Android `arm64-v8a` APK packaging.
+   and release workflows, macOS ARM64 `.app` packaging with MoltenVK, iOS ARM64 `.ipa` packaging
+   with MoltenVK, Windows `x86_64` MSVC `+crt-static` builds, and Android `arm64-v8a` APK
+   packaging.
 
 ## Verification and real-hardware findings
 
