@@ -388,8 +388,10 @@ impl Machine {
 
     fn sync_vulkan_vi_target(&mut self) {
         let (addr, width, height, stride) = self.vi_xfb_target();
+        let odd_field = !self.last_field_even;
         if let Some(vk) = self.gx.as_vulkan_mut() {
             vk.set_vi_xfb_target(addr, width, height, stride);
+            vk.set_odd_field(odd_field);
         }
     }
 

@@ -1114,6 +1114,7 @@ struct FrameClock {
     next: Instant,
     over: f64,
     primed: bool,
+    show_after: Duration,
 }
 
 impl FrameClock {
@@ -1126,7 +1127,18 @@ impl FrameClock {
     const PRIME_FACTOR: f64 = 0.50;
 
     const fn new(now: Instant) -> Self {
-        Self { next: now, over: 0.0, primed: false }
+        Self { next: now, over: 0.0, primed: false, show_after: Duration::ZERO }
+    }
+
+    /// How long after frame start to publish a completed picture so alternating heavy
+    /// 3D fields and light/duplicate fields present on an even cadence.
+    fn show_after(&mut self, work: Duration, frame: Duration) -> Duration {
+        if !self.primed {
+            self.show_after = Duration::ZERO;
+            return work;
+        }
+        self.show_after = self.show_after.mul_f64(0.99).max(work).min(frame.mul_f64(0.9));
+        self.show_after
     }
 
     fn after_frame(
@@ -1163,6 +1175,7 @@ impl FrameClock {
             // Audio cushion dipped below target: gently close the gap without sprinting
             // unpaced frames back-to-back.
             self.over = 0.0;
+            self.show_after = Duration::ZERO;
             self.next += frame.mul_f64(Self::REFILL_FACTOR);
             if now.saturating_duration_since(self.next) > frame {
                 self.next = now;
@@ -1195,17 +1208,19 @@ fn advance_frame_deadline(
     }
 }
 
-fn wait_until(shared: &Shared, at: Instant) {
+fn wait_until(shared: &Shared, at: Instant) -> bool {
     if at <= Instant::now() {
-        return;
+        let gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        return gate.running && !gate.shutdown && !gate.host_wants_machine;
     }
     let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
     while let Some(remaining) = at.checked_duration_since(Instant::now()) {
         if !gate.running || gate.shutdown || gate.host_wants_machine {
-            return;
+            return false;
         }
         gate = shared.cvar.wait_timeout(gate, remaining).unwrap_or_else(PoisonError::into_inner).0;
     }
+    gate.running && !gate.shutdown && !gate.host_wants_machine
 }
 
 fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame: usize) {
@@ -1252,7 +1267,6 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             }
             gate.worker_in_frame = true;
         }
-        #[cfg(target_os = "android")]
         let frame_work_start = Instant::now();
 
         if shared.sound_feed_dirty.swap(false, Ordering::AcqRel) {
@@ -1531,6 +1545,63 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
 
         let (_used_shared, shared_present, dmabuf_present, iosurface_present, ahb_present) =
             published_shared;
+
+        {
+            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            gate.worker_in_frame = false;
+            if gate.host_wants_machine || !gate.running || gate.shutdown {
+                shared.cvar.notify_all();
+            }
+        }
+
+        // Hold publication until the smoothed `show_after` deadline so alternating heavy
+        // 3D fields and light/duplicate fields present evenly rather than swinging 4 ms / 29 ms.
+        let mut publish = true;
+        if !cfg!(target_os = "android") && cached_feed.is_some() {
+            let show =
+                frame_work_start + clock.show_after(frame_work_start.elapsed(), frame_duration);
+            publish = wait_until(&shared, show);
+        }
+
+        if !publish {
+            #[cfg(target_os = "android")]
+            if let Some(present) = ahb_present {
+                shared
+                    .ahb_released
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((present.id, None));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(present) = iosurface_present {
+                shared
+                    .frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iosurface_released_ids
+                    .push(present.id);
+            }
+            #[cfg(unix)]
+            if let Some(present) = dmabuf_present {
+                shared
+                    .frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .dmabuf_released_ids
+                    .push(present.id);
+            }
+            #[cfg(unix)]
+            if let Some(present) = shared_present {
+                shared
+                    .frame
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .released_ids
+                    .push(present.frame.id);
+            }
+            continue;
+        }
+
         #[cfg(unix)]
         let mut produced_shared = false;
         #[cfg(not(unix))]
@@ -1581,16 +1652,7 @@ fn worker_loop(shared: Arc<Shared>, frame_duration: Duration, samples_per_frame:
             frame.ready = true;
         }
 
-        {
-            let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            gate.worker_in_frame = false;
-            if gate.host_wants_machine || !gate.running || gate.shutdown {
-                shared.cvar.notify_all();
-            }
-        }
-
-        // Wake the UI/host thread immediately once a new frame is published so
-        // presentation overlaps with the worker's inter-frame pacing sleep.
+        // Wake the UI/host thread once the smoothed presentation time arrives.
         if produced_shared || published_cpu {
             shared.waker.wake();
         }

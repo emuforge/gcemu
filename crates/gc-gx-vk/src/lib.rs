@@ -488,6 +488,9 @@ pub struct VulkanGxBackend {
     last_width: u32,
     last_height: u32,
     odd_field: bool,
+    /// When driven by `gc-core`'s VI state machine, tracks the real VI field parity
+    /// (`true` = odd/top field) instead of toggling heuristically on every XFB/present call.
+    vi_odd_field: Option<bool>,
     use_specialized: bool,
     used_shared_present: bool,
     snapshot_dirty: bool,
@@ -559,6 +562,7 @@ impl VulkanGxBackend {
             last_width: init_w,
             last_height: init_h,
             odd_field: false,
+            vi_odd_field: None,
             use_specialized: true,
             used_shared_present: false,
             snapshot_dirty: false,
@@ -611,6 +615,24 @@ impl VulkanGxBackend {
     #[must_use]
     pub const fn gx_state_mut(&mut self) -> &mut GxState {
         &mut self.frontend.state
+    }
+
+    /// Updates the active VI field parity (`true` = odd/top, `false` = even/bottom) so
+    /// interlaced Blend/Weave deinterlacing uses VI's exact field parity rather than
+    /// toggling on both `CopyXfb` and `Present`.
+    pub fn set_odd_field(&mut self, odd: bool) {
+        self.vi_odd_field = Some(odd);
+        self.odd_field = odd;
+    }
+
+    #[inline]
+    fn resolve_present_odd_field(&mut self) -> bool {
+        if let Some(odd) = self.vi_odd_field {
+            odd
+        } else {
+            self.odd_field = !self.odd_field;
+            self.odd_field
+        }
     }
 
     /// Selects whether to compile specialized per-state TEV pipelines (`true`) or
@@ -705,6 +727,7 @@ impl VulkanGxBackend {
             cmd_tx: &self.cmd_tx,
             recycle_rx,
             odd_field: &mut self.odd_field,
+            vi_odd_field: self.vi_odd_field,
             render_scale: self.config.render_scale.clamp(1, 8),
             use_specialized: self.use_specialized,
             supports_depth_clamp_clip: self.info.supports_depth_clamp_clip,
@@ -739,6 +762,7 @@ impl VulkanGxBackend {
             cmd_tx: &self.cmd_tx,
             recycle_rx,
             odd_field: &mut self.odd_field,
+            vi_odd_field: self.vi_odd_field,
             render_scale: self.config.render_scale.clamp(1, 8),
             use_specialized: self.use_specialized,
             supports_depth_clamp_clip: self.info.supports_depth_clamp_clip,
@@ -908,7 +932,7 @@ impl VulkanGxBackend {
             .take_active_batch()
             .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.odd_field = !self.odd_field;
+        let odd_field = self.resolve_present_odd_field();
         self.cmd_tx
             .send(GxCmd::PresentShared {
                 batch,
@@ -916,7 +940,7 @@ impl VulkanGxBackend {
                 src_top: 0,
                 src_width: width.clamp(1, EFB_WIDTH),
                 src_height: height.clamp(1, EFB_HEIGHT),
-                odd_field: self.odd_field,
+                odd_field,
                 released_ids,
                 reply: tx,
             })
@@ -962,6 +986,7 @@ impl VulkanGxBackend {
         self.last_draw_state.valid = false;
         self.xf_cache.reset_all();
         self.odd_field = false;
+        self.vi_odd_field = None;
         self.used_shared_present = false;
         self.snapshot_dirty = false;
         self.efb_gpu_color_dirty = false;
@@ -993,7 +1018,7 @@ impl VulkanGxBackend {
             .take_active_batch()
             .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.odd_field = !self.odd_field;
+        let odd_field = self.resolve_present_odd_field();
         self.cmd_tx
             .send(GxCmd::PresentDmabuf {
                 batch,
@@ -1001,7 +1026,7 @@ impl VulkanGxBackend {
                 src_top: 0,
                 src_width: width.clamp(1, EFB_WIDTH),
                 src_height: height.clamp(1, EFB_HEIGHT),
-                odd_field: self.odd_field,
+                odd_field,
                 released_ids,
                 reply: tx,
             })
@@ -1026,7 +1051,7 @@ impl VulkanGxBackend {
             .take_active_batch()
             .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.odd_field = !self.odd_field;
+        let odd_field = self.resolve_present_odd_field();
         self.cmd_tx
             .send(GxCmd::PresentIosurface {
                 batch,
@@ -1034,7 +1059,7 @@ impl VulkanGxBackend {
                 src_top: 0,
                 src_width: width.clamp(1, EFB_WIDTH),
                 src_height: height.clamp(1, EFB_HEIGHT),
-                odd_field: self.odd_field,
+                odd_field,
                 released_ids,
                 reply: tx,
             })
@@ -1059,7 +1084,7 @@ impl VulkanGxBackend {
             .take_active_batch()
             .ok_or_else(|| "gc-gx-vk worker batch slab unavailable".to_string())?;
         let (tx, rx) = mpsc::sync_channel(1);
-        self.odd_field = !self.odd_field;
+        let odd_field = self.resolve_present_odd_field();
         self.cmd_tx
             .send(GxCmd::PresentAndroidAhb {
                 batch,
@@ -1067,7 +1092,7 @@ impl VulkanGxBackend {
                 src_top: 0,
                 src_width: width.clamp(1, EFB_WIDTH),
                 src_height: height.clamp(1, EFB_HEIGHT),
-                odd_field: self.odd_field,
+                odd_field,
                 released,
                 reply: tx,
             })
@@ -1130,7 +1155,7 @@ impl GxBackend for VulkanGxBackend {
         };
         let out_buf = std::mem::take(&mut self.last_rgba);
         let (tx, rx) = mpsc::sync_channel(1);
-        self.odd_field = !self.odd_field;
+        let odd_field = self.resolve_present_odd_field();
         if self
             .cmd_tx
             .send(GxCmd::CopyAndReadback {
@@ -1139,7 +1164,7 @@ impl GxBackend for VulkanGxBackend {
                 src_top: 0,
                 src_width: width.clamp(1, EFB_WIDTH),
                 src_height: height.clamp(1, EFB_HEIGHT),
-                odd_field: self.odd_field,
+                odd_field,
                 post_clear: None,
                 out_buf,
                 reply: tx,
@@ -1187,6 +1212,7 @@ impl GxBackend for VulkanGxBackend {
         self.last_draw_state.valid = false;
         self.xf_cache.reset_all();
         self.odd_field = false;
+        self.vi_odd_field = None;
         self.used_shared_present = false;
         self.snapshot_dirty = false;
         self.efb_gpu_color_dirty = false;
@@ -1222,6 +1248,7 @@ struct VkBatchCollector<'a> {
     cmd_tx: &'a mpsc::SyncSender<GxCmd>,
     recycle_rx: &'a mpsc::Receiver<GxFrameBatch>,
     odd_field: &'a mut bool,
+    vi_odd_field: Option<bool>,
     render_scale: u32,
     use_specialized: bool,
     supports_depth_clamp_clip: bool,
@@ -1820,7 +1847,13 @@ impl GxEventSink for VkBatchCollector<'_> {
             return;
         };
         let batch = std::mem::replace(self.batch, replacement);
-        *self.odd_field = !*self.odd_field;
+        let odd_field = if let Some(odd) = self.vi_odd_field {
+            *self.odd_field = odd;
+            odd
+        } else {
+            *self.odd_field = !*self.odd_field;
+            *self.odd_field
+        };
         if !*self.tex_invalidated_this_frame {
             self.tex_cache.bump_epoch();
         }
@@ -1840,7 +1873,7 @@ impl GxEventSink for VkBatchCollector<'_> {
             src_width: req.src_width,
             src_height: req.src_height,
             y_scale: req.y_scale,
-            odd_field: *self.odd_field,
+            odd_field,
             post_clear,
             stage_readback: !self.used_shared_present,
         });
