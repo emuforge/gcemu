@@ -103,8 +103,13 @@ structural validator. `shaders.rs` generates six shader families, all validated 
      `vkCmdCopyImage` (1:1) or `vkCmdBlitImage(..., vk::Filter::LINEAR)` (`half_scale`),
      preserving hardware tile compression and avoiding linear buffer round-trips.
    - All other formats (depth `D32_SFLOAT`, `R4`/`R8`/`RA4`/`RA8`/`A8`/`G8`/`B8`/`RG8`/`GB8`,
-     BT.601 `intensity_yuv`, odd-sized half-scale) run the `8x8` `cp_efb_copy` compute shader
-     directly in VRAM.
+     BT.601 `intensity_yuv`, odd-sized half-scale, and partial `dst_y` sub-band compositing) run
+     the `8x8` `cp_efb_copy` direct image-to-image compute shader (`OpImageFetch` from hardware-tiled
+     `efb_color`/`efb_depth` directly to `OpImageWrite` on the `STORAGE` target `VkImage`, matching
+     Dolphin's `TextureConversionShader` with zero intermediate linear staging buffers). Contiguous
+     runs of `EfbCopyToTex` and `AsyncEfbRamSync` ops are grouped in `record_batch_ops` so all
+     compute dispatches run in `SHADER_READ_ONLY_OPTIMAL` before async readbacks transition once to
+     `TRANSFER_SRC_OPTIMAL`.
 6. **Deinterlace/Blit & FXAA Compute (`build_deinterlace_blit_spirv`, `build_fxaa_compute_spirv`):**
    - `8x8` compute passes for `Blend` (vertical 50/50 scanline average), `Weave` (interleaving
      `prev_field_buf`), and 4-neighbor luma-contrast FXAA. Completely bypassed in default
